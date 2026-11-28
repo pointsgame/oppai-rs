@@ -1,4 +1,4 @@
-use crate::opening::{cross, quadruple_cross, quadruple_cross_fits, triple_cross};
+use crate::opening::{cross, quadruple_cross, quadruple_cross_fits, ring, ring_fits, triple_cross};
 use oppai_field::field::{Pos, to_pos};
 use oppai_field::player::Player;
 use rand::Rng;
@@ -10,12 +10,19 @@ pub enum InitialPosition {
   Cross,
   TripleCross,
   QuadrupleCross,
+  /// One side's dots along a big loop with holes and the other side's group
+  /// inside it, see [`ring`]: for trying out how a network handles a ring.
+  Ring,
 }
 
 impl InitialPosition {
   /// Whether the position can be placed on a field of the given size.
   pub fn fits(self, width: u32, height: u32) -> bool {
-    self != InitialPosition::QuadrupleCross || quadruple_cross_fits(width, height)
+    match self {
+      InitialPosition::QuadrupleCross => quadruple_cross_fits(width, height),
+      InitialPosition::Ring => ring_fits(width, height),
+      _ => true,
+    }
   }
 
   /// Picks random moves of the position as `(x, y)` coordinates. Moves
@@ -29,6 +36,7 @@ impl InitialPosition {
       InitialPosition::Cross => cross(width, height, rng),
       InitialPosition::TripleCross => triple_cross(width, height, rng),
       InitialPosition::QuadrupleCross => quadruple_cross(width, height, rng),
+      InitialPosition::Ring => ring(width, height, rng),
     }
   }
 

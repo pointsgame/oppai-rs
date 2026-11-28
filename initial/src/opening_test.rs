@@ -1,6 +1,8 @@
 use crate::opening::{
-  QUADRUPLE_CROSS_MIN_SIDE, cross, opening, quadruple_cross, quadruple_cross_fits, triple_cross, try_quadruple_cross,
+  QUADRUPLE_CROSS_MIN_SIDE, RING_MIN_SIDE, cross, enclosed, opening, quadruple_cross, quadruple_cross_fits, ring,
+  ring_fits, triple_cross, try_quadruple_cross, try_ring, try_ring_parts,
 };
+use oppai_field::{field::Field, player::Player};
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::collections::HashSet;
@@ -240,4 +242,96 @@ fn cross_range() {
   assert_eq!(cells.iter().map(|&(x, _)| x).max(), Some(26));
   assert_eq!(cells.iter().map(|&(_, y)| y).min(), Some(10));
   assert_eq!(cells.iter().map(|&(_, y)| y).max(), Some(21));
+}
+
+#[test]
+fn ring_size_limits() {
+  assert!(!ring_fits(RING_MIN_SIDE - 1, 40));
+  assert!(ring_fits(RING_MIN_SIDE, RING_MIN_SIDE));
+  assert!(ring_fits(39, 32));
+}
+
+/// A ring is a legal opening that captures only its pockets: every move is on
+/// the field and on a free cell, the sides alternate with as many dots each,
+/// and playing the moves out leaves 1 to 9 dots of one side captured and none
+/// of the other.
+#[test]
+fn ring_captures_only_the_pockets() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+  for (width, height) in [(18, 18), (18, 36), (20, 20), (24, 31), (39, 32), (40, 40)] {
+    for _ in 0..300 {
+      let moves = ring(width, height, &mut rng);
+      assert!(moves.len() >= 8 && moves.len().is_multiple_of(2), "{width}x{height}");
+      let mut field = Field::new_from_rng(width, height, &mut rng);
+      let mut player = Player::Red;
+      for &(x, y) in &moves {
+        assert!(x < width && y < height, "{width}x{height}: ({x}, {y})");
+        assert!(
+          field.put_point(field.to_pos(x, y), player),
+          "{width}x{height}: ({x}, {y})"
+        );
+        player = player.next();
+      }
+      let mut captured = [field.captured_count(Player::Red), field.captured_count(Player::Black)];
+      captured.sort();
+      assert_eq!(captured[0], 0, "{width}x{height}");
+      assert!((1..=9).contains(&captured[1]), "{width}x{height}: {}", captured[1]);
+    }
+  }
+}
+
+/// The ring's dots lie on its loop or next to it, and the group lies inside
+/// the loop, off it, with its dots on every side of every pocket.
+#[test]
+fn ring_surrounds_the_group() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(11);
+  for (width, height) in [(18, 18), (20, 40), (39, 32)] {
+    for _ in 0..300 {
+      let Some(parts) = try_ring_parts(width, height, &mut rng) else {
+        continue;
+      };
+      assert_eq!(
+        parts.ring_dots.len() + parts.pockets.len() + parts.middle.len(),
+        parts.group.len()
+      );
+      assert!(parts.middle.len() <= 4);
+      assert!((1..=9).contains(&parts.pockets.len()));
+      for &(x, y) in &parts.pockets {
+        for side in [(x, y - 1), (x + 1, y), (x, y + 1), (x - 1, y)] {
+          assert!(
+            parts.group.contains(&side) || parts.pockets.contains(&side),
+            "({x}, {y}) not surrounded"
+          );
+        }
+      }
+      for &(x, y) in &parts.ring_dots {
+        assert!(
+          parts
+            .lp
+            .iter()
+            .any(|&(lx, ly)| (lx - x).abs() <= 1 && (ly - y).abs() <= 1),
+          "({x}, {y}) off the loop"
+        );
+      }
+      let inside = enclosed(width, height, &parts.lp);
+      for &(x, y) in parts.group.iter().chain(&parts.middle) {
+        assert!(inside[(y * width as i32 + x) as usize], "({x}, {y}) outside the loop");
+        assert!(!parts.lp.contains(&(x, y)), "({x}, {y}) on the loop");
+      }
+    }
+  }
+}
+
+/// Most draws are accepted, so sampling a ring stays cheap.
+#[test]
+fn ring_acceptance() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(3);
+  for (width, height) in [(18, 18), (20, 40), (39, 32)] {
+    let tries = 2000;
+    let accepted = (0..tries)
+      .filter(|_| try_ring(width, height, &mut rng).is_some())
+      .count();
+    assert!(accepted * 10 >= tries, "{width}x{height}: {accepted} of {tries}");
+    println!("{width}x{height}: {accepted} of {tries}");
+  }
 }

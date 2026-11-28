@@ -1,5 +1,7 @@
-use rand::{Rng, RngExt};
+use oppai_field::{field::Field, player::Player};
+use rand::{Rng, RngExt, seq::SliceRandom};
 use rand_distr::{Distribution, weighted::WeightedIndex};
+use std::collections::HashSet;
 
 /// Picks a random offset for a pattern of the given size placed on a field of
 /// the given size.
@@ -310,21 +312,569 @@ pub fn quadruple_cross<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32
   }
 }
 
+/// The weight of the [`ring`] among the openings, against 8 for the cross: 0
+/// for now, so that it is never played.
+pub const RING_WEIGHT: u32 = 0;
+
 /// Picks a random opening for a field of the given size. Moves alternate
 /// between the players starting with the first one, and every opening has an
 /// even number of moves, so the first player moves next.
 ///
-/// The opening is a `cross`, a `triple_cross` or a `quadruple_cross`
-/// with weights 8 : 1 : 4. The quadruple cross is only played on fields where
-/// [`quadruple_cross_fits`] holds; elsewhere the weights are 8 : 1.
+/// The opening is a `cross`, a `triple_cross`, a `quadruple_cross` or a
+/// `ring` with weights 8 : 1 : 4 : [`RING_WEIGHT`]. The quadruple cross is only played on
+/// fields where [`quadruple_cross_fits`] holds, and the ring only where
+/// [`ring_fits`] does; elsewhere their weights are 0.
 pub fn opening<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
   let quadruple_weight = if quadruple_cross_fits(width, height) { 4 } else { 0 };
-  let weigths = WeightedIndex::new([8, 1, quadruple_weight]).unwrap();
+  let ring_weight = if ring_fits(width, height) { RING_WEIGHT } else { 0 };
+  let weigths = WeightedIndex::new([8, 1, quadruple_weight, ring_weight]).unwrap();
 
   match weigths.sample(rng) {
     0 => cross(width, height, rng),
     1 => triple_cross(width, height, rng),
     2 => quadruple_cross(width, height, rng),
+    3 => ring(width, height, rng),
     _ => unreachable!(),
+  }
+}
+
+/// The smallest field side a [`ring`] is played on, the same as for the
+/// [`quadruple_cross`]: below it the loop gets too tight to hold anything worth
+/// enclosing.
+pub const RING_MIN_SIDE: u32 = QUADRUPLE_CROSS_MIN_SIDE;
+
+/// Whether a [`ring`] can be played on a field of the given size.
+pub fn ring_fits(width: u32, height: u32) -> bool {
+  width.min(height) >= RING_MIN_SIDE
+}
+
+/// The king steps of a closed loop around the center of the field: an ellipse
+/// with semi-axes of 22-46% of the field's sides, tilted by any angle, its
+/// center up to a twelfth of the sides off the field center, bent by the
+/// second and third harmonics.
+/// The loop keeps a line clear of every edge. Returns `None` when the drawn
+/// shape does not fit or its cells do not make a simple loop.
+fn ring_loop<R: Rng>(width: u32, height: u32, rng: &mut R) -> Option<Vec<(i32, i32)>> {
+  let (w, h) = (width as f64, height as f64);
+  let rx = w * rng.random_range(0.22..0.46);
+  let ry = h * rng.random_range(0.22..0.46);
+  let cx = (w - 1.0) / 2.0 + rng.random_range(-1.0..=1.0) * w / 12.0;
+  let cy = (h - 1.0) / 2.0 + rng.random_range(-1.0..=1.0) * h / 12.0;
+  let (sin, cos) = rng.random_range(0.0..std::f64::consts::PI).sin_cos();
+  // Every harmonic is drawn with a phase of its own, so a shape and its
+  // mirror images are equally likely. Amplitudes below 1/4 together keep the
+  // radius positive, so the curve is star-shaped around its center and never
+  // crosses itself.
+  let harmonics: Vec<(f64, f64, f64)> = [2.0, 3.0]
+    .into_iter()
+    .map(|k| {
+      (
+        k,
+        rng.random_range(0.0..0.12),
+        rng.random_range(0.0..std::f64::consts::TAU),
+      )
+    })
+    .collect();
+
+  // Sample the curve densely enough that consecutive samples are at most a
+  // cell apart, then round them to cells.
+  let samples = (16.0 * (rx + ry) * std::f64::consts::PI).ceil() as usize;
+  let mut cells: Vec<(i32, i32)> = Vec::with_capacity(samples);
+  for i in 0..samples {
+    let t = std::f64::consts::TAU * i as f64 / samples as f64;
+    let r = 1.0 + harmonics.iter().map(|&(k, a, p)| a * (k * t + p).cos()).sum::<f64>();
+    let (u, v) = (rx * r * t.cos(), ry * r * t.sin());
+    let x = (cx + u * cos - v * sin).round();
+    let y = (cy + u * sin + v * cos).round();
+    if x < 1.0 || y < 1.0 || x > w - 2.0 || y > h - 2.0 {
+      return None;
+    }
+    let cell = (x as i32, y as i32);
+    let last = cells.last().copied();
+    if last == Some(cell) {
+      continue;
+    }
+    // Fill in the rare jump of more than a cell with king steps.
+    if let Some((mut px, mut py)) = last {
+      while (cell.0 - px).abs() > 1 || (cell.1 - py).abs() > 1 {
+        px += (cell.0 - px).signum();
+        py += (cell.1 - py).signum();
+        cells.push((px, py));
+      }
+    }
+    cells.push(cell);
+  }
+  while cells.len() > 1 && cells.first() == cells.last() {
+    cells.pop();
+  }
+
+  // Cut the corners: a cell whose neighbours along the loop are king
+  // neighbours themselves is not needed to keep it connected. Without it, cells
+  // two steps apart along the loop are never neighbours on the field, so the
+  // steps between two dots along the loop are the moves it takes to join them.
+  let adjacent = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1;
+  loop {
+    let len = cells.len();
+    if len < 16 {
+      return None;
+    }
+    let redundant = (0..len).find(|&i| adjacent(cells[(i + len - 1) % len], cells[(i + 1) % len]));
+    match redundant {
+      Some(i) => {
+        cells.remove(i);
+      }
+      None => break,
+    }
+  }
+
+  // Rounding can still make the loop touch itself in a tight bend.
+  let mut seen = HashSet::with_capacity(cells.len());
+  if !cells.iter().all(|&cell| seen.insert(cell)) {
+    return None;
+  }
+  Some(cells)
+}
+
+/// The cells of the field not reachable from its edge by orthogonal steps that
+/// avoid the `walls`: the ones a closed chain of the walls would enclose.
+pub(crate) fn enclosed(width: u32, height: u32, walls: &[(i32, i32)]) -> Vec<bool> {
+  let (w, h) = (width as i32, height as i32);
+  let index = |(x, y): (i32, i32)| (y * w + x) as usize;
+  let mut wall = vec![false; (width * height) as usize];
+  for &cell in walls {
+    wall[index(cell)] = true;
+  }
+  let mut reached = vec![false; wall.len()];
+  let mut stack = Vec::new();
+  for y in 0..h {
+    for x in 0..w {
+      if (x == 0 || y == 0 || x == w - 1 || y == h - 1) && !wall[index((x, y))] {
+        reached[index((x, y))] = true;
+        stack.push((x, y));
+      }
+    }
+  }
+  while let Some((x, y)) = stack.pop() {
+    for next in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
+      if next.0 >= 0 && next.1 >= 0 && next.0 < w && next.1 < h && !wall[index(next)] && !reached[index(next)] {
+        reached[index(next)] = true;
+        stack.push(next);
+      }
+    }
+  }
+  reached.iter().zip(&wall).map(|(&r, &wall)| !r && !wall).collect()
+}
+
+/// The shapes of the pockets, see [`try_ring_parts`]: a cell, the two
+/// dominoes and the six trominoes.
+const POCKETS: [&[(i32, i32)]; 9] = [
+  &[(0, 0)],
+  &[(0, 0), (1, 0)],
+  &[(0, 0), (0, 1)],
+  &[(0, 0), (1, 0), (2, 0)],
+  &[(0, 0), (0, 1), (0, 2)],
+  &[(0, 0), (1, 0), (0, 1)],
+  &[(0, 0), (1, 0), (1, 1)],
+  &[(0, 0), (0, 1), (1, 1)],
+  &[(1, 0), (0, 1), (1, 1)],
+];
+
+/// A drawn ring: its loop, the dots along it, the ring side's dots to be
+/// captured and the other side's group inside.
+pub(crate) struct RingParts {
+  /// Read only by the tests.
+  #[cfg_attr(not(test), allow(dead_code))]
+  pub(crate) lp: Vec<(i32, i32)>,
+  pub(crate) ring_dots: Vec<(i32, i32)>,
+  /// The ring side's dots inside the group, in pockets of 1 to 3 with the
+  /// group's dots on every side of them.
+  pub(crate) pockets: Vec<(i32, i32)>,
+  /// The ring side's dots of the opening pattern in the middle still live,
+  /// the ones not in pockets.
+  pub(crate) middle: Vec<(i32, i32)>,
+  pub(crate) group: Vec<(i32, i32)>,
+}
+
+/// Makes one attempt to draw the parts of a ring, see [`ring`] for the rules.
+/// Returns `None` if the attempt violates them.
+pub(crate) fn try_ring_parts<R: Rng>(width: u32, height: u32, rng: &mut R) -> Option<RingParts> {
+  let lp = ring_loop(width, height, rng)?;
+  let len = lp.len();
+
+  // Holes: stretches of the loop left without dots. Half of the rings have
+  // none: a ring is usually built all around, its holes the exception.
+  let mut hole = vec![false; len];
+  let holes = WeightedIndex::new([4, 2, 1, 1]).unwrap().sample(rng);
+  for _ in 0..holes {
+    let length = rng.random_range(3..=(len / 4).max(3));
+    let start = rng.random_range(0..len);
+    for i in 0..length {
+      hole[(start + i) % len] = true;
+    }
+  }
+
+  // Dots along the rest of the loop, evenly spaced, the way rings get
+  // built: a spacing for the whole ring drawn from 2, 3, 4, 4, 4, 5, 5, 5 and
+  // 6 king steps, every step off it by one either way with a chance of 15%.
+  // Two steps leave one cell between two dots, which the other side can no
+  // longer hold with a single dot, as the cells beside it on either side of
+  // the loop join them as well; the wider spacings are rings early in their
+  // building.
+  let spacing = [2, 3, 4, 4, 4, 5, 5, 5, 6][rng.random_range(0..9)];
+  let start = rng.random_range(0..len);
+  let mut ring_dots = Vec::new();
+  let mut i = 0;
+  while i < len {
+    let cell = lp[(start + i) % len];
+    if hole[(start + i) % len] {
+      i += 1;
+    } else {
+      ring_dots.push(cell);
+      i += if rng.random_bool(0.15) {
+        if rng.random() { spacing + 1 } else { spacing - 1 }
+      } else {
+        spacing
+      };
+    }
+  }
+  if ring_dots.len() < 4 {
+    return None;
+  }
+
+  // Raggedness: every dot moves to a random free neighbouring cell with a
+  // chance drawn for the whole ring, from none for a ring exactly on its
+  // loop to half of its dots a cell off it.
+  let (w, h) = (width as i32, height as i32);
+  let ragged = rng.random_range(0.0..0.5);
+  let mut placed: HashSet<(i32, i32)> = ring_dots.iter().copied().collect();
+  for dot in &mut ring_dots {
+    if !rng.random_bool(ragged) {
+      continue;
+    }
+    let (x, y) = *dot;
+    let options: Vec<(i32, i32)> = (-1..=1)
+      .flat_map(|dy| (-1..=1).map(move |dx| (x + dx, y + dy)))
+      .filter(|&(nx, ny)| nx >= 0 && ny >= 0 && nx < w && ny < h && !placed.contains(&(nx, ny)))
+      .collect();
+    if !options.is_empty() {
+      placed.remove(dot);
+      *dot = options[rng.random_range(0..options.len())];
+      placed.insert(*dot);
+    }
+  }
+  // The dots must not enclose anything yet: the ring is to be closed in the
+  // game, not handed over captured.
+  if enclosed(width, height, &ring_dots).iter().any(|&e| e) {
+    return None;
+  }
+
+  // The defender's cells: inside the loop, off the ring's dots, and at least
+  // `margin` king steps from the loop - mostly two, so that the group does not
+  // reach the ring yet, sometimes one, right next to it, sometimes three.
+  let inside = enclosed(width, height, &lp);
+  let index = |(x, y): (i32, i32)| (y * w + x) as usize;
+  let margin = WeightedIndex::new([1, 3, 1]).unwrap().sample(rng) as i32 + 1;
+  let loop_distance = |(x, y): (i32, i32)| {
+    lp.iter()
+      .map(|&(lx, ly)| (lx - x).abs().max((ly - y).abs()))
+      .min()
+      .unwrap()
+  };
+  let free: Vec<(i32, i32)> = (0..h)
+    .flat_map(|y| (0..w).map(move |x| (x, y)))
+    .filter(|&cell| inside[index(cell)] && !placed.contains(&cell) && loop_distance(cell) >= margin)
+    .collect();
+  let free_set: HashSet<(i32, i32)> = free.iter().copied().collect();
+  let (sx, sy) = lp.iter().fold((0, 0), |(sx, sy), &(x, y)| (sx + x, sy + y));
+  let center = (sx as f64 / len as f64, sy as f64 / len as f64);
+  let near = |group: &[(i32, i32)], (x, y): (i32, i32), d: i32| {
+    group.iter().any(|&(gx, gy)| (gx - x).abs() <= d && (gy - y).abs() <= d)
+  };
+
+  // Pockets: 1 to 3 dots of the ring's side inside the group, each pocket
+  // with the group's dots on every side of its cells, so that they are
+  // captured once the last of them is placed. The side inside starts a few
+  // points ahead, as it gets when the ring builder gives up the local fight
+  // for the loop, and has something to lose.
+  let pockets_count = rng.random_range(1..=3);
+  let pocket_sizes = WeightedIndex::new([3, 2, 1]).unwrap();
+  let mut group: Vec<(i32, i32)> = Vec::new();
+  let mut pockets: Vec<(i32, i32)> = Vec::new();
+  let mut taken: HashSet<(i32, i32)> = HashSet::new();
+
+  // The middle starts from a usual opening, a cross or a triple cross with
+  // weights 8 : 1, moved to the center of the loop: a local fight with dots of
+  // both sides in it, the group's side of it the seed of the group. The move
+  // is rounded randomly, half a line either way, so that a pattern with an
+  // even side lands on either side of the center alike.
+  let pattern = if WeightedIndex::new([8, 1]).unwrap().sample(rng) == 0 {
+    cross(width, height, rng)
+  } else {
+    triple_cross(width, height, rng)
+  };
+  let span = |coords: &mut dyn Iterator<Item = u32>| {
+    let (min, max) = coords.fold((u32::MAX, 0), |(min, max), c| (min.min(c), max.max(c)));
+    (min + max) as f64 / 2.0
+  };
+  let shift_x = (center.0 - span(&mut pattern.iter().map(|&(x, _)| x)) + rng.random_range(-0.5..0.5)).round() as i32;
+  let shift_y = (center.1 - span(&mut pattern.iter().map(|&(_, y)| y)) + rng.random_range(-0.5..0.5)).round() as i32;
+  // The pattern alternates the sides; either of them goes to the ring's.
+  let ring_parity = rng.random_range(0..2);
+  let mut middle = Vec::new();
+  for (i, &(x, y)) in pattern.iter().enumerate() {
+    let cell = (x as i32 + shift_x, y as i32 + shift_y);
+    if !free_set.contains(&cell) {
+      return None;
+    }
+    taken.insert(cell);
+    if i % 2 == ring_parity {
+      middle.push(cell);
+    } else {
+      group.push(cell);
+    }
+  }
+  for _ in 0..pockets_count {
+    let pocket_size = pocket_sizes.sample(rng) + 1;
+    let shapes: Vec<&[(i32, i32)]> = POCKETS
+      .iter()
+      .copied()
+      .filter(|shape| shape.len() == pocket_size)
+      .collect();
+    let shape = shapes[rng.random_range(0..shapes.len())];
+    let cells = |(x, y): (i32, i32)| shape.iter().map(move |&(dx, dy)| (x + dx, y + dy));
+    let sides = |anchor: (i32, i32)| {
+      let inner: HashSet<(i32, i32)> = cells(anchor).collect();
+      let mut sides: Vec<(i32, i32)> = cells(anchor)
+        .flat_map(|(x, y)| [(x, y - 1), (x + 1, y), (x, y + 1), (x - 1, y)])
+        .filter(|c| !inner.contains(c))
+        .collect();
+      sides.sort();
+      sides.dedup();
+      sides
+    };
+    let open = |c: &(i32, i32)| free_set.contains(c) && !taken.contains(c);
+
+    // The ring side's dots in the middle are what the local fight is about,
+    // so a pocket goes around one of them with a chance of 3/4, if one fits:
+    // the group's dots of the pattern already stand on some of its sides.
+    let mut target = None;
+    if !middle.is_empty() && rng.random_bool(0.75) {
+      let mut options = Vec::new();
+      for (index, &dot) in middle.iter().enumerate() {
+        for &(dx, dy) in shape {
+          let anchor = (dot.0 - dx, dot.1 - dy);
+          let fits =
+            cells(anchor).all(|c| c == dot || open(&c)) && sides(anchor).iter().all(|c| group.contains(c) || open(c));
+          if fits {
+            options.push((index, anchor));
+          }
+        }
+      }
+      if !options.is_empty() {
+        target = Some(options[rng.random_range(0..options.len())]);
+      }
+    }
+    let anchor = match target {
+      Some((index, anchor)) => {
+        middle.swap_remove(index);
+        anchor
+      }
+      None => {
+        let candidates: Vec<(i32, i32)> = free
+          .iter()
+          .copied()
+          .filter(|&anchor| cells(anchor).chain(sides(anchor)).all(|c| open(&c)))
+          .filter(|&c| near(&group, c, 3))
+          .collect();
+        if candidates.is_empty() {
+          return None;
+        }
+        candidates[rng.random_range(0..candidates.len())]
+      }
+    };
+    for cell in cells(anchor) {
+      taken.insert(cell);
+      pockets.push(cell);
+    }
+    for side in sides(anchor) {
+      if !group.contains(&side) {
+        taken.insert(side);
+        group.push(side);
+      }
+    }
+  }
+  // The group has as many dots as the ring side's: on the ring, in the
+  // middle and in the pockets.
+  let size = ring_dots.len() + middle.len() + pockets.len();
+  if group.len() > size {
+    return None;
+  }
+
+  // Up to two more clusters away from the middle, so that the group is not
+  // always a single one around the center.
+  let clusters = WeightedIndex::new([6, 3, 1]).unwrap().sample(rng);
+  for _ in 0..clusters {
+    if group.len() >= size {
+      break;
+    }
+    let seeds: Vec<(i32, i32)> = free
+      .iter()
+      .copied()
+      .filter(|&c| !taken.contains(&c) && !near(&group, c, 3))
+      .collect();
+    if seeds.is_empty() {
+      break;
+    }
+    let seed = seeds[rng.random_range(0..seeds.len())];
+    taken.insert(seed);
+    group.push(seed);
+  }
+
+  // The rest of the group grows from its dots, every new one within two king
+  // steps of an earlier one.
+  while group.len() < size {
+    let rest: Vec<(i32, i32)> = free.iter().copied().filter(|c| !taken.contains(c)).collect();
+    if rest.is_empty() {
+      return None;
+    }
+    let candidates: Vec<(i32, i32)> = rest.iter().copied().filter(|&c| near(&group, c, 2)).collect();
+    let next = if candidates.is_empty() {
+      rest[rng.random_range(0..rest.len())]
+    } else {
+      candidates[rng.random_range(0..candidates.len())]
+    };
+    taken.insert(next);
+    group.push(next);
+  }
+  Some(RingParts {
+    lp,
+    ring_dots,
+    pockets,
+    middle,
+    group,
+  })
+}
+
+/// Makes one attempt to place a ring, see [`ring`] for the rules. Returns
+/// `None` if the attempt violates them.
+pub(crate) fn try_ring<R: Rng>(width: u32, height: u32, rng: &mut R) -> Option<Vec<(u32, u32)>> {
+  let RingParts {
+    ring_dots,
+    pockets,
+    middle,
+    mut group,
+    ..
+  } = try_ring_parts(width, height, rng)?;
+
+  // The moves come in a random order within each side: the history planes of
+  // the first positions show the last few of them, and the order the ring was
+  // traced in should not leak into those. Only the pockets go first, so that
+  // the group closes around them rather than the other way round.
+  let captured = pockets.len() as i32;
+  let mut rest: Vec<(i32, i32)> = middle.into_iter().chain(ring_dots).collect();
+  rest.shuffle(rng);
+  group.shuffle(rng);
+  let ring_side: Vec<(i32, i32)> = pockets.into_iter().chain(rest).collect();
+  let ring_first = rng.random();
+  let (first, second) = if ring_first {
+    (ring_side, group)
+  } else {
+    (group, ring_side)
+  };
+  let moves: Vec<(u32, u32)> = first
+    .into_iter()
+    .zip(second)
+    .flat_map(|(a, b)| [a, b])
+    .map(|(x, y)| (x as u32, y as u32))
+    .collect();
+
+  // Play it out: the group's dots may also close around a pocket together
+  // with empty cells, and a later dot falling into them could not be put.
+  // Whatever happens, the opening must be legal and capture exactly the
+  // pockets.
+  let mut field = Field::new_from_rng(width, height, rng);
+  let mut player = Player::Red;
+  for &(x, y) in &moves {
+    if !field.put_point(field.to_pos(x, y), player) {
+      return None;
+    }
+    player = player.next();
+  }
+  let (ring_player, group_player) = if ring_first {
+    (Player::Red, Player::Black)
+  } else {
+    (Player::Black, Player::Red)
+  };
+  if field.captured_count(ring_player) != 0 || field.captured_count(group_player) != captured {
+    return None;
+  }
+  Some(moves)
+}
+
+/// Places a ring: one player's dots spread along a big loop around the
+/// center of the field, a few cells apart and with some longer stretches left
+/// open, and as many dots of the other player in a loose group inside it,
+/// grown from a cross in the middle, which has captured a few dots of the
+/// first one.
+///
+/// Self-play on its own never plays this: both sides fight where the other
+/// one is, and a loop of distant dots growing far from the fight is invisible
+/// to a network whose layers see only a dozen lines around every cell. The
+/// side inside then never learns to break out while it still can, and the
+/// side outside never learns that it may close the loop. Starting some games
+/// from rings, both learn it from what follows.
+///
+/// Coordinates are counted from 0, so a point has `0 <= x < width` and
+/// `0 <= y < height`. The rules:
+///
+/// 1. Loop. An ellipse with semi-axes of 22-46% of the width and the height,
+///    tilted by an angle drawn uniformly, its center deviating from the field
+///    center by at most a twelfth of the width and the height, its radius
+///    bent by the second and third harmonics with amplitudes below 0.12 each.
+///    Its cells are joined by king steps, every one needed, number at least
+///    16, and stay a line clear of every edge.
+/// 2. Holes. Up to 3 stretches of the loop, each 3 to a quarter of its
+///    length, get no dots, with weights 4 : 2 : 1 : 1 for 0 to 3 of them, so
+///    half of the rings go all around and the rest come down to a quarter
+///    built.
+/// 3. Ring. The rest of the loop gets evenly spaced dots, the spacing along
+///    it for the whole ring drawn from 2, 3, 4, 4, 4, 5, 5, 5 and 6 king
+///    steps, every step off it by one either way with a chance of 15%. Then every dot moves to a random free
+///    neighbouring cell with a chance drawn for the ring from 0 to 1/2. The
+///    dots never enclose anything already.
+/// 4. Middle. A [`cross`] or a [`triple_cross`], with weights 8 : 1, moved to
+///    the center of the loop, the rounding of the move drawn half a line
+///    either way. Either of its sides goes to the ring's player.
+/// 5. Pockets. 1 to 3 pockets of the ring's player's dots, each a cell, a
+///    domino or a tromino with weights 3 : 2 : 1 for the sizes, with the
+///    other player's dots on every side of its cells, so that it is
+///    captured: 1 to 9 dots in all. With a chance of 3/4 a pocket goes around
+///    one of the ring's player's dots of the middle, the main target of the
+///    local fight, if one fits; otherwise it lies within three king steps of
+///    the other player's dots placed before it. It leaves the side inside
+///    ahead, as it gets when the ring builder gives up the local fight for the
+///    loop.
+/// 6. Group. The other player's dots, as many as the ring's player's on the
+///    ring, in the middle and in the pockets together. They keep 1, 2 or 3
+///    king steps from the loop, with weights 1 : 3 : 1, and so do the middle
+///    and the pockets. They are its side of the middle, the ones around the
+///    pockets, up to two more seeds of clusters at least four king steps away
+///    from them, with weights 6 : 3 : 1 for 0 to 2 of them, and the rest grown
+///    from all of these, each within two king steps of an earlier one.
+/// 7. Sides. The ring goes to either player with equal probability. The
+///    pockets are the first moves of the ring's player, the other moves of
+///    each side come in a random order. The moves are played out, and must be
+///    legal and capture the pockets and nothing else.
+///
+/// A drawn ring that breaks the rules is drawn again. Placements are not
+/// equally likely, but every shape is as likely as its mirror images.
+///
+/// Must only be called when [`ring_fits`] holds.
+pub fn ring<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
+  debug_assert!(ring_fits(width, height));
+  loop {
+    if let Some(result) = try_ring(width, height, rng) {
+      return result;
+    }
   }
 }
