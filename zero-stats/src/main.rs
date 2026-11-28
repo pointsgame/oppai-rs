@@ -3,6 +3,7 @@
 //! the networks predict. Every report takes the files it reads as arguments,
 //! so it works with any layout of the run's files and any model config.
 
+mod analyze;
 mod chains;
 mod common;
 mod dead;
@@ -255,6 +256,57 @@ fn cli() -> Command {
             .action(ArgAction::Append),
         ),
     )
+    .subcommand(
+      Command::new("analyze")
+        .about("What a network makes of one recorded game, position by position, optionally with search at some of them")
+        .arg(Arg::new("device").long("device").short('d').help(DEVICE_HELP).default_value("auto"))
+        .arg(
+          Arg::new("config")
+            .long("config")
+            .help("Model config")
+            .required(true)
+            .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+          Arg::new("model")
+            .long("model")
+            .short('m')
+            .help("Model file")
+            .required(true)
+            .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+          Arg::new("game")
+            .long("game")
+            .short('g')
+            .help("SGF file of the game, its first game is analyzed")
+            .required(true)
+            .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+          Arg::new("from")
+            .long("from")
+            .help("First position to print")
+            .default_value("0")
+            .value_parser(value_parser!(usize)),
+        )
+        .arg(
+          Arg::new("search-at")
+            .long("search-at")
+            .short('s')
+            .help("Positions, by the number of moves before them, to run the search at")
+            .num_args(1..)
+            .value_parser(value_parser!(usize)),
+        )
+        .arg(
+          Arg::new("visits")
+            .long("visits")
+            .short('v')
+            .help("Search iterations at every position of --search-at")
+            .default_value("1000")
+            .value_parser(value_parser!(u32)),
+        ),
+    )
 }
 
 fn main() -> Result<()> {
@@ -311,6 +363,20 @@ fn main() -> Result<()> {
         blanks,
       })
     }
+    Some(("analyze", m)) => analyze::run(analyze::AnalyzeParams {
+      device: m.get_one::<String>("device").unwrap().clone(),
+      config: m.get_one::<PathBuf>("config").unwrap().clone(),
+      model: m.get_one::<PathBuf>("model").unwrap().clone(),
+      game: m.get_one::<PathBuf>("game").unwrap().clone(),
+      from: *m.get_one::<usize>("from").unwrap(),
+      search_at: m
+        .get_many::<usize>("search-at")
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect(),
+      visits: *m.get_one::<u32>("visits").unwrap(),
+    }),
     _ => unreachable!(),
   }
 }
