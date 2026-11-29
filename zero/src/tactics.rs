@@ -6,8 +6,6 @@
 //! its layers reach, and only approximately, so the cells where a capture is
 //! possible are given to it directly, and so are the cells the capture takes:
 //! those lie inside the loop, possibly far from the cell that closes it.
-//! Ladders, chases where every move threatens a capture, run further still,
-//! so the moves that start one are given as well.
 //!
 //! The meaning of every plane is fixed once a network has been trained on it.
 //! A new tactical feature becomes a plane of its own rather than a change to
@@ -16,23 +14,14 @@
 use oppai_common::trajectory::{Trajectory, build_trajectories};
 use oppai_field::field::{Field, Pos};
 use oppai_field::player::Player;
-use oppai_ladders::ladders::ladder_starts;
 
 /// The number of planes marking the cells where a player captures, the first
 /// of the planes [`Tactics`] provides.
 pub const CAPTURE_CHANNELS: usize = 4;
 
-/// The index of the first of the ladder planes among the planes [`Tactics`]
-/// provides.
-pub const LADDER_PLANE: usize = 2 * CAPTURE_CHANNELS;
-
-/// The number of planes marking ladders.
-pub const LADDER_CHANNELS: usize = 2;
-
 /// The number of input planes [`Tactics`] provides, see [`Tactics::plane`]:
-/// the cells where a player captures, then the cells those captures take,
-/// then the ladders.
-pub const TACTICAL_CHANNELS: usize = LADDER_PLANE + LADDER_CHANNELS;
+/// the cells where a player captures, then the cells those captures take.
+pub const TACTICAL_CHANNELS: usize = 2 * CAPTURE_CHANNELS;
 
 /// The longest trajectory the planes mark.
 const MAX_LENGTH: u32 = 2;
@@ -49,14 +38,7 @@ const MAX_LENGTH: u32 = 2;
 ///    the capturing dots themselves. These are the enemy's dots, the empty
 ///    cells enclosed with them, and the player's own dots that the enemy had
 ///    captured and the capture frees. Planes 5 and 7 so mark the dots of the
-///    player to move that are at risk;
-/// 8. the player to move starts a ladder with a dot here: the dot is one of a
-///    pair of plane 2, and after it the opponent can't prevent losing some of
-///    its dots, see [`ladder_starts`]. Which ones is the opponent's choice, so
-///    no plane marks them: in a fork it saves the larger of the threatened
-///    groups, and a chase can end in a capture away from the pair it started
-///    with;
-/// 9. the same for the opponent.
+///    player to move that are at risk.
 ///
 /// The sets of cells are the trajectories of length 1 and 2 of
 /// [`build_trajectories`]: the cells where a player's dots capture, every one
@@ -65,29 +47,19 @@ const MAX_LENGTH: u32 = 2;
 /// the first, is still listed.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Tactics {
-  planes: Vec<u16>,
+  planes: Vec<u8>,
 }
 
 impl Tactics {
   /// The tactical planes of `field` with `player` to move. The trajectories
-  /// are built, their captures found and the ladders solved by playing and
-  /// undoing moves, so `field` is left as it was.
+  /// are built and their captures found by playing and undoing moves, so
+  /// `field` is left as it was.
   pub fn new(field: &mut Field, player: Player) -> Self {
     let mut planes = vec![0; field.length()];
     let mut empty_board = vec![0; field.length()];
-    let players = [player, player.next()];
-    let trajectories: [Vec<Trajectory<2>>; 2] =
-      players.map(|player| build_trajectories(field, player, MAX_LENGTH, &mut empty_board, &|| false));
-    for (i, player) in players.into_iter().enumerate() {
-      let counters: Vec<Pos> = trajectories[1 - i]
-        .iter()
-        .filter(|trajectory| trajectory.points.len() == 1)
-        .map(|trajectory| trajectory.points[0])
-        .collect();
-      for pos in ladder_starts(field, player, &trajectories[i], &counters, &|| false) {
-        planes[pos] |= 1 << (LADDER_PLANE + i);
-      }
-      for trajectory in &trajectories[i] {
+    for (i, player) in [player, player.next()].into_iter().enumerate() {
+      let trajectories: Vec<Trajectory<2>> = build_trajectories(field, player, MAX_LENGTH, &mut empty_board, &|| false);
+      for trajectory in &trajectories {
         let plane = (trajectory.points.len() - 1) * 2 + i;
         for &pos in &trajectory.points {
           planes[pos] |= 1 << plane;
@@ -112,7 +84,7 @@ impl Tactics {
   }
 }
 
-/// Sets `bits` in `planes` for the cells that putting the dots of `player` at
+/// Sets `bit` in `planes` for the cells that putting the dots of `player` at
 /// `points` makes its own, other than `points` themselves, and undoes the
 /// moves. Only the cells a move changes can change their owner, and the move
 /// records each with its value from before. A move of `player` only ever
@@ -120,7 +92,7 @@ impl Tactics {
 /// its own dots and binds its ring. So a cell owned by `player` after a move is
 /// taken by it if any value it had before is not, and the second move of a
 /// pair finds the first dot already owned.
-fn mark_taken(field: &mut Field, player: Player, points: &[Pos], planes: &mut [u16], bits: u16) {
+fn mark_taken(field: &mut Field, player: Player, points: &[Pos], planes: &mut [u8], bit: u8) {
   let mut put = 0;
   for &pos in points {
     if !field.put_point(pos, player) {
@@ -129,7 +101,7 @@ fn mark_taken(field: &mut Field, player: Player, points: &[Pos], planes: &mut [u
     put += 1;
     for (changed, old) in field.last_cell_changes() {
       if changed != pos && !old.is_owner(player) && field.cell(changed).is_owner(player) {
-        planes[changed] |= bits;
+        planes[changed] |= bit;
       }
     }
   }
