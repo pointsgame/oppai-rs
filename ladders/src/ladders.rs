@@ -565,52 +565,64 @@ pub fn ladders<SS: Fn() -> bool>(
   (best_move, best.score, best.depth)
 }
 
-pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_stop: &SS) -> HashSet<Pos> {
+/// The moves of `player` that start a ladder: the points of its trajectories
+/// of two points after which it captures whatever the defender does. A move
+/// that captures at once, the point of a trajectory of one point, is not a
+/// start.
+///
+/// `trajectories` are the trajectories of `player` of one and two points and
+/// `counters` the defender's immediate captures, the points of its
+/// trajectories of one point, both as [`build_trajectories`] builds them, so
+/// that a caller that has them already doesn't build them again.
+pub fn ladder_starts<SS: Fn() -> bool>(
+  field: &mut Field,
+  player: Player,
+  trajectories: &[Trajectory<2>],
+  counters: &[Pos],
+  should_stop: &SS,
+) -> Vec<Pos> {
   let mut search = Search::new(field, player, should_stop);
-  let trajectories = search.root_trajectories(field);
-  let counters = search.root_counters(field);
+  let counters: Captures = counters.iter().copied().collect();
+  let current = field.score(player);
+  let captures: SmallVec<[Pos; 8]> = trajectories
+    .iter()
+    .filter(|trajectory| trajectory.points.len() == 1)
+    .map(|trajectory| trajectory.points[0])
+    .collect();
   // a point is evaluated once even if it belongs to several trajectories
   let mut tried = HashSet::new();
-
-  let current = field.score(player);
-
-  let mut moves = HashSet::new();
+  let mut starts = Vec::new();
 
   for trajectory in trajectories {
     if should_stop() {
       break;
     }
 
-    match *trajectory.points.as_slice() {
-      [pos] => {
-        moves.insert(pos);
+    let [pos1, pos2] = *trajectory.points.as_slice() else {
+      continue;
+    };
+    for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
+      if captures.contains(&our_pos) || !tried.insert(our_pos) || !search.put_attacker_point(field, our_pos) {
+        continue;
       }
-      [pos1, pos2] => {
-        for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
-          if moves.contains(&our_pos) || !tried.insert(our_pos) || !search.put_attacker_point(field, our_pos) {
-            continue;
-          }
-          let outcome = search.evaluate(
-            field,
-            our_pos,
-            (other_pos, trajectory.score),
-            &Captures::new(),
-            &counters,
-            i32::MAX,
-            0,
-            0,
-            current,
-            current + 1,
-          );
-          field.undo();
-          if outcome.score > current && !should_stop() {
-            moves.insert(our_pos);
-          }
-        }
+      let outcome = search.evaluate(
+        field,
+        our_pos,
+        (other_pos, trajectory.score),
+        &Captures::new(),
+        &counters,
+        i32::MAX,
+        0,
+        0,
+        current,
+        current + 1,
+      );
+      field.undo();
+      if outcome.score > current && !should_stop() {
+        starts.push(our_pos);
       }
-      _ => unreachable!("Trajectory with {} points", trajectory.points.len()),
     }
   }
 
-  moves
+  starts
 }

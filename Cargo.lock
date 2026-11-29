@@ -7366,6 +7366,7 @@ dependencies = [
  "num-traits",
  "oppai-common",
  "oppai-field",
+ "oppai-ladders",
  "oppai-rotate",
  "rand 0.10.3",
  "rand_distr",

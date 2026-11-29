@@ -14,7 +14,7 @@ use burn::tensor::{bf16, f16};
 use burn_pack::{DType, Reader};
 use oppai_zero::{
   field_features::{CHANNELS, GLOBAL_FEATURES, HISTORY_CHANNELS},
-  tactics::{CAPTURE_CHANNELS, TACTICAL_CHANNELS},
+  tactics::{CAPTURE_CHANNELS, LADDER_PLANE, TACTICAL_CHANNELS},
 };
 use oppai_zero_burn::model::SCORE_BELIEF_OFFSETS;
 use std::{collections::BTreeMap, path::PathBuf};
@@ -38,7 +38,13 @@ fn plane_groups() -> Vec<(String, std::ops::Range<usize>)> {
   ];
   for i in 0..TACTICAL_CHANNELS {
     let c = board + HISTORY_CHANNELS + i;
-    let kind = if i < CAPTURE_CHANNELS { "tactics" } else { "areas" };
+    let kind = if i < CAPTURE_CHANNELS {
+      "tactics"
+    } else if i < LADDER_PLANE {
+      "areas"
+    } else {
+      "ladders"
+    };
     groups.push((format!("{kind} {c}"), c..c + 1));
   }
   groups

@@ -2,7 +2,7 @@ use crate::field_features::{
   CHANNELS, GLOBAL_FEATURES, GLOBAL_SHORTFALL, SCORE_ONE_HOT_SIZE, add_unrotated_policy, field_features, global,
   rotation_sizes, score_one_hot,
 };
-use crate::tactics::{CAPTURE_CHANNELS, TACTICAL_CHANNELS, Tactics};
+use crate::tactics::{CAPTURE_CHANNELS, LADDER_PLANE, TACTICAL_CHANNELS, Tactics};
 use ndarray::prelude::{Array2, array, s};
 use oppai_field::construct_field::construct_field;
 use oppai_field::field::Field;
@@ -495,7 +495,13 @@ fn tactical_planes(field: &Field, player: Player) -> Vec<Array2<f64>> {
 /// The area planes: the cells the captures of the capture planes take, in the
 /// same order.
 fn area_planes(field: &Field, player: Player) -> Vec<Array2<f64>> {
-  all_tactical_planes(field, player)[CAPTURE_CHANNELS..].to_vec()
+  all_tactical_planes(field, player)[CAPTURE_CHANNELS..LADDER_PLANE].to_vec()
+}
+
+/// The ladder planes: the starts of the ladders of the player to move and of
+/// the opponent.
+fn ladder_planes(field: &Field, player: Player) -> Vec<Array2<f64>> {
+  all_tactical_planes(field, player)[LADDER_PLANE..].to_vec()
 }
 
 #[test]
@@ -670,6 +676,77 @@ fn tactical_planes_rotate_with_the_board() {
   }
 }
 
+/// The attacker's dot at the top starts a ladder: after it, the threat to close
+/// the ring on the right chases the opponent's dots along the diagonal into the
+/// lone dot of the attacker.
+#[test]
+fn ladder_planes_mark_a_working_ladder() {
+  let field = construct_field(
+    &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
+    "
+    .........
+    ......a..
+    .........
+    .........
+    ..aA.....
+    .aAAa....
+    ..aa.....
+    .........
+    ",
+  );
+  let mut start = Array2::<f64>::zeros((8, 9));
+  start[(3, 3)] = 1.0;
+  let empty = Array2::<f64>::zeros((8, 9));
+
+  assert_eq!(ladder_planes(&field, Player::Red), vec![start.clone(), empty.clone()]);
+  assert_eq!(ladder_planes(&field, Player::Black), vec![empty, start]);
+}
+
+/// A dot threatening two groups at once starts a ladder too: the opponent can
+/// save only one of them.
+#[test]
+fn ladder_planes_mark_a_fork() {
+  let field = construct_field(
+    &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
+    "
+    ......
+    .aa...
+    .AA...
+    .aaAa.
+    ......
+    ",
+  );
+  let mut start = Array2::<f64>::zeros((5, 6));
+  start[(2, 3)] = 1.0;
+  let empty = Array2::<f64>::zeros((5, 6));
+
+  assert_eq!(ladder_planes(&field, Player::Red), vec![start, empty]);
+}
+
+/// Without the attacker's dot at the end of the diagonal the chased dots
+/// escape, so no ladder is marked, while the capture planes still mark the
+/// threat.
+#[test]
+fn ladder_planes_skip_an_escaping_ladder() {
+  let field = construct_field(
+    &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
+    "
+    .........
+    .........
+    .........
+    .........
+    ..aA.....
+    .aAAa....
+    ..aa.....
+    .........
+    ",
+  );
+  let empty = Array2::<f64>::zeros((8, 9));
+
+  assert!(tactical_planes(&field, Player::Red)[2].sum() > 0.0);
+  assert_eq!(ladder_planes(&field, Player::Red), vec![empty.clone(); 2]);
+}
+
 /// Building the trajectories plays and undoes moves, and leaves the field as
 /// it was.
 #[test]
@@ -698,6 +775,25 @@ fn tactics_leave_the_field_unchanged() {
   let tactics = Tactics::new(&mut field, Player::Black);
   assert!((0..field.length()).any(|pos| tactics.plane(1, pos)));
   assert!((0..field.length()).any(|pos| tactics.plane(1 + CAPTURE_CHANNELS, pos)));
+  assert_eq!(state(&field), before);
+
+  // The same with a ladder to solve.
+  let mut field = construct_field(
+    &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
+    "
+    .........
+    ......a..
+    .........
+    .........
+    ..aA.....
+    .aAAa....
+    ..aa.....
+    .........
+    ",
+  );
+  let before = state(&field);
+  let tactics = Tactics::new(&mut field, Player::Black);
+  assert!((0..field.length()).any(|pos| tactics.plane(LADDER_PLANE + 1, pos)));
   assert_eq!(state(&field), before);
 }
 
