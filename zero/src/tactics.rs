@@ -51,11 +51,9 @@ const MAX_LENGTH: u32 = 2;
 ///    captured and the capture frees. Planes 5 and 7 so mark the dots of the
 ///    player to move that are at risk;
 /// 8. the player to move starts a ladder with a dot here: the dot is one of a
-///    pair of plane 2, and after it the opponent can't prevent losing some of
-///    its dots, see [`ladder_starts`]. Which ones is the opponent's choice, so
-///    no plane marks them: in a fork it saves the larger of the threatened
-///    groups, and a chase can end in a capture away from the pair it started
-///    with;
+///    pair of plane 2, and after it the opponent can't save the dots the pair
+///    encloses, see [`ladder_starts`]. A fork, a dot threatening two groups at
+///    once, isn't marked, since the opponent saves the group of its choice;
 /// 9. the same for the opponent.
 ///
 /// The sets of cells are the trajectories of length 1 and 2 of

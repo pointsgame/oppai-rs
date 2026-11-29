@@ -235,12 +235,11 @@ fn ladders_side_capture_2() {
   assert_eq!(score, 2);
   assert_eq!(depth, 10);
 
+  // The attacked points escape to the edge at 0:8 where they can't be
+  // enclosed; the long line captures other points, so it isn't a ladder.
   let (trajectories, counters) = root(&mut field, Player::Red);
   let starts = ladder_starts(&mut field, Player::Red, &trajectories, &counters, &|| false);
-  assert_eq!(
-    starts.into_iter().collect::<HashSet<_>>(),
-    HashSet::from([field.to_pos(3, 8)])
-  );
+  assert_eq!(starts.into_iter().collect::<HashSet<_>>(), HashSet::new());
 }
 
 #[test]
@@ -355,12 +354,11 @@ fn ladders_fork() {
   assert_eq!(score, 1);
   assert_eq!(depth, 1);
 
+  // A fork isn't a ladder: black saves the group of its choice by blocking its
+  // threat, so neither group is captured whatever black does.
   let (trajectories, counters) = root(&mut field, Player::Red);
   let starts = ladder_starts(&mut field, Player::Red, &trajectories, &counters, &|| false);
-  assert_eq!(
-    starts.into_iter().collect::<HashSet<_>>(),
-    HashSet::from([field.to_pos(3, 2)])
-  );
+  assert_eq!(starts.into_iter().collect::<HashSet<_>>(), HashSet::new());
 }
 
 #[test]
@@ -383,12 +381,11 @@ fn ladders_fork_deep() {
   assert_eq!(score, 1);
   assert_eq!(depth, 2);
 
+  // The line captures the lone black point at 2:1 rather than the attacked
+  // ones, which escape, so it isn't a ladder of them.
   let (trajectories, counters) = root(&mut field, Player::Red);
   let starts = ladder_starts(&mut field, Player::Red, &trajectories, &counters, &|| false);
-  assert_eq!(
-    starts.into_iter().collect::<HashSet<_>>(),
-    HashSet::from([field.to_pos(2, 2)])
-  );
+  assert_eq!(starts.into_iter().collect::<HashSet<_>>(), HashSet::new());
 }
 
 #[test]
@@ -581,14 +578,12 @@ fn ladders_viable_complex() {
   assert_eq!(score, 7);
 
   // 4:4, 4:6 and 6:6 also start capturing trajectories, but black 4:5
-  // captures the red point at 5:5 which is a part of the red ring; 7:5 wins a
-  // point on its own
+  // captures the red point at 5:5 which is a part of the red ring. 5:3 and
+  // 7:5 capture their targets only with nets closing away from the escaped
+  // black points, which the solver doesn't search.
   let (trajectories, counters) = root(&mut field, Player::Red);
   let starts = ladder_starts(&mut field, Player::Red, &trajectories, &counters, &|| false);
-  assert_eq!(
-    starts.into_iter().collect::<HashSet<_>>(),
-    HashSet::from([field.to_pos(5, 3), field.to_pos(7, 5)])
-  );
+  assert_eq!(starts.into_iter().collect::<HashSet<_>>(), HashSet::new());
 }
 
 #[test]
@@ -755,22 +750,19 @@ fn ladders_unrelated_counter_capture() {
   assert_eq!(score, 1);
   assert_eq!(depth, 1);
 
+  // The double threat is a fork, which isn't a ladder of either group.
   let (trajectories, counters) = root(&mut field, Player::Red);
   let starts = ladder_starts(&mut field, Player::Red, &trajectories, &counters, &|| false);
-  assert_eq!(
-    starts.into_iter().collect::<HashSet<_>>(),
-    HashSet::from([field.to_pos(3, 2)])
-  );
+  assert_eq!(starts.into_iter().collect::<HashSet<_>>(), HashSet::new());
 }
 
 // Black le threatens three captures, and red jf captures a black point
 // removing all of them. Then black kd threatens both md and a wide net at lh
-// around the whole red chain, so le starts a working ladder. The ring of the
-// wide net goes through kd but closes next to the black points mg and ki,
-// which the chase has already marked, and the search for the attacker's
-// threats only looks next to the unmarked part of its group, so it misses
-// the net. Searching the whole group would find it at the cost of walking
-// the whole wall at every step of long ladders.
+// around the whole red chain, so le starts a working ladder, and so do kd and
+// lh. But every one of them goes on with a wide net closing away from the
+// escaped red point, and the solver continues a chase only next to the
+// escape, so it misses them. Searching the nets would mean walking the whole
+// wall at every step of long ladders.
 #[test]
 fn ladders_wide_net() {
   let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
@@ -792,11 +784,36 @@ fn ladders_wide_net() {
     ",
   );
 
-  // le, which is 11:4, is missing
   let (trajectories, counters) = root(&mut field, Player::Black);
   let starts = ladder_starts(&mut field, Player::Black, &trajectories, &counters, &|| false);
+  assert_eq!(starts.into_iter().collect::<HashSet<_>>(), HashSet::new());
+}
+
+// The ladder of `ladders_capture_1` with black able to capture the red points
+// at 11:5 and 12:5 with 12:6. The capture is far from the chase and doesn't
+// disturb any of the red threats, so it doesn't save the chased points.
+#[test]
+fn ladders_unrelated_counter_capture_ladder() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(
+    &mut rng,
+    "
+    .................
+    ......a..........
+    .................
+    .................
+    ..aA.......AA....
+    .aAAa.....AaaA...
+    ..aa.......A.....
+    .................
+    ",
+  );
+
+  let (trajectories, counters) = root(&mut field, Player::Red);
+  assert_eq!(counters, vec![field.to_pos(12, 6)]);
+  let starts = ladder_starts(&mut field, Player::Red, &trajectories, &counters, &|| false);
   assert_eq!(
     starts.into_iter().collect::<HashSet<_>>(),
-    HashSet::from([field.to_pos(10, 3), field.to_pos(11, 7)])
+    HashSet::from([field.to_pos(3, 3)])
   );
 }

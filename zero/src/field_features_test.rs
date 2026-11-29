@@ -702,10 +702,10 @@ fn ladder_planes_mark_a_working_ladder() {
   assert_eq!(ladder_planes(&field, Player::Black), vec![empty, start]);
 }
 
-/// A dot threatening two groups at once starts a ladder too: the opponent can
-/// save only one of them.
+/// A dot threatening two groups at once doesn't start a ladder: the opponent
+/// saves the group of its choice, so neither is sure to be captured.
 #[test]
-fn ladder_planes_mark_a_fork() {
+fn ladder_planes_skip_a_fork() {
   let field = construct_field(
     &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
     "
@@ -716,11 +716,10 @@ fn ladder_planes_mark_a_fork() {
     ......
     ",
   );
-  let mut start = Array2::<f64>::zeros((5, 6));
-  start[(2, 3)] = 1.0;
   let empty = Array2::<f64>::zeros((5, 6));
 
-  assert_eq!(ladder_planes(&field, Player::Red), vec![start, empty]);
+  assert_eq!(tactical_planes(&field, Player::Red)[2][(2, 3)], 1.0);
+  assert_eq!(ladder_planes(&field, Player::Red), vec![empty.clone(), empty]);
 }
 
 /// Without the attacker's dot at the end of the diagonal the chased dots
