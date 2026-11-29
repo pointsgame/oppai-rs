@@ -2,7 +2,7 @@ use crate::field_features::{
   CHANNELS, GLOBAL_FEATURES, GLOBAL_SHORTFALL, SCORE_ONE_HOT_SIZE, add_unrotated_policy, field_features, global,
   rotation_sizes, score_one_hot,
 };
-use crate::tactics::{TACTICAL_CHANNELS, Tactics};
+use crate::tactics::{CAPTURE_CHANNELS, TACTICAL_CHANNELS, Tactics};
 use ndarray::prelude::{Array2, array, s};
 use oppai_field::construct_field::construct_field;
 use oppai_field::field::Field;
@@ -474,9 +474,8 @@ fn unrotated_policy_points_back_at_the_field() {
   }
 }
 
-/// The tactical planes, from channel 13 on: the cells where the player to move
-/// and the opponent capture with one dot, then with two.
-fn tactical_planes(field: &Field, player: Player) -> Vec<Array2<f64>> {
+/// The tactical planes, from channel 13 on.
+fn all_tactical_planes(field: &Field, player: Player) -> Vec<Array2<f64>> {
   let features = field_features::<f64>(field, player, field.width(), field.height(), 0);
   (0..TACTICAL_CHANNELS)
     .map(|plane| {
@@ -485,6 +484,18 @@ fn tactical_planes(field: &Field, player: Player) -> Vec<Array2<f64>> {
         .to_owned()
     })
     .collect()
+}
+
+/// The capture planes: the cells where the player to move and the opponent
+/// capture with one dot, then with two.
+fn tactical_planes(field: &Field, player: Player) -> Vec<Array2<f64>> {
+  all_tactical_planes(field, player)[..CAPTURE_CHANNELS].to_vec()
+}
+
+/// The area planes: the cells the captures of the capture planes take, in the
+/// same order.
+fn area_planes(field: &Field, player: Player) -> Vec<Array2<f64>> {
+  all_tactical_planes(field, player)[CAPTURE_CHANNELS..].to_vec()
 }
 
 #[test]
@@ -516,7 +527,25 @@ fn tactical_planes_mark_a_one_dot_capture() {
   // The same capture, read from the side of the opponent.
   assert_eq!(
     tactical_planes(&field, Player::Black),
-    vec![empty.clone(), capture, empty.clone(), empty]
+    vec![empty.clone(), capture, empty.clone(), empty.clone()]
+  );
+
+  // The capture takes the enclosed dot.
+  #[rustfmt::skip]
+  let taken = array![
+    [0., 0., 0., 0., 0.],
+    [0., 0., 0., 0., 0.],
+    [0., 0., 1., 0., 0.],
+    [0., 0., 0., 0., 0.],
+    [0., 0., 0., 0., 0.],
+  ];
+  assert_eq!(
+    area_planes(&field, Player::Red),
+    vec![taken.clone(), empty.clone(), empty.clone(), empty.clone()]
+  );
+  assert_eq!(
+    area_planes(&field, Player::Black),
+    vec![empty.clone(), taken, empty.clone(), empty]
   );
 }
 
@@ -548,8 +577,61 @@ fn tactical_planes_mark_a_two_dot_capture() {
   );
   assert_eq!(
     tactical_planes(&field, Player::Black),
-    vec![empty.clone(), empty.clone(), empty, pair]
+    vec![empty.clone(), empty.clone(), empty.clone(), pair]
   );
+
+  #[rustfmt::skip]
+  let taken = array![
+    [0., 0., 0., 0., 0.],
+    [0., 0., 0., 0., 0.],
+    [0., 0., 1., 0., 0.],
+    [0., 0., 0., 0., 0.],
+    [0., 0., 0., 0., 0.],
+  ];
+  assert_eq!(
+    area_planes(&field, Player::Red),
+    vec![empty.clone(), empty.clone(), taken.clone(), empty.clone()]
+  );
+  assert_eq!(
+    area_planes(&field, Player::Black),
+    vec![empty.clone(), empty.clone(), empty, taken]
+  );
+}
+
+/// A capture takes the empty cells it encloses along with the enemy's dots,
+/// but not the dot that closes the loop. A dot on the empty cell captures too,
+/// with a smaller loop, so that cell is both a capturing cell and one the
+/// other capture takes.
+#[test]
+fn area_planes_mark_enclosed_empty_cells() {
+  let field = construct_field(
+    &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
+    "
+    ......
+    ..aa..
+    .aA.a.
+    ..a...
+    ......
+    ",
+  );
+  #[rustfmt::skip]
+  let capture = array![
+    [0., 0., 0., 0., 0., 0.],
+    [0., 0., 0., 0., 0., 0.],
+    [0., 0., 0., 1., 0., 0.],
+    [0., 0., 0., 1., 0., 0.],
+    [0., 0., 0., 0., 0., 0.],
+  ];
+  #[rustfmt::skip]
+  let taken = array![
+    [0., 0., 0., 0., 0., 0.],
+    [0., 0., 0., 0., 0., 0.],
+    [0., 0., 1., 1., 0., 0.],
+    [0., 0., 0., 0., 0., 0.],
+    [0., 0., 0., 0., 0., 0.],
+  ];
+  assert_eq!(tactical_planes(&field, Player::Red)[0], capture);
+  assert_eq!(area_planes(&field, Player::Red)[0], taken);
 }
 
 /// The tactical planes are read under the rotation like every other plane, so
@@ -568,8 +650,9 @@ fn tactical_planes_rotate_with_the_board() {
     ",
   );
   let (width, height) = rotation_sizes(field.width(), field.height());
-  let expected = tactical_planes(&field, Player::Red);
-  assert!(expected.iter().any(|plane| plane.sum() > 0.0));
+  let expected = all_tactical_planes(&field, Player::Red);
+  assert!(expected[..CAPTURE_CHANNELS].iter().any(|plane| plane.sum() > 0.0));
+  assert!(expected[CAPTURE_CHANNELS..].iter().any(|plane| plane.sum() > 0.0));
   for rotation in 0..oppai_rotate::rotate::ROTATIONS {
     let features = field_features::<f64>(&field, Player::Red, width, height, rotation);
     for (plane, expected) in expected.iter().enumerate() {
@@ -614,6 +697,7 @@ fn tactics_leave_the_field_unchanged() {
   let before = state(&field);
   let tactics = Tactics::new(&mut field, Player::Black);
   assert!((0..field.length()).any(|pos| tactics.plane(1, pos)));
+  assert!((0..field.length()).any(|pos| tactics.plane(1 + CAPTURE_CHANNELS, pos)));
   assert_eq!(state(&field), before);
 }
 

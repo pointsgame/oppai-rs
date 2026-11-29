@@ -4,7 +4,8 @@
 //! Whether a dot captures depends on a closed loop around the enemy's dots,
 //! which can run across much of the board. A network sees that only as far as
 //! its layers reach, and only approximately, so the cells where a capture is
-//! possible are given to it directly.
+//! possible are given to it directly, and so are the cells the capture takes:
+//! those lie inside the loop, possibly far from the cell that closes it.
 //!
 //! The meaning of every plane is fixed once a network has been trained on it.
 //! A new tactical feature becomes a plane of its own rather than a change to
@@ -14,8 +15,13 @@ use oppai_common::trajectory::{Trajectory, build_trajectories};
 use oppai_field::field::{Field, Pos};
 use oppai_field::player::Player;
 
-/// The number of input planes [`Tactics`] provides, see [`Tactics::plane`].
-pub const TACTICAL_CHANNELS: usize = 4;
+/// The number of planes marking the cells where a player captures, the first
+/// of the planes [`Tactics`] provides.
+pub const CAPTURE_CHANNELS: usize = 4;
+
+/// The number of input planes [`Tactics`] provides, see [`Tactics::plane`]:
+/// the cells where a player captures, then the cells those captures take.
+pub const TACTICAL_CHANNELS: usize = 2 * CAPTURE_CHANNELS;
 
 /// The longest trajectory the planes mark.
 const MAX_LENGTH: u32 = 2;
@@ -26,7 +32,13 @@ const MAX_LENGTH: u32 = 2;
 /// 1. the opponent captures with a dot here;
 /// 2. the cell is one of two where the player to move captures with a dot in
 ///    each;
-/// 3. the same for the opponent.
+/// 3. the same for the opponent;
+/// 4. to 7. the cells the captures of planes 0 to 3 take: plane `k + 4` marks
+///    every cell that some capture of plane `k` makes its player's, other than
+///    the capturing dots themselves. These are the enemy's dots, the empty
+///    cells enclosed with them, and the player's own dots that the enemy had
+///    captured and the capture frees. Planes 5 and 7 so mark the dots of the
+///    player to move that are at risk.
 ///
 /// The sets of cells are the trajectories of length 1 and 2 of
 /// [`build_trajectories`]: the cells where a player's dots capture, every one
@@ -40,7 +52,8 @@ pub struct Tactics {
 
 impl Tactics {
   /// The tactical planes of `field` with `player` to move. The trajectories
-  /// are built by playing and undoing moves, so `field` is left as it was.
+  /// are built and their captures found by playing and undoing moves, so
+  /// `field` is left as it was.
   pub fn new(field: &mut Field, player: Player) -> Self {
     let mut planes = vec![0; field.length()];
     let mut empty_board = vec![0; field.length()];
@@ -51,6 +64,13 @@ impl Tactics {
         for &pos in &trajectory.points {
           planes[pos] |= 1 << plane;
         }
+        mark_taken(
+          field,
+          player,
+          &trajectory.points,
+          &mut planes,
+          1 << (plane + CAPTURE_CHANNELS),
+        );
       }
     }
     Tactics { planes }
@@ -61,5 +81,31 @@ impl Tactics {
   #[inline]
   pub fn plane(&self, plane: usize, pos: Pos) -> bool {
     self.planes[pos] & (1 << plane) != 0
+  }
+}
+
+/// Sets `bit` in `planes` for the cells that putting the dots of `player` at
+/// `points` makes its own, other than `points` themselves, and undoes the
+/// moves. Only the cells a move changes can change their owner, and the move
+/// records each with its value from before. A move of `player` only ever
+/// moves cells towards it: it captures the enemy's dots and empty cells, frees
+/// its own dots and binds its ring. So a cell owned by `player` after a move is
+/// taken by it if any value it had before is not, and the second move of a
+/// pair finds the first dot already owned.
+fn mark_taken(field: &mut Field, player: Player, points: &[Pos], planes: &mut [u8], bit: u8) {
+  let mut put = 0;
+  for &pos in points {
+    if !field.put_point(pos, player) {
+      break;
+    }
+    put += 1;
+    for (changed, old) in field.last_cell_changes() {
+      if changed != pos && !old.is_owner(player) && field.cell(changed).is_owner(player) {
+        planes[changed] |= bit;
+      }
+    }
+  }
+  for _ in 0..put {
+    field.undo();
   }
 }

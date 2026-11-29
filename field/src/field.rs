@@ -1448,11 +1448,18 @@ impl Field {
   }
 
   pub fn last_changed_cells(&self) -> impl Iterator<Item = Pos> + '_ {
+    self.last_cell_changes().map(|(pos, _)| pos)
+  }
+
+  /// The cells the last move changed, each with its value before the change.
+  /// A cell changed several times by the move is listed once per change, in
+  /// order, so its first entry holds its value from before the move.
+  pub fn last_cell_changes(&self) -> impl Iterator<Item = (Pos, Cell)> + '_ {
     self
       .changes
       .last()
       .into_iter()
-      .flat_map(|change| self.cell_changes[change.cell_changes..].iter().map(|&(pos, _)| pos))
+      .flat_map(|change| self.cell_changes[change.cell_changes..].iter().copied())
   }
 
   pub fn is_corner(&self, pos: Pos) -> bool {
