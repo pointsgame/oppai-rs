@@ -2,11 +2,15 @@ use crate::oppai::{Config, Solver};
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, value_parser};
 use oppai_minimax::minimax::{MinimaxConfig, MinimaxType};
 use oppai_uct::uct::{UcbType, UctConfig, UctKomiType};
+use oppai_wide_minimax::wide_minimax::WideMinimaxConfig;
 
-pub fn groups() -> [ArgGroup; 2] {
+pub fn groups() -> [ArgGroup; 3] {
   [
     ArgGroup::new("Minimax")
       .args(["minimax-type", "rebuild-trajectories"])
+      .multiple(true),
+    ArgGroup::new("WideMinimax")
+      .args(["wide-hash-table-size"])
       .multiple(true),
     ArgGroup::new("UCT")
       .args([
@@ -26,7 +30,7 @@ pub fn groups() -> [ArgGroup; 2] {
   ]
 }
 
-pub fn args() -> [Arg; 21] {
+pub fn args() -> [Arg; 22] {
   [
     Arg::new("solver")
       .short('s')
@@ -66,6 +70,12 @@ pub fn args() -> [Arg; 21] {
          reduces speed dramatically",
       )
       .action(ArgAction::SetTrue),
+    Arg::new("wide-hash-table-size")
+      .long("wide-hash-table-size")
+      .help("Count of elements that hash table for WideMinimax can contain")
+      .num_args(1)
+      .value_parser(value_parser!(usize))
+      .default_value("1048576"),
     Arg::new("radius")
       .long("radius")
       .help(
@@ -209,9 +219,13 @@ pub fn parse_config(matches: &ArgMatches) -> Config {
     hash_table_size: matches.get_one("hash-table-size").copied().unwrap(),
     rebuild_trajectories: matches.get_flag("rebuild-trajectories"),
   };
+  let wide_minimax_config = WideMinimaxConfig {
+    hash_table_size: matches.get_one("wide-hash-table-size").copied().unwrap(),
+  };
   Config {
     uct: uct_config,
     minimax: minimax_config,
+    wide_minimax: wide_minimax_config,
     solver: matches.get_one("solver").copied().unwrap(),
     ladders: matches.get_flag("no-ladders-solver"),
     ladders_score_limit: matches.get_one("ladders-score-limit").copied().unwrap(),

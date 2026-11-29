@@ -1,6 +1,6 @@
 use crate::{
   heuristic::Heuristic, initial::Initial, ladders::Ladders, minimax::Minimax, patterns::Patterns,
-  time_limited_ai::TimeLimitedAI, uct::Uct, zero::Zero, zero::ZeroPolicy,
+  time_limited_ai::TimeLimitedAI, uct::Uct, wide_minimax::WideMinimax, zero::Zero, zero::ZeroPolicy,
 };
 use either::Either;
 use num_traits::Float;
@@ -15,6 +15,7 @@ use oppai_field::{
 use oppai_minimax::minimax::{Minimax as InnerMinimax, MinimaxConfig};
 use oppai_patterns::patterns::Patterns as InnerPatterns;
 use oppai_uct::uct::{UctConfig, UctRoot};
+use oppai_wide_minimax::wide_minimax::{WideMinimax as InnerWideMinimax, WideMinimaxConfig};
 use oppai_zero::{mcgs::PlaySelectionWeight, model::Model, zero::Zero as InnerZero};
 use rand::{Rng, SeedableRng, distr::StandardUniform, prelude::Distribution};
 use std::{
@@ -30,6 +31,7 @@ use strum::{EnumString, VariantNames};
 pub enum Solver {
   Heuristic,
   Minimax,
+  WideMinimax,
   Uct,
   Zero,
   ZeroPolicy,
@@ -39,6 +41,7 @@ pub enum Solver {
 pub struct Config {
   pub uct: UctConfig,
   pub minimax: MinimaxConfig,
+  pub wide_minimax: WideMinimaxConfig,
   pub solver: Solver,
   pub ladders: bool,
   pub ladders_score_limit: u32,
@@ -53,6 +56,7 @@ impl Default for Config {
     Self {
       uct: Default::default(),
       minimax: Default::default(),
+      wide_minimax: Default::default(),
       solver: Solver::Uct,
       ladders: true,
       ladders_score_limit: 0,
@@ -66,12 +70,15 @@ impl Default for Config {
 #[derive(Clone, Debug)]
 pub struct InConfidence {
   pub minimax_depth: u32,
+  pub wide_minimax_depth: u32,
   pub uct_iterations: u32,
   pub zero_iterations: u32,
 }
 
-type SolverAi<N, M> =
-  Either<Either<Heuristic, (Minimax, Heuristic)>, Either<Uct, Either<Zero<N, M>, ZeroPolicy<N, M>>>>;
+type SolverAi<N, M> = Either<
+  Either<Heuristic, Either<(Minimax, Heuristic), WideMinimax>>,
+  Either<Uct, Either<Zero<N, M>, ZeroPolicy<N, M>>>,
+>;
 
 pub struct Oppai<N: Float + Sum + Display + Debug, M: Model<N>> {
   config: Config,
@@ -88,7 +95,10 @@ type InnerAnalysis<N> = Either<
     Either<
       SingleAnalysis<i32, ()>,
       Either<
-        Either<SimpleAnalysis<i32, (), ()>, Either<SingleAnalysis<i32, u32>, SimpleAnalysis<i32, (), ()>>>,
+        Either<
+          SimpleAnalysis<i32, (), ()>,
+          Either<Either<SingleAnalysis<i32, u32>, SimpleAnalysis<i32, (), ()>>, SingleAnalysis<i32, u32>>,
+        >,
         Either<
           SimpleAnalysis<f64, f64, u32>,
           Either<SimpleAnalysis<PlaySelectionWeight<N>, N, u32>, SimpleAnalysis<N, N, ()>>,
@@ -128,8 +138,11 @@ impl<N: Float + Sum + Display + Debug + 'static> OppaiWeight<N> {
       Either::Right(Either::Left(())) => None,
       Either::Right(Either::Right(Either::Left(()))) => None,
       Either::Right(Either::Right(Either::Right(Either::Left(Either::Left(w))))) => Some(w as f64),
-      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Left(())))))) => None,
-      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Right(w)))))) => Some(w as f64),
+      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Left(Either::Left(()))))))) => None,
+      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Left(Either::Right(w))))))) => {
+        Some(w as f64)
+      }
+      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Right(())))))) => None,
       Either::Right(Either::Right(Either::Right(Either::Right(Either::Left(w))))) => Some(w),
       Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(Either::Left(w)))))) => {
         Some(zero_weight_to_f64(w))
@@ -149,8 +162,11 @@ impl<N: Float + Sum + Display + Debug + 'static> OppaiEstimation<N> {
       Either::Right(Either::Left(())) => None,
       Either::Right(Either::Right(Either::Left(e))) => Some(e as f64),
       Either::Right(Either::Right(Either::Right(Either::Left(Either::Left(()))))) => None,
-      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Left(e)))))) => Some(e as f64),
-      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Right(())))))) => None,
+      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Left(Either::Left(e))))))) => {
+        Some(e as f64)
+      }
+      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Left(Either::Right(()))))))) => None,
+      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Right(e)))))) => Some(e as f64),
       Either::Right(Either::Right(Either::Right(Either::Right(Either::Left(e))))) => Some(e),
       Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(Either::Left(e)))))) => e.to_f64(),
       Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(e)))))) => e.to_f64(),
@@ -168,8 +184,11 @@ impl<N: Float + Sum + Display + Debug + 'static> OppaiConfidence<N> {
       Either::Right(Either::Left(())) => None,
       Either::Right(Either::Right(Either::Left(()))) => None,
       Either::Right(Either::Right(Either::Right(Either::Left(Either::Left(()))))) => None,
-      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Left(c)))))) => Some(c as f64),
-      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Right(())))))) => None,
+      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Left(Either::Left(c))))))) => {
+        Some(c as f64)
+      }
+      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Left(Either::Right(()))))))) => None,
+      Either::Right(Either::Right(Either::Right(Either::Left(Either::Right(Either::Right(c)))))) => Some(c as f64),
       Either::Right(Either::Right(Either::Right(Either::Right(Either::Left(c))))) => Some(c as f64),
       Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(Either::Left(c)))))) => Some(c as f64),
       Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(Either::Right(())))))) => None,
@@ -234,7 +253,7 @@ impl<N: Float + Sum + Display + Debug + 'static, M: Model<N> + 'static> AI for O
         (
           (),
           (
-            ((), (confidence.minimax_depth, ())),
+            ((), ((confidence.minimax_depth, ()), confidence.wide_minimax_depth)),
             (confidence.uct_iterations, (confidence.zero_iterations, ())),
           ),
         ),
@@ -249,10 +268,13 @@ impl<N: Float + Sum + Display + Debug + 'static, M: Model<N> + 'static> Oppai<N,
   pub fn new(width: u32, height: u32, config: Config, patterns: Arc<InnerPatterns>, model: M) -> Self {
     let ai = match config.solver {
       Solver::Heuristic => Either::Left(Either::Left(Heuristic)),
-      Solver::Minimax => Either::Left(Either::Right((
+      Solver::Minimax => Either::Left(Either::Right(Either::Left((
         Minimax(InnerMinimax::new(config.minimax.clone())),
         Heuristic,
-      ))),
+      )))),
+      Solver::WideMinimax => Either::Left(Either::Right(Either::Right(WideMinimax(InnerWideMinimax::new(
+        config.wide_minimax.clone(),
+      ))))),
       Solver::Uct => Either::Right(Either::Left(Uct(UctRoot::new(
         config.uct.clone(),
         length(width, height),

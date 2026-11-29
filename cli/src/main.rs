@@ -166,6 +166,7 @@ fn run(config: Config, patterns: Arc<Patterns>) -> Result<()> {
         let state = state_option.as_mut().ok_or(anyhow::anyhow!("Not initialized"))?;
         let confidence = InConfidence {
           minimax_depth: (8.0 * complexity).round() as u32,
+          wide_minimax_depth: (4.0 * complexity).round() as u32,
           uct_iterations: (100_000.0 * complexity).round() as u32,
           zero_iterations: (1_000.0 * complexity).round() as u32,
         };

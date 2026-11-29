@@ -77,7 +77,6 @@ cargo bench --features bench
 * Fill heuristics database.
 * Use patterns for UCT random games (see [link](http://pasky.or.cz/go/pachi-tr.pdf)).
 * Use patterns for Minimax best move prediction.
-* Complex estimating function for Minimax (see [link](https://www.gnu.org/software/gnugo/gnugo_13.html#SEC167))
 * Smart time control for UCT (see [link](http://pasky.or.cz/go/pachi-tr.pdf)).
 * Smart time control for Minimax.
 * Think on enemy's move.

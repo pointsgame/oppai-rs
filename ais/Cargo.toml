@@ -18,6 +18,7 @@ web-time.workspace = true
 oppai-field = { path = "../field" }
 oppai-ai = { path = "../ai" }
 oppai-minimax = { path = "../minimax" }
+oppai-wide-minimax = { path = "../wide-minimax" }
 oppai-uct = { path = "../uct" }
 oppai-zero = { path = "../zero" }
 oppai-ladders = { path = "../ladders" }

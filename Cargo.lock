@@ -7004,6 +7004,7 @@ dependencies = [
  "oppai-minimax",
  "oppai-patterns",
  "oppai-uct",
+ "oppai-wide-minimax",
  "oppai-zero",
  "rand 0.10.3",
  "strum 0.28.0",
@@ -7337,6 +7338,19 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-logger",
  "web-sys",
+]
+
+[[package]]
+name = "oppai-wide-minimax"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "log",
+ "oppai-common",
+ "oppai-field",
+ "oppai-test-images",
+ "rand 0.10.3",
+ "rand_xoshiro 0.8.1",
 ]
 
 [[package]]

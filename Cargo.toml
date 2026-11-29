@@ -8,6 +8,7 @@ members = [
   "test-images",
   "uct",
   "minimax",
+  "wide-minimax",
   "patterns",
   "zero",
   "zero-burn",
