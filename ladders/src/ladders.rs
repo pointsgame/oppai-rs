@@ -13,8 +13,7 @@
 //! A ladder has to capture regardless of the defender capturing something
 //! else, so the defender's captures don't count: a counter capture matters
 //! only if it disturbs the attacker's captures. The search only decides
-//! whether the attacker captures something, so it compares scores with the
-//! current one.
+//! whether the attacker captures something.
 
 use oppai_common::common::is_last_move_stupid;
 use oppai_common::trajectory::{Trajectory, build_trajectories, build_trajectories_from};
@@ -53,43 +52,38 @@ fn own_captures(field: &Field, player: Player) -> i32 {
   }
 }
 
-/// Keeps the positions where the player still captures, calling `f` with the
-/// score after each capture.
-fn check_captures<F: FnMut(i32)>(field: &mut Field, player: Player, captures: &mut Captures, mut f: F) {
+/// Keeps the positions where the player still captures, returning whether
+/// any of the captures brings its score above `target`.
+fn check_captures(field: &mut Field, player: Player, captures: &mut Captures, target: i32) -> bool {
+  let mut win = false;
   captures.retain(|&mut pos| {
     if !field.put_point(pos, player) {
       return false;
     }
     let result = field.get_delta_score(player) > 0;
-    if result {
-      f(field.score(player));
-    }
+    win |= result && field.score(player) > target;
     field.undo();
     result
   });
+  win
 }
 
 struct Search<'a, SS: Fn() -> bool> {
   player: Player,
-  /// The attacker's score before the ladder: a line wins if it ends above it.
-  current: i32,
-  /// Marks groups the chase has already passed so that trajectories are
-  /// searched only around the new points.
+  /// Marks the attacker's groups the chase has already passed so that
+  /// trajectories are searched only around the new points, and the
+  /// defender's groups whose neighbors are already checked for candidates.
+  /// The marks don't interfere: a search for one player's trajectories or
+  /// groups never walks through the other player's points, and the
+  /// trajectories search clears its own temporary marks.
   empty_board: Vec<u32>,
   marks: Vec<Pos>,
-  /// A clean board for searching captures at the root.
-  captures_board: Vec<u32>,
-  /// Marks the defender's points whose neighbors are in the frontier.
-  defender_board: Vec<u32>,
-  defender_marks: Vec<Pos>,
-  /// Empty cells next to the marked defender's points: a new point of the
-  /// defender can close a ring at any of them, not only next to itself.
-  /// `frontier_board` is 1 for cells in the frontier and 2 for candidates.
-  frontier: Vec<Pos>,
-  frontier_board: Vec<u8>,
-  /// Cells of the frontier that can close a ring of the defender, see
-  /// `is_candidate`. Only new points of the defender change that.
+  /// Empty cells next to the marked defender's points that can close a ring
+  /// of the defender, see `is_candidate`: a new point of the defender can
+  /// close a ring at any of them, not only next to itself. Only new points of
+  /// the defender change that.
   candidates: Vec<Pos>,
+  candidates_board: Vec<bool>,
   should_stop: &'a SS,
 }
 
@@ -97,15 +91,10 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
   fn new(field: &Field, player: Player, should_stop: &'a SS) -> Self {
     Search {
       player,
-      current: field.score(player),
       empty_board: iter::repeat_n(0, field.length()).collect(),
       marks: Vec::with_capacity(field.length()),
-      captures_board: iter::repeat_n(0, field.length()).collect(),
-      defender_board: iter::repeat_n(0, field.length()).collect(),
-      defender_marks: Vec::new(),
-      frontier: Vec::new(),
-      frontier_board: iter::repeat_n(0, field.length()).collect(),
       candidates: Vec::new(),
+      candidates_board: iter::repeat_n(false, field.length()).collect(),
       should_stop,
     }
   }
@@ -117,25 +106,12 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     self.marks.truncate(len);
   }
 
-  fn root_trajectories(&mut self, field: &mut Field) -> SmallVec<[Trajectory<2>; 8]> {
-    let mut trajectories: SmallVec<[Trajectory<2>; 8]> =
-      build_trajectories(field, self.player, 2, &mut self.empty_board, self.should_stop);
-    trajectories.sort_unstable_by_key(|trajectory| -trajectory.score);
-    trajectories
-  }
-
   /// Immediate captures of the defender at the root.
   fn root_counters(&mut self, field: &mut Field) -> Captures {
-    build_trajectories::<1, _, SmallVec<[_; 8]>>(
-      field,
-      self.player.next(),
-      1,
-      &mut self.captures_board,
-      self.should_stop,
-    )
-    .into_iter()
-    .map(|trajectory| trajectory.points[0])
-    .collect()
+    build_trajectories::<1, _, SmallVec<[_; 8]>>(field, self.player.next(), 1, &mut self.empty_board, self.should_stop)
+      .into_iter()
+      .map(|trajectory| trajectory.points[0])
+      .collect()
   }
 
   /// Whether putting a point of the player at the empty `pos` can capture:
@@ -146,12 +122,12 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
       || field.captured_count(player.next()) != 0 && field.captured_ring(pos, player) != 0
   }
 
-  /// Marks the defender's groups containing `starts` and extends the frontier
-  /// with the empty cells next to them.
-  fn extend_frontier(&mut self, field: &mut Field, starts: &[Pos]) {
+  /// Marks the defender's groups containing `starts` and adds the candidates
+  /// next to them.
+  fn extend_candidates(&mut self, field: &mut Field, starts: &[Pos]) {
     let enemy = self.player.next();
-    let board = &mut self.defender_board;
-    let marks = &mut self.defender_marks;
+    let board = &mut self.empty_board;
+    let marks = &mut self.marks;
     let mut cells = SmallVec::<[Pos; 16]>::new();
     for &start in starts {
       wave_diag(&mut field.q, field.stride, start, |pos| {
@@ -172,30 +148,19 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
       });
     }
     for pos in cells {
-      if self.frontier_board[pos] == 0 {
-        self.frontier_board[pos] = 1;
-        self.frontier.push(pos);
-      }
-      if self.frontier_board[pos] == 1 && Search::<SS>::is_candidate(field, pos, enemy) {
-        self.frontier_board[pos] = 2;
+      if !self.candidates_board[pos] && Search::<SS>::is_candidate(field, pos, enemy) {
+        self.candidates_board[pos] = true;
         self.candidates.push(pos);
       }
     }
   }
 
-  fn truncate_frontier(&mut self, marks_len: usize, frontier_len: usize, candidates_len: usize) {
+  fn truncate_candidates(&mut self, marks_len: usize, candidates_len: usize) {
     for &pos in &self.candidates[candidates_len..] {
-      self.frontier_board[pos] = 1;
+      self.candidates_board[pos] = false;
     }
     self.candidates.truncate(candidates_len);
-    for &pos in &self.frontier[frontier_len..] {
-      self.frontier_board[pos] = 0;
-    }
-    self.frontier.truncate(frontier_len);
-    for &pos in &self.defender_marks[marks_len..] {
-      self.defender_board[pos] = 0;
-    }
-    self.defender_marks.truncate(marks_len);
+    self.clear_marks(marks_len);
   }
 
   /// Adds the candidates where the defender might capture now.
@@ -228,11 +193,11 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
 
   /// Whether the attacker's move `pos` that was just put wins as a part of a
   /// trajectory with the other point `other` and the score after capturing
-  /// with it. A ladder has to capture regardless of the defender capturing
-  /// something else, so scores ignore the defender's captures: `ignored` is
-  /// what it captured along the line, added back to the field score.
-  /// `threats` and `counters` are the known immediate captures of the
-  /// attacker and the defender.
+  /// with it. A line wins if the attacker's score gets above `target`: its
+  /// score before the ladder minus what the defender captured along the line,
+  /// since a ladder has to capture regardless of the defender capturing
+  /// something else. `threats` and `counters` are the known immediate
+  /// captures of the attacker and the defender.
   fn evaluate(
     &mut self,
     field: &mut Field,
@@ -240,31 +205,28 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     other: (Pos, i32),
     threats: &Captures,
     counters: &Captures,
-    ignored: i32,
+    target: i32,
   ) -> bool {
     if field.get_delta_score(self.player) > 0 {
-      field.score(self.player) + ignored > self.current
+      field.score(self.player) > target
     } else {
-      self.defend(field, pos, other, threats, counters, ignored)
+      self.defend(field, pos, other, threats, counters, target)
     }
   }
 
   /// The attacker's turn after its move `last` and the defender's reply, see
   /// `evaluate`.
-  fn attack(&mut self, field: &mut Field, last: Pos, threats: &Captures, counters: &Captures, ignored: i32) -> bool {
+  fn attack(&mut self, field: &mut Field, last: Pos, threats: &Captures, counters: &Captures, target: i32) -> bool {
     let player = self.player;
-    let current = self.current;
 
-    let mut win = field.score(player) + ignored > current;
     let mut threats = threats.clone();
-    check_captures(field, player, &mut threats, |score| win |= score + ignored > current);
+    let mut win = check_captures(field, player, &mut threats, target) | (field.score(player) > target);
     if win || (self.should_stop)() {
       return win;
     }
 
-    let mut trajectories: SmallVec<[Trajectory<2>; 4]> =
+    let trajectories: SmallVec<[Trajectory<2>; 4]> =
       build_trajectories_from(field, last, player, 2, &mut self.empty_board, self.should_stop);
-    trajectories.sort_unstable_by_key(|trajectory| -trajectory.score);
 
     let marks_len = self.marks.len();
     mark_group(field, last, player, &mut self.empty_board, &mut self.marks);
@@ -279,7 +241,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
       match *trajectory.points.as_slice() {
         [pos] => {
           if self.put_attacker_point(field, pos) {
-            win = field.score(player) + ignored > current;
+            win = field.score(player) > target;
             field.undo();
             if win {
               break;
@@ -301,7 +263,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
               (other_pos, trajectory.score),
               &threats,
               counters,
-              ignored,
+              target,
             );
             field.undo();
             if win || (self.should_stop)() {
@@ -326,7 +288,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     (other, other_score): (Pos, i32),
     threats: &Captures,
     counters: &Captures,
-    ignored: i32,
+    target: i32,
   ) -> bool {
     let player = self.player;
     let enemy = player.next();
@@ -340,10 +302,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     // ring closes next to the marked part, see `ladders_wide_net` in the tests.
     let mut threats = threats.clone();
     threats.retain(|&mut pos| pos != other);
-    let mut best_threat = other_score;
-    check_captures(field, player, &mut threats, |score| {
-      best_threat = best_threat.max(score)
-    });
+    let mut threatened = check_captures(field, player, &mut threats, target) | (other_score > target);
     threats.push(other);
     self.empty_board[other] += 1;
     let new_threats: SmallVec<[Trajectory<1>; 4]> =
@@ -353,13 +312,13 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
       let pos = trajectory.points[0];
       if !threats.contains(&pos) {
         threats.push(pos);
-        best_threat = best_threat.max(trajectory.score);
+        threatened |= trajectory.score > target;
       }
     }
 
     // the line loses if no threat captures anything, otherwise any move other
     // than blocking a threat or capturing lets the attacker win
-    if best_threat + ignored <= self.current {
+    if !threatened {
       return false;
     }
     if (self.should_stop)() {
@@ -368,9 +327,8 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
 
     // a new capture of the defender goes through its last move or encloses
     // the attacker's last move, and its closing cell can be next to any part
-    // of the ring, so the whole groups are added to the frontier
-    let (marks_len, frontier_len, candidates_len) =
-      (self.defender_marks.len(), self.frontier.len(), self.candidates.len());
+    // of the ring, so the candidates are searched next to the whole groups
+    let (marks_len, candidates_len) = (self.marks.len(), self.candidates.len());
     let mut starts = SmallVec::<[Pos; 9]>::new();
     if let Some(&prev) = field.moves.get(field.moves_count().wrapping_sub(2))
       && field.cell(prev).is_live_players_point(enemy)
@@ -382,7 +340,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
         starts.push(pos);
       }
     }
-    self.extend_frontier(field, &starts);
+    self.extend_candidates(field, &starts);
     let mut candidates = counters.clone();
     self.add_candidates(field, &mut candidates);
 
@@ -402,7 +360,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
         let gain = own_captures(field, enemy) - before;
         let undisturbed = threats.iter().any(|&threat| {
           field.put_point(threat, player) && {
-            let result = field.get_delta_score(player) > 0 && field.score(player) + ignored + gain > self.current;
+            let result = field.get_delta_score(player) > 0 && field.score(player) > target - gain;
             field.undo();
             result
           }
@@ -431,14 +389,14 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
         continue;
       }
       let gain = own_captures(field, enemy) - before;
-      win = self.attack(field, last, &threats, &counters, ignored + gain);
+      win = self.attack(field, last, &threats, &counters, target - gain);
       field.undo();
       if !win {
         break;
       }
     }
 
-    self.truncate_frontier(marks_len, frontier_len, candidates_len);
+    self.truncate_candidates(marks_len, candidates_len);
 
     win
   }
@@ -446,11 +404,12 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
 
 pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_stop: &SS) -> HashSet<Pos> {
   let mut search = Search::new(field, player, should_stop);
-  let trajectories = search.root_trajectories(field);
+  let trajectories: SmallVec<[Trajectory<2>; 8]> =
+    build_trajectories(field, player, 2, &mut search.empty_board, should_stop);
   let counters = search.root_counters(field);
+  let target = field.score(player);
   // a point is evaluated once even if it belongs to several trajectories
   let mut tried = HashSet::new();
-
   let mut moves = HashSet::new();
 
   for trajectory in trajectories {
@@ -460,11 +419,12 @@ pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_
 
     match *trajectory.points.as_slice() {
       [pos] => {
+        tried.insert(pos);
         moves.insert(pos);
       }
       [pos1, pos2] => {
         for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
-          if moves.contains(&our_pos) || !tried.insert(our_pos) || !search.put_attacker_point(field, our_pos) {
+          if !tried.insert(our_pos) || !search.put_attacker_point(field, our_pos) {
             continue;
           }
           let win = search.evaluate(
@@ -473,7 +433,7 @@ pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_
             (other_pos, trajectory.score),
             &Captures::new(),
             &counters,
-            0,
+            target,
           );
           field.undo();
           if win && !should_stop() {
