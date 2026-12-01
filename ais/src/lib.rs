@@ -1,7 +1,6 @@
 pub mod cli;
 pub mod heuristic;
 pub mod initial;
-pub mod ladders;
 pub mod minimax;
 pub mod oppai;
 #[cfg(test)]

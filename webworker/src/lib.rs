@@ -62,7 +62,6 @@ async fn handle(
       let mut rng = make_rng::<SmallRng>();
       let config = AIConfig {
         solver: Solver::Zero,
-        ladders: false,
         komi_x_2,
         ..AIConfig::default()
       };
