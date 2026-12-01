@@ -5,7 +5,7 @@ use criterion::Criterion;
 use oppai_field::construct_field::{construct_field, construct_moves};
 use oppai_field::field::{Field, to_xy};
 use oppai_field::player::Player;
-use oppai_ladders::ladders::ladders;
+use oppai_ladders::ladders::ladder_moves;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::hint::black_box;
@@ -31,7 +31,7 @@ fn ladders_long(c: &mut Criterion) {
   field.put_point(field.to_pos(252, 252), Player::Red);
 
   c.bench_function("ladders_long", |bencher| {
-    bencher.iter(|| ladders(black_box(&mut field), Player::Red, &|| false))
+    bencher.iter(|| ladder_moves(black_box(&mut field), Player::Red, &|| false))
   });
 }
 
@@ -51,7 +51,7 @@ fn ladders_rotate(c: &mut Criterion) {
   );
 
   c.bench_function("ladders_rotate", |bencher| {
-    bencher.iter(|| ladders(black_box(&mut field), Player::Red, &|| false))
+    bencher.iter(|| ladder_moves(black_box(&mut field), Player::Red, &|| false))
   });
 }
 

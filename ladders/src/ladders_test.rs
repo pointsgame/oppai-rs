@@ -1,8 +1,7 @@
 use std::collections::HashSet;
 
-use crate::ladders::{ladder_moves, ladders};
+use crate::ladders::ladder_moves;
 use oppai_field::construct_field::construct_field;
-use oppai_field::field::NonZeroPos;
 use oppai_field::player::Player;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -26,12 +25,6 @@ fn ladders_escape() {
     ",
   );
 
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, None);
-  assert_eq!(score, 0);
-  assert_eq!(depth, 0);
-
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::new());
 }
@@ -52,12 +45,6 @@ fn ladders_capture_1() {
     .........
     ",
   );
-
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(3, 3)));
-  assert_eq!(score, 3);
-  assert_eq!(depth, 5);
 
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(3, 3)]));
@@ -80,12 +67,6 @@ fn ladders_capture_2() {
     ",
   );
 
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(2, 4)));
-  assert_eq!(score, 2);
-  assert_eq!(depth, 6);
-
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(2, 4)]));
 }
@@ -107,12 +88,6 @@ fn ladders_capture_3() {
     ",
   );
 
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(2, 4)));
-  assert_eq!(score, 2);
-  assert_eq!(depth, 7);
-
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(2, 4)]));
 }
@@ -133,12 +108,6 @@ fn ladders_capture_4() {
     .........
     ",
   );
-
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(2, 4)));
-  assert_eq!(score, 2);
-  assert_eq!(depth, 8);
 
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(2, 4)]));
@@ -162,13 +131,6 @@ fn ladders_side_capture_1() {
     ..............
     ",
   );
-
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(2, 6)));
-  assert_eq!(score, 2);
-  // the longest line the defender can force for the same score
-  assert_eq!(depth, 9);
 
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(2, 6)]));
@@ -195,12 +157,6 @@ fn ladders_side_capture_2() {
     ",
   );
 
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(3, 8)));
-  assert_eq!(score, 2);
-  assert_eq!(depth, 10);
-
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(3, 8)]));
 }
@@ -222,12 +178,6 @@ fn ladders_shift() {
     ",
   );
 
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(2, 4)));
-  assert_eq!(score, 2);
-  assert_eq!(depth, 9);
-
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(2, 4)]));
 }
@@ -247,12 +197,6 @@ fn ladders_rotate() {
     ............
     ",
   );
-
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(2, 3)));
-  assert_eq!(score, 2);
-  assert_eq!(depth, 13);
 
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(2, 3)]));
@@ -278,12 +222,6 @@ fn ladders_fake_rotate() {
     ",
   );
 
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, None);
-  assert_eq!(score, 0);
-  assert_eq!(depth, 0);
-
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::new());
 }
@@ -301,12 +239,6 @@ fn ladders_fork() {
     ......
     ",
   );
-
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(3, 2)));
-  assert_eq!(score, 1);
-  assert_eq!(depth, 1);
 
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(3, 2)]));
@@ -326,12 +258,6 @@ fn ladders_fork_deep() {
     ",
   );
 
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(2, 2)));
-  assert_eq!(score, 1);
-  assert_eq!(depth, 2);
-
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(2, 2)]));
 }
@@ -349,12 +275,6 @@ fn ladders_fork_stupid() {
     .......
     ",
   );
-
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, None);
-  assert_eq!(score, 0);
-  assert_eq!(depth, 0);
 
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::new());
@@ -376,12 +296,6 @@ fn ladders_stupid() {
     ",
   );
 
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, None);
-  assert_eq!(score, 0);
-  assert_eq!(depth, 0);
-
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::new());
 }
@@ -401,11 +315,6 @@ fn ladders_not_viable_1() {
     ..........
     ",
   );
-
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-  assert_eq!(pos, None);
-  assert_eq!(score, 0);
-  assert_eq!(depth, 0);
 
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::new());
@@ -431,11 +340,6 @@ fn ladders_not_viable_3() {
     ",
   );
 
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-  assert_eq!(pos, None);
-  assert_eq!(score, 0);
-  assert_eq!(depth, 0);
-
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::new());
 }
@@ -457,11 +361,6 @@ fn ladders_not_viable_2() {
     ...aa.....
     ",
   );
-
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-  assert_eq!(pos, None);
-  assert_eq!(score, 0);
-  assert_eq!(depth, 0);
 
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::new());
@@ -487,12 +386,6 @@ fn ladders_not_viable_multi() {
     ",
   );
 
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, None);
-  assert_eq!(score, 0);
-  assert_eq!(depth, 0);
-
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::new());
 }
@@ -515,9 +408,6 @@ fn ladders_viable_complex() {
     .........
     ",
   );
-
-  let (_, score, _) = ladders(&mut field, Player::Red, &|| false);
-  assert_eq!(score, 7);
 
   // 4:4, 4:6 and 6:6 also start capturing trajectories, but black 4:5
   // captures the red point at 5:5 which is a part of the red ring; 7:5 wins a
@@ -544,11 +434,6 @@ fn ladders_depth_choice() {
     ",
   );
 
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(6, 6)));
-  assert_eq!(score, 3);
-  assert_eq!(depth, 2);
-
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(6, 6)]));
 }
@@ -569,12 +454,6 @@ fn ladders_two() {
     ..................
     ",
   );
-
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(3, 3)));
-  assert_eq!(score, 3);
-  assert_eq!(depth, 5);
 
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(3, 3), field.to_pos(12, 3)]));
@@ -606,13 +485,6 @@ fn ladders_counter_capture() {
     ............
     ",
   );
-  let current = field.score(Player::Black);
-
-  let (pos, score, depth) = ladders(&mut field, Player::Black, &|| false);
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(3, 9)));
-  assert_eq!(score, current + 2);
-  assert_eq!(depth, 0);
-
   let moves = ladder_moves(&mut field, Player::Black, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(3, 9)]));
 }
@@ -645,13 +517,6 @@ fn ladders_counter_capture_deep() {
     .................
     ",
   );
-  let current = field.score(Player::Black);
-
-  let (pos, score, depth) = ladders(&mut field, Player::Black, &|| false);
-  assert_eq!(pos, None);
-  assert_eq!(score, current);
-  assert_eq!(depth, 0);
-
   let moves = ladder_moves(&mut field, Player::Black, &|| false);
   assert_eq!(moves, HashSet::new());
 }
@@ -672,12 +537,6 @@ fn ladders_unrelated_counter_capture() {
     .............
     ",
   );
-
-  let (pos, score, depth) = ladders(&mut field, Player::Red, &|| false);
-
-  assert_eq!(pos, NonZeroPos::new(field.to_pos(3, 2)));
-  assert_eq!(score, 1);
-  assert_eq!(depth, 1);
 
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(3, 2)]));

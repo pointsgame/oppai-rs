@@ -12,45 +12,18 @@
 //!
 //! A ladder has to capture regardless of the defender capturing something
 //! else, so the defender's captures don't count: a counter capture matters
-//! only if it disturbs the attacker's captures. The returned scores are the
-//! current score plus what the ladder captures.
+//! only if it disturbs the attacker's captures. The search only decides
+//! whether the attacker captures something, so it compares scores with the
+//! current one.
 
 use oppai_common::common::is_last_move_stupid;
 use oppai_common::trajectory::{Trajectory, build_trajectories, build_trajectories_from};
 use oppai_field::field::wave_diag;
-use oppai_field::field::{Field, NonZeroPos, Pos};
+use oppai_field::field::{Field, Pos};
 use oppai_field::player::Player;
 use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::iter;
-
-/// The score reached by a line together with the number of the attacker's
-/// moves before the capture. The search compares only scores, the depth is
-/// kept for reporting: the attacker keeps the first line found with the best
-/// score, the defender prefers longer lines among equal scores.
-#[derive(Clone, Copy, Debug)]
-struct Outcome {
-  score: i32,
-  depth: u32,
-}
-
-impl Outcome {
-  fn new(score: i32, depth: u32) -> Self {
-    Outcome { score, depth }
-  }
-
-  fn max(self, other: Outcome) -> Outcome {
-    if other.score > self.score { other } else { self }
-  }
-
-  fn min(self, other: Outcome) -> Outcome {
-    if other.score < self.score || other.score == self.score && other.depth > self.depth {
-      other
-    } else {
-      self
-    }
-  }
-}
 
 /// Positions where a player captures with the next move. They are checked
 /// again before use since later moves can spoil them.
@@ -98,6 +71,8 @@ fn check_captures<F: FnMut(i32)>(field: &mut Field, player: Player, captures: &m
 
 struct Search<'a, SS: Fn() -> bool> {
   player: Player,
+  /// The attacker's score before the ladder: a line wins if it ends above it.
+  current: i32,
   /// Marks groups the chase has already passed so that trajectories are
   /// searched only around the new points.
   empty_board: Vec<u32>,
@@ -122,6 +97,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
   fn new(field: &Field, player: Player, should_stop: &'a SS) -> Self {
     Search {
       player,
+      current: field.score(player),
       empty_board: iter::repeat_n(0, field.length()).collect(),
       marks: Vec::with_capacity(field.length()),
       captures_board: iter::repeat_n(0, field.length()).collect(),
@@ -250,18 +226,13 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     true
   }
 
-  /// Evaluates the attacker's move `pos` that was just put at `depth` as a
-  /// part of a trajectory with the other point `other` and the score after
-  /// capturing with it. A ladder has to
-  /// capture regardless of the defender capturing something else, so scores
-  /// ignore the defender's captures: `ignored` is what it captured along the
-  /// line, added back to the field score. `cap` is the minimum of the best
-  /// immediate captures of the attacker at the defender's turns along the
-  /// line: the score never exceeds it since the defender could concede any of
-  /// them. `threats` and
-  /// `counters` are the known immediate captures of the attacker and the
-  /// defender. Alpha-beta on scores: the result is exact if it's strictly
-  /// between `alpha` and `beta`.
+  /// Whether the attacker's move `pos` that was just put wins as a part of a
+  /// trajectory with the other point `other` and the score after capturing
+  /// with it. A ladder has to capture regardless of the defender capturing
+  /// something else, so scores ignore the defender's captures: `ignored` is
+  /// what it captured along the line, added back to the field score.
+  /// `threats` and `counters` are the known immediate captures of the
+  /// attacker and the defender.
   fn evaluate(
     &mut self,
     field: &mut Field,
@@ -269,42 +240,26 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     other: (Pos, i32),
     threats: &Captures,
     counters: &Captures,
-    cap: i32,
     ignored: i32,
-    depth: u32,
-    alpha: i32,
-    beta: i32,
-  ) -> Outcome {
+  ) -> bool {
     if field.get_delta_score(self.player) > 0 {
-      Outcome::new((field.score(self.player) + ignored).min(cap), depth)
+      field.score(self.player) + ignored > self.current
     } else {
-      self.defend(field, pos, other, threats, counters, cap, ignored, depth, alpha, beta)
+      self.defend(field, pos, other, threats, counters, ignored)
     }
   }
 
-  /// The attacker's turn after its move `last` at `depth - 1` and the
-  /// defender's reply, see `evaluate` for the rest.
-  fn attack(
-    &mut self,
-    field: &mut Field,
-    last: Pos,
-    threats: &Captures,
-    counters: &Captures,
-    cap: i32,
-    ignored: i32,
-    depth: u32,
-    alpha: i32,
-    beta: i32,
-  ) -> Outcome {
+  /// The attacker's turn after its move `last` and the defender's reply, see
+  /// `evaluate`.
+  fn attack(&mut self, field: &mut Field, last: Pos, threats: &Captures, counters: &Captures, ignored: i32) -> bool {
     let player = self.player;
+    let current = self.current;
 
-    let mut best = Outcome::new((field.score(player) + ignored).min(cap), depth);
+    let mut win = field.score(player) + ignored > current;
     let mut threats = threats.clone();
-    check_captures(field, player, &mut threats, |score| {
-      best = best.max(Outcome::new((score + ignored).min(cap), depth));
-    });
-    if best.score >= beta || (self.should_stop)() {
-      return best;
+    check_captures(field, player, &mut threats, |score| win |= score + ignored > current);
+    if win || (self.should_stop)() {
+      return win;
     }
 
     let mut trajectories: SmallVec<[Trajectory<2>; 4]> =
@@ -317,17 +272,18 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     // A point can belong to several trajectories, but its evaluation doesn't
     // depend on the trajectory, so it's evaluated once.
     let mut tried = SmallVec::<[Pos; 8]>::new();
-    // The value of a line never exceeds the cap. A trajectory score doesn't
-    // limit it since the move can create other threats as well.
     'outer: for trajectory in trajectories {
-      if cap <= best.score.max(alpha) || (self.should_stop)() {
+      if (self.should_stop)() {
         break;
       }
       match *trajectory.points.as_slice() {
         [pos] => {
           if self.put_attacker_point(field, pos) {
-            best = best.max(Outcome::new((field.score(player) + ignored).min(cap), depth));
+            win = field.score(player) + ignored > current;
             field.undo();
+            if win {
+              break;
+            }
           }
         }
         [pos1, pos2] => {
@@ -339,21 +295,16 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
             if !self.put_attacker_point(field, our_pos) {
               continue;
             }
-            let outcome = self.evaluate(
+            win = self.evaluate(
               field,
               our_pos,
               (other_pos, trajectory.score),
               &threats,
               counters,
-              cap,
               ignored,
-              depth,
-              best.score.max(alpha),
-              beta,
             );
             field.undo();
-            best = best.max(outcome);
-            if best.score >= beta || (self.should_stop)() {
+            if win || (self.should_stop)() {
               break 'outer;
             }
           }
@@ -364,11 +315,10 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
 
     self.clear_marks(marks_len);
 
-    best
+    win
   }
 
-  /// The defender's turn after the attacker's move `last` at `depth`, see
-  /// `evaluate`.
+  /// The defender's turn after the attacker's move `last`, see `evaluate`.
   fn defend(
     &mut self,
     field: &mut Field,
@@ -376,12 +326,8 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     (other, other_score): (Pos, i32),
     threats: &Captures,
     counters: &Captures,
-    cap: i32,
     ignored: i32,
-    depth: u32,
-    alpha: i32,
-    beta: i32,
-  ) -> Outcome {
+  ) -> bool {
     let player = self.player;
     let enemy = player.next();
 
@@ -410,13 +356,14 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
         best_threat = best_threat.max(trajectory.score);
       }
     }
-    let cap = cap.min(best_threat + ignored);
 
-    // any move other than blocking a threat or capturing lets the attacker
-    // capture the best of them
-    let mut worst = Outcome::new(cap, depth + 1);
-    if worst.score <= alpha || (self.should_stop)() {
-      return worst;
+    // the line loses if no threat captures anything, otherwise any move other
+    // than blocking a threat or capturing lets the attacker win
+    if best_threat + ignored <= self.current {
+      return false;
+    }
+    if (self.should_stop)() {
+      return true;
     }
 
     // a new capture of the defender goes through its last move or encloses
@@ -440,9 +387,9 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     self.add_candidates(field, &mut candidates);
 
     // A counter capture matters only if it disturbs the attacker's captures:
-    // if the attacker can still capture as much as the cap, nothing can be
-    // better for it, since the defender's captures are ignored. Only the
-    // disturbing counter captures are searched.
+    // if the attacker can still capture something, it wins, since the
+    // defender's captures are ignored. Only the disturbing counter captures
+    // are searched.
     let mut counters = Captures::new();
     let mut disturbing = Captures::new();
     for pos in candidates {
@@ -455,7 +402,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
         let gain = own_captures(field, enemy) - before;
         let undisturbed = threats.iter().any(|&threat| {
           field.put_point(threat, player) && {
-            let result = field.get_delta_score(player) > 0 && field.score(player) + ignored + gain >= cap;
+            let result = field.get_delta_score(player) > 0 && field.score(player) + ignored + gain > self.current;
             field.undo();
             result
           }
@@ -474,95 +421,27 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
         disturbing.push(pos);
       }
     }
-    if worst.score > alpha && !(self.should_stop)() {
-      for pos in disturbing {
-        let before = own_captures(field, enemy);
-        if !field.put_point(pos, enemy) {
-          continue;
-        }
-        let gain = own_captures(field, enemy) - before;
-        let outcome = self.attack(
-          field,
-          last,
-          &threats,
-          &counters,
-          cap,
-          ignored + gain,
-          depth + 1,
-          alpha,
-          worst.score.min(beta),
-        );
-        field.undo();
-        worst = worst.min(outcome);
-        if worst.score <= alpha || (self.should_stop)() {
-          break;
-        }
+    let mut win = true;
+    for pos in disturbing {
+      if (self.should_stop)() {
+        break;
+      }
+      let before = own_captures(field, enemy);
+      if !field.put_point(pos, enemy) {
+        continue;
+      }
+      let gain = own_captures(field, enemy) - before;
+      win = self.attack(field, last, &threats, &counters, ignored + gain);
+      field.undo();
+      if !win {
+        break;
       }
     }
 
     self.truncate_frontier(marks_len, frontier_len, candidates_len);
 
-    worst
+    win
   }
-}
-
-pub fn ladders<SS: Fn() -> bool>(
-  field: &mut Field,
-  player: Player,
-  should_stop: &SS,
-) -> (Option<NonZeroPos>, i32, u32) {
-  let mut search = Search::new(field, player, should_stop);
-  let trajectories = search.root_trajectories(field);
-  let counters = search.root_counters(field);
-  // a point is evaluated once even if it belongs to several trajectories
-  let mut tried = HashSet::new();
-
-  info!("Solving ladders for {} trajectories.", trajectories.len());
-
-  let mut best = Outcome::new(field.score(player), 0);
-  let mut best_move = None;
-
-  for trajectory in trajectories {
-    if should_stop() {
-      break;
-    }
-
-    match *trajectory.points.as_slice() {
-      [pos] => {
-        if trajectory.score > best.score {
-          best = Outcome::new(trajectory.score, 0);
-          best_move = NonZeroPos::new(pos);
-        }
-      }
-      [pos1, pos2] => {
-        for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
-          if !tried.insert(our_pos) || !search.put_attacker_point(field, our_pos) {
-            continue;
-          }
-          let outcome = search.evaluate(
-            field,
-            our_pos,
-            (other_pos, trajectory.score),
-            &Captures::new(),
-            &counters,
-            i32::MAX,
-            0,
-            0,
-            best.score,
-            i32::MAX,
-          );
-          field.undo();
-          if outcome.score > best.score && !should_stop() {
-            best = outcome;
-            best_move = NonZeroPos::new(our_pos);
-          }
-        }
-      }
-      _ => unreachable!("Trajectory with {} points", trajectory.points.len()),
-    }
-  }
-
-  (best_move, best.score, best.depth)
 }
 
 pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_stop: &SS) -> HashSet<Pos> {
@@ -571,8 +450,6 @@ pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_
   let counters = search.root_counters(field);
   // a point is evaluated once even if it belongs to several trajectories
   let mut tried = HashSet::new();
-
-  let current = field.score(player);
 
   let mut moves = HashSet::new();
 
@@ -590,20 +467,16 @@ pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_
           if moves.contains(&our_pos) || !tried.insert(our_pos) || !search.put_attacker_point(field, our_pos) {
             continue;
           }
-          let outcome = search.evaluate(
+          let win = search.evaluate(
             field,
             our_pos,
             (other_pos, trajectory.score),
             &Captures::new(),
             &counters,
-            i32::MAX,
             0,
-            0,
-            current,
-            current + 1,
           );
           field.undo();
-          if outcome.score > current && !should_stop() {
+          if win && !should_stop() {
             moves.insert(our_pos);
           }
         }
