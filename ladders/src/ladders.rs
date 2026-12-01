@@ -68,8 +68,30 @@ fn check_captures(field: &mut Field, player: Player, captures: &mut Captures, ta
   win
 }
 
-struct Search<'a, SS: Fn() -> bool> {
-  player: Player,
+/// Whether putting a point of the player at the empty `pos` can capture:
+/// it has to join two separate runs of the player's points around it unless
+/// captured points inside the ring come back to life.
+fn is_candidate(field: &Field, pos: Pos, player: Player) -> bool {
+  field.number_near_groups(pos, player) >= 2
+    || field.captured_count(player.next()) != 0 && field.captured_ring(pos, player) != 0
+}
+
+/// Puts the attacker's point that starts or continues a ladder, returning
+/// false if it's not worth it. A point in the defender's empty base is
+/// worth it only if it captures, otherwise it's captured itself, which
+/// `is_last_move_stupid` rules out.
+fn put_attacker_point(field: &mut Field, player: Player, pos: Pos) -> bool {
+  if !field.put_point(pos, player) {
+    return false;
+  }
+  if is_last_move_stupid(field, pos, player) {
+    field.undo();
+    return false;
+  }
+  true
+}
+
+struct Search {
   /// Marks the attacker's groups the chase has already passed so that
   /// trajectories are searched only around the new points, and the
   /// defender's groups whose neighbors are already checked for candidates.
@@ -84,18 +106,16 @@ struct Search<'a, SS: Fn() -> bool> {
   /// the defender change that.
   candidates: Vec<Pos>,
   candidates_board: Vec<bool>,
-  should_stop: &'a SS,
 }
 
-impl<'a, SS: Fn() -> bool> Search<'a, SS> {
-  fn new(field: &Field, player: Player, should_stop: &'a SS) -> Self {
+#[allow(clippy::too_many_arguments)]
+impl Search {
+  fn new(length: usize) -> Self {
     Search {
-      player,
-      empty_board: iter::repeat_n(0, field.length()).collect(),
-      marks: Vec::with_capacity(field.length()),
+      empty_board: iter::repeat_n(0, length).collect(),
+      marks: Vec::with_capacity(length),
       candidates: Vec::new(),
-      candidates_board: iter::repeat_n(false, field.length()).collect(),
-      should_stop,
+      candidates_board: iter::repeat_n(false, length).collect(),
     }
   }
 
@@ -106,26 +126,9 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     self.marks.truncate(len);
   }
 
-  /// Immediate captures of the defender at the root.
-  fn root_counters(&mut self, field: &mut Field) -> Captures {
-    build_trajectories::<1, _, SmallVec<[_; 8]>>(field, self.player.next(), 1, &mut self.empty_board, self.should_stop)
-      .into_iter()
-      .map(|trajectory| trajectory.points[0])
-      .collect()
-  }
-
-  /// Whether putting a point of the player at the empty `pos` can capture:
-  /// it has to join two separate runs of the player's points around it unless
-  /// captured points inside the ring come back to life.
-  fn is_candidate(field: &Field, pos: Pos, player: Player) -> bool {
-    field.number_near_groups(pos, player) >= 2
-      || field.captured_count(player.next()) != 0 && field.captured_ring(pos, player) != 0
-  }
-
-  /// Marks the defender's groups containing `starts` and adds the candidates
+  /// Marks the `enemy`'s groups containing `starts` and adds the candidates
   /// next to them.
-  fn extend_candidates(&mut self, field: &mut Field, starts: &[Pos]) {
-    let enemy = self.player.next();
+  fn extend_candidates(&mut self, field: &mut Field, enemy: Player, starts: &[Pos]) {
     let board = &mut self.empty_board;
     let marks = &mut self.marks;
     let mut cells = SmallVec::<[Pos; 16]>::new();
@@ -148,7 +151,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
       });
     }
     for pos in cells {
-      if !self.candidates_board[pos] && Search::<SS>::is_candidate(field, pos, enemy) {
+      if !self.candidates_board[pos] && is_candidate(field, pos, enemy) {
         self.candidates_board[pos] = true;
         self.candidates.push(pos);
       }
@@ -163,70 +166,60 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     self.clear_marks(marks_len);
   }
 
-  /// Adds the candidates where the defender might capture now.
-  fn add_candidates(&self, field: &Field, captures: &mut Captures) {
-    let enemy = self.player.next();
+  /// Adds the candidates where the `enemy` might capture now.
+  fn add_candidates(&self, field: &Field, enemy: Player, captures: &mut Captures) {
     for &pos in &self.candidates {
-      if !captures.contains(&pos)
-        && field.cell(pos).is_putting_allowed()
-        && Search::<SS>::is_candidate(field, pos, enemy)
-      {
+      if !captures.contains(&pos) && field.cell(pos).is_putting_allowed() && is_candidate(field, pos, enemy) {
         captures.push(pos);
       }
     }
   }
 
-  /// Puts the attacker's point that starts or continues a ladder, returning
-  /// false if it's not worth it. A point in the defender's empty base is
-  /// worth it only if it captures, otherwise it's captured itself, which
-  /// `is_last_move_stupid` rules out.
-  fn put_attacker_point(&self, field: &mut Field, pos: Pos) -> bool {
-    if !field.put_point(pos, self.player) {
-      return false;
-    }
-    if is_last_move_stupid(field, pos, self.player) {
-      field.undo();
-      return false;
-    }
-    true
-  }
-
-  /// Whether the attacker's move `pos` that was just put wins as a part of a
+  /// Whether the move `pos` of the attacker `player` that was just put wins as a part of a
   /// trajectory with the other point `other` and the score after capturing
   /// with it. A line wins if the attacker's score gets above `target`: its
   /// score before the ladder minus what the defender captured along the line,
   /// since a ladder has to capture regardless of the defender capturing
   /// something else. `threats` and `counters` are the known immediate
   /// captures of the attacker and the defender.
-  fn evaluate(
+  fn evaluate<SS: Fn() -> bool>(
     &mut self,
     field: &mut Field,
+    player: Player,
     pos: Pos,
     other: (Pos, i32),
     threats: &Captures,
     counters: &Captures,
     target: i32,
+    should_stop: &SS,
   ) -> bool {
-    if field.get_delta_score(self.player) > 0 {
-      field.score(self.player) > target
+    if field.get_delta_score(player) > 0 {
+      field.score(player) > target
     } else {
-      self.defend(field, pos, other, threats, counters, target)
+      self.defend(field, player, pos, other, threats, counters, target, should_stop)
     }
   }
 
   /// The attacker's turn after its move `last` and the defender's reply, see
   /// `evaluate`.
-  fn attack(&mut self, field: &mut Field, last: Pos, threats: &Captures, counters: &Captures, target: i32) -> bool {
-    let player = self.player;
-
+  fn attack<SS: Fn() -> bool>(
+    &mut self,
+    field: &mut Field,
+    player: Player,
+    last: Pos,
+    threats: &Captures,
+    counters: &Captures,
+    target: i32,
+    should_stop: &SS,
+  ) -> bool {
     let mut threats = threats.clone();
     let mut win = check_captures(field, player, &mut threats, target) | (field.score(player) > target);
-    if win || (self.should_stop)() {
+    if win || should_stop() {
       return win;
     }
 
     let trajectories: SmallVec<[Trajectory<2>; 4]> =
-      build_trajectories_from(field, last, player, 2, &mut self.empty_board, self.should_stop);
+      build_trajectories_from(field, last, player, 2, &mut self.empty_board, should_stop);
 
     let marks_len = self.marks.len();
     mark_group(field, last, player, &mut self.empty_board, &mut self.marks);
@@ -235,12 +228,12 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     // depend on the trajectory, so it's evaluated once.
     let mut tried = SmallVec::<[Pos; 8]>::new();
     'outer: for trajectory in trajectories {
-      if (self.should_stop)() {
+      if should_stop() {
         break;
       }
       match *trajectory.points.as_slice() {
         [pos] => {
-          if self.put_attacker_point(field, pos) {
+          if put_attacker_point(field, player, pos) {
             win = field.score(player) > target;
             field.undo();
             if win {
@@ -254,19 +247,21 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
               continue;
             }
             tried.push(our_pos);
-            if !self.put_attacker_point(field, our_pos) {
+            if !put_attacker_point(field, player, our_pos) {
               continue;
             }
             win = self.evaluate(
               field,
+              player,
               our_pos,
               (other_pos, trajectory.score),
               &threats,
               counters,
               target,
+              should_stop,
             );
             field.undo();
-            if win || (self.should_stop)() {
+            if win || should_stop() {
               break 'outer;
             }
           }
@@ -281,16 +276,17 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
   }
 
   /// The defender's turn after the attacker's move `last`, see `evaluate`.
-  fn defend(
+  fn defend<SS: Fn() -> bool>(
     &mut self,
     field: &mut Field,
+    player: Player,
     last: Pos,
     (other, other_score): (Pos, i32),
     threats: &Captures,
     counters: &Captures,
     target: i32,
+    should_stop: &SS,
   ) -> bool {
-    let player = self.player;
     let enemy = player.next();
 
     // The attacker's immediate captures: the known ones and the new ones whose
@@ -306,7 +302,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     threats.push(other);
     self.empty_board[other] += 1;
     let new_threats: SmallVec<[Trajectory<1>; 4]> =
-      build_trajectories_from(field, last, player, 1, &mut self.empty_board, self.should_stop);
+      build_trajectories_from(field, last, player, 1, &mut self.empty_board, should_stop);
     self.empty_board[other] -= 1;
     for trajectory in new_threats {
       let pos = trajectory.points[0];
@@ -321,7 +317,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     if !threatened {
       return false;
     }
-    if (self.should_stop)() {
+    if should_stop() {
       return true;
     }
 
@@ -340,9 +336,9 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
         starts.push(pos);
       }
     }
-    self.extend_candidates(field, &starts);
+    self.extend_candidates(field, enemy, &starts);
     let mut candidates = counters.clone();
-    self.add_candidates(field, &mut candidates);
+    self.add_candidates(field, enemy, &mut candidates);
 
     // A counter capture matters only if it disturbs the attacker's captures:
     // if the attacker can still capture something, it wins, since the
@@ -381,7 +377,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
     }
     let mut win = true;
     for pos in disturbing {
-      if (self.should_stop)() {
+      if should_stop() {
         break;
       }
       let before = own_captures(field, enemy);
@@ -389,7 +385,7 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
         continue;
       }
       let gain = own_captures(field, enemy) - before;
-      win = self.attack(field, last, &threats, &counters, target - gain);
+      win = self.attack(field, player, last, &threats, &counters, target - gain, should_stop);
       field.undo();
       if !win {
         break;
@@ -403,10 +399,15 @@ impl<'a, SS: Fn() -> bool> Search<'a, SS> {
 }
 
 pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_stop: &SS) -> HashSet<Pos> {
-  let mut search = Search::new(field, player, should_stop);
+  let mut search = Search::new(field.length());
   let trajectories: SmallVec<[Trajectory<2>; 8]> =
     build_trajectories(field, player, 2, &mut search.empty_board, should_stop);
-  let counters = search.root_counters(field);
+  // immediate captures of the defender
+  let counters =
+    build_trajectories::<1, _, SmallVec<[_; 8]>>(field, player.next(), 1, &mut search.empty_board, should_stop)
+      .into_iter()
+      .map(|trajectory| trajectory.points[0])
+      .collect();
   let target = field.score(player);
   // a point is evaluated once even if it belongs to several trajectories
   let mut tried = HashSet::new();
@@ -424,16 +425,18 @@ pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_
       }
       [pos1, pos2] => {
         for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
-          if !tried.insert(our_pos) || !search.put_attacker_point(field, our_pos) {
+          if !tried.insert(our_pos) || !put_attacker_point(field, player, our_pos) {
             continue;
           }
           let win = search.evaluate(
             field,
+            player,
             our_pos,
             (other_pos, trajectory.score),
             &Captures::new(),
             &counters,
             target,
+            should_stop,
           );
           field.undo();
           if win && !should_stop() {
