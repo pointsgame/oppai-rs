@@ -1,44 +1,8 @@
 use oppai_field::field::{Field, Hash, ORTHOGONAL, Pos, ring_groups, wave_diag};
 use oppai_field::player::Player;
 use smallvec::{Array, SmallVec};
+use std::iter;
 use std::ops::Index;
-
-pub trait VecLike<T> {
-  fn new() -> Self;
-  fn push(&mut self, item: T);
-  fn iter(&self) -> std::slice::Iter<'_, T>;
-}
-
-impl<T> VecLike<T> for Vec<T> {
-  fn new() -> Self {
-    Vec::new()
-  }
-
-  fn push(&mut self, item: T) {
-    self.push(item);
-  }
-
-  fn iter(&self) -> std::slice::Iter<'_, T> {
-    self.as_slice().iter()
-  }
-}
-
-impl<T, A> VecLike<T> for SmallVec<A>
-where
-  A: Array<Item = T>,
-{
-  fn new() -> Self {
-    SmallVec::new()
-  }
-
-  fn push(&mut self, item: T) {
-    SmallVec::push(self, item)
-  }
-
-  fn iter(&self) -> std::slice::Iter<'_, T> {
-    self.as_slice().iter()
-  }
-}
 
 #[derive(Debug, Clone)]
 pub struct Trajectory<const N: usize>
@@ -59,7 +23,7 @@ where
   }
 }
 
-fn add_trajectory<const N: usize, C: VecLike<Trajectory<N>>>(
+fn add_trajectory<const N: usize, C: Extend<Trajectory<N>> + AsRef<[Trajectory<N>]>>(
   field: &Field,
   trajectories: &mut C,
   points: &[Pos],
@@ -75,13 +39,13 @@ fn add_trajectory<const N: usize, C: VecLike<Trajectory<N>>>(
     }
     hash ^= zobrist.hashes[pos];
   }
-  for trajectory in trajectories.iter() {
+  for trajectory in trajectories.as_ref() {
     if trajectory.hash == hash {
       return;
     }
   }
   let trajectory = Trajectory::new(SmallVec::from_slice(points), hash, field.score(player));
-  trajectories.push(trajectory);
+  trajectories.extend(iter::once(trajectory));
 }
 
 /// Whether the runs of `player`'s dots around `center` can change other than
@@ -198,7 +162,7 @@ fn retain_far(field: &Field, last_pos: Pos, mut moves: SmallVec<[Pos; 7]>) -> Sm
   moves
 }
 
-fn build_trajectories_rec<const N: usize, SS: Fn() -> bool, C: VecLike<Trajectory<N>>>(
+fn build_trajectories_rec<const N: usize, SS: Fn() -> bool, C: Extend<Trajectory<N>> + AsRef<[Trajectory<N>]>>(
   field: &mut Field,
   trajectories: &mut C,
   player: Player,
@@ -312,7 +276,11 @@ fn build_trajectories_rec<const N: usize, SS: Fn() -> bool, C: VecLike<Trajector
   }
 }
 
-pub fn build_trajectories<const N: usize, SS: Fn() -> bool, C: VecLike<Trajectory<N>>>(
+pub fn build_trajectories<
+  const N: usize,
+  SS: Fn() -> bool,
+  C: Default + Extend<Trajectory<N>> + AsRef<[Trajectory<N>]>,
+>(
   field: &mut Field,
   player: Player,
   depth: u32,
@@ -322,7 +290,7 @@ pub fn build_trajectories<const N: usize, SS: Fn() -> bool, C: VecLike<Trajector
 where
   [Pos; N]: Array<Item = Pos>,
 {
-  let mut trajectories = C::new();
+  let mut trajectories = C::default();
 
   if depth == 0 {
     return trajectories;
@@ -367,7 +335,11 @@ where
   trajectories
 }
 
-pub fn build_trajectories_from<const N: usize, SS: Fn() -> bool, C: VecLike<Trajectory<N>>>(
+pub fn build_trajectories_from<
+  const N: usize,
+  SS: Fn() -> bool,
+  C: Default + Extend<Trajectory<N>> + AsRef<[Trajectory<N>]>,
+>(
   field: &mut Field,
   pos: Pos,
   player: Player,
@@ -378,7 +350,7 @@ pub fn build_trajectories_from<const N: usize, SS: Fn() -> bool, C: VecLike<Traj
 where
   [Pos; N]: Array<Item = Pos>,
 {
-  let mut trajectories = C::new();
+  let mut trajectories = C::default();
 
   if depth == 0 {
     return trajectories;
