@@ -30,7 +30,7 @@ pub fn groups() -> [ArgGroup; 3] {
   ]
 }
 
-pub fn args() -> [Arg; 22] {
+pub fn args() -> [Arg; 18] {
   [
     Arg::new("solver")
       .short('s')
@@ -162,28 +162,6 @@ pub fn args() -> [Arg; 22] {
       .num_args(1)
       .value_parser(value_parser!(f64))
       .default_value("1.1"),
-    Arg::new("no-ladders-solver")
-      .long("no-ladders-solver")
-      .help("Disable ladders solver")
-      .action(ArgAction::SetFalse),
-    Arg::new("ladders-score-limit")
-      .long("ladders-score-limit")
-      .help("Score that a ladder should have to be accepted")
-      .num_args(1)
-      .value_parser(value_parser!(u32))
-      .default_value("0"),
-    Arg::new("ladders-depth-limit")
-      .long("ladders-depth-limit")
-      .help("Depth that a ladder should have to be accepted")
-      .num_args(1)
-      .value_parser(value_parser!(u32))
-      .default_value("0"),
-    Arg::new("ladders-time-limit")
-      .long("ladders-time-limit")
-      .help("Time limit for ladders solving")
-      .num_args(1)
-      .value_parser(value_parser!(humantime::Duration))
-      .default_value("1s"),
     Arg::new("komi-x2")
       .long("komi-x2")
       .help(
@@ -227,14 +205,6 @@ pub fn parse_config(matches: &ArgMatches) -> Config {
     minimax: minimax_config,
     wide_minimax: wide_minimax_config,
     solver: matches.get_one("solver").copied().unwrap(),
-    ladders: matches.get_flag("no-ladders-solver"),
-    ladders_score_limit: matches.get_one("ladders-score-limit").copied().unwrap(),
-    ladders_depth_limit: matches.get_one("ladders-depth-limit").copied().unwrap(),
-    ladders_time_limit: matches
-      .get_one::<humantime::Duration>("ladders-time-limit")
-      .copied()
-      .unwrap()
-      .into(),
     komi_x_2: matches.get_one("komi-x2").copied().unwrap(),
   }
 }

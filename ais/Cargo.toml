@@ -13,7 +13,6 @@ num-traits.workspace = true
 strum.workspace = true
 num_cpus.workspace = true
 clap.workspace = true
-humantime.workspace = true
 web-time.workspace = true
 oppai-field = { path = "../field" }
 oppai-ai = { path = "../ai" }
@@ -21,7 +20,6 @@ oppai-minimax = { path = "../minimax" }
 oppai-wide-minimax = { path = "../wide-minimax" }
 oppai-uct = { path = "../uct" }
 oppai-zero = { path = "../zero" }
-oppai-ladders = { path = "../ladders" }
 oppai-patterns = { path = "../patterns" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
