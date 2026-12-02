@@ -6,10 +6,9 @@
 //! restricted to trajectories continuing from its last move, so the solver can
 //! miss some ladders, but the defender is not restricted. A pending capture
 //! can be prevented either by occupying the cell that closes the ring or by
-//! capturing a point of the ring, so the defender tries blocking every
-//! immediate capture of the attacker and every move that captures something.
-//! Any other move lets the attacker capture `inner` with one of its immediate
-//! captures.
+//! capturing a point of the ring, so the defender tries occupying the other
+//! point of the trajectory and every capture breaking its ring. Any other
+//! move lets the attacker capture `inner` with it.
 //!
 //! A ladder chases the dots of the defender, `inner`, that the trajectory it
 //! starts with captures only with both of its dots, and wins only by
@@ -17,7 +16,7 @@
 //! capture them all, so the chase can't drift to capturing something else,
 //! nor to a smaller ring cutting a diagonal link between them off. Other
 //! captures don't count for either side: a counter capture of the defender
-//! matters only if it disturbs the attacker's captures of `inner`.
+//! matters only if it breaks the attacker's capture of `inner`.
 
 use oppai_common::common::is_last_move_stupid;
 use oppai_common::trajectory::{Trajectory, build_trajectories_from};
@@ -207,8 +206,8 @@ impl Search {
     }
   }
 
-  /// The attacker's turn after its move `last` and the defender's reply that
-  /// left no immediate capture of `inner`, see `defend`.
+  /// The attacker's turn after its move `last` and the defender's reply, see
+  /// `defend`.
   fn attack<SS: Fn() -> bool>(
     &mut self,
     field: &mut Field,
@@ -218,16 +217,23 @@ impl Search {
     counters: &Captures,
     should_stop: &SS,
   ) -> bool {
+    // The trajectories are searched only next to the part of the group the
+    // chase hasn't marked yet, so that long ladders don't walk their whole wall
+    // at every step. That misses a wide net whose ring closes next to the
+    // marked part.
     let trajectories: SmallVec<[Trajectory<2>; 4]> =
       build_trajectories_from(field, last, inner, player, 2, &mut self.empty_board, should_stop);
+    // a single point capturing `inner` is an immediate capture the defender's
+    // reply left
+    if trajectories.iter().any(|trajectory| trajectory.points.len() == 1) {
+      return true;
+    }
 
     let marks_len = self.marks.len();
     mark_group(field, last, player, &mut self.empty_board, &mut self.marks);
 
     // A point can belong to several trajectories, but its evaluation doesn't
-    // depend on the trajectory, so it's evaluated once. A single point
-    // capturing `inner` is already among the threats: the defender's reply
-    // can't create one.
+    // depend on the trajectory, so it's evaluated once.
     let mut tried = SmallVec::<[Pos; 8]>::new();
     let mut win = false;
     'outer: for trajectory in trajectories {
@@ -279,25 +285,6 @@ impl Search {
 
     let enemy = player.next();
 
-    // The attacker's immediate captures of `inner`: the other point of the
-    // trajectory and the new ones next to its last move. The other point
-    // captures it by construction, so it's not put again, which is costly with
-    // a long chased chain. The new ones are searched only next to the part of the
-    // group the chase hasn't marked yet, so that long ladders don't walk their
-    // whole wall at every step. That misses a wide net whose ring closes next
-    // to the marked part.
-    let mut threats: Captures = SmallVec::from_elem(other, 1);
-    self.empty_board[other] += 1;
-    let new_threats: SmallVec<[Trajectory<1>; 4]> =
-      build_trajectories_from(field, last, inner, player, 1, &mut self.empty_board, should_stop);
-    self.empty_board[other] -= 1;
-    threats.extend(new_threats.into_iter().map(|trajectory| trajectory.points[0]));
-
-    // a stopped search proves nothing, so it's a loss
-    if should_stop() {
-      return false;
-    }
-
     // a new capture of the defender goes through its last move or encloses
     // the attacker's last move, and its closing cell can be next to any part
     // of the ring, so the candidates are searched next to the whole groups
@@ -317,37 +304,32 @@ impl Search {
     let mut candidates = counters.clone();
     self.add_candidates(field, enemy, &mut candidates);
 
-    // A counter capture matters only if it disturbs the attacker's captures:
-    // if the attacker can still capture all of `inner`, it wins, since the
-    // defender's captures are ignored. Only the disturbing counter captures
-    // are searched.
+    // The other point of the trajectory captures `inner` with the next move.
+    // The defender can stop it only by occupying it or by a capture breaking
+    // its ring: any other move, including blocking another immediate capture,
+    // leaves it. The defender's captures are ignored otherwise, so only the
+    // ones breaking it are searched, first since they are the most likely
+    // refutations.
     let mut counters = Captures::new();
-    let mut disturbing = Captures::new();
+    let mut replies = Captures::new();
     for pos in candidates {
       if !field.put_point(pos, enemy) {
         continue;
       }
       if field.get_delta_score(enemy) > 0 {
         counters.push(pos);
-        let undisturbed = threats
-          .iter()
-          .any(|&threat| captures_inner(field, player, threat, inner));
-        if !undisturbed {
-          disturbing.push(pos);
+        if !captures_inner(field, player, other, inner) {
+          replies.push(pos);
         }
       }
       field.undo();
     }
-
-    // the disturbing counter captures first since they are the most likely
-    // refutations, then blocking the threats
-    for &pos in &threats {
-      if !disturbing.contains(&pos) {
-        disturbing.push(pos);
-      }
+    if !replies.contains(&other) {
+      replies.push(other);
     }
+
     let mut win = true;
-    for pos in disturbing {
+    for pos in replies {
       if should_stop() {
         win = false;
         break;
@@ -355,11 +337,7 @@ impl Search {
       if !field.put_point(pos, enemy) {
         continue;
       }
-      // a threat the reply leaves captures at once
-      win = threats
-        .iter()
-        .any(|&threat| captures_inner(field, player, threat, inner))
-        || self.attack(field, player, inner, last, &counters, should_stop);
+      win = self.attack(field, player, inner, last, &counters, should_stop);
       field.undo();
       if !win {
         break;
