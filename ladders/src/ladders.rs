@@ -207,23 +207,17 @@ impl Search {
     }
   }
 
-  /// The attacker's turn after its move `last` and the defender's reply, see
-  /// `defend`.
+  /// The attacker's turn after its move `last` and the defender's reply that
+  /// left no immediate capture of `inner`, see `defend`.
   fn attack<SS: Fn() -> bool>(
     &mut self,
     field: &mut Field,
     player: Player,
     inner: &[Pos],
     last: Pos,
-    threats: &Captures,
     counters: &Captures,
     should_stop: &SS,
   ) -> bool {
-    let mut win = threats.iter().any(|&pos| captures_inner(field, player, pos, inner));
-    if win || should_stop() {
-      return win;
-    }
-
     let trajectories: SmallVec<[Trajectory<2>; 4]> =
       build_trajectories_from(field, last, inner, player, 2, &mut self.empty_board, should_stop);
 
@@ -235,6 +229,7 @@ impl Search {
     // capturing `inner` is already among the threats: the defender's reply
     // can't create one.
     let mut tried = SmallVec::<[Pos; 8]>::new();
+    let mut win = false;
     'outer: for trajectory in trajectories {
       if should_stop() {
         break;
@@ -298,10 +293,9 @@ impl Search {
     self.empty_board[other] -= 1;
     threats.extend(new_threats.into_iter().map(|trajectory| trajectory.points[0]));
 
-    // `inner` is threatened at least by the other point, so any move other
-    // than blocking a threat or capturing lets the attacker win
+    // a stopped search proves nothing, so it's a loss
     if should_stop() {
-      return true;
+      return false;
     }
 
     // a new capture of the defender goes through its last move or encloses
@@ -355,12 +349,17 @@ impl Search {
     let mut win = true;
     for pos in disturbing {
       if should_stop() {
+        win = false;
         break;
       }
       if !field.put_point(pos, enemy) {
         continue;
       }
-      win = self.attack(field, player, inner, last, &threats, &counters, should_stop);
+      // a threat the reply leaves captures at once
+      win = threats
+        .iter()
+        .any(|&threat| captures_inner(field, player, threat, inner))
+        || self.attack(field, player, inner, last, &counters, should_stop);
       field.undo();
       if !win {
         break;
@@ -375,7 +374,8 @@ impl Search {
 
 /// The moves of `player` starting a ladder. `trajectories` and
 /// `enemy_trajectories` are the trajectories of `player` and of the enemy
-/// built with depth 2.
+/// built with depth 2. If `should_stop` interrupts the search, the ladders
+/// proven so far are returned.
 pub fn ladder_moves<SS: Fn() -> bool>(
   field: &mut Field,
   player: Player,
@@ -415,7 +415,7 @@ pub fn ladder_moves<SS: Fn() -> bool>(
       }
       let win = search.defend(field, player, &inner, our_pos, other_pos, &counters, should_stop);
       field.undo();
-      if win && !should_stop() {
+      if win {
         moves.insert(our_pos);
       }
     }
