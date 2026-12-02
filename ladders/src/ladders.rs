@@ -70,17 +70,20 @@ fn captures_inner(field: &mut Field, player: Player, pos: Pos, inner: &[Pos]) ->
 /// of its dots, sorted so that trajectories capturing the same dots compare
 /// equal. `pos1` captures nothing alone, see `build_trajectories`, but `pos2`
 /// can, so `pos2` is put first and the dots `pos1` captures after it are the
-/// ones that need both. Unless `pos2` is in the defender's empty base, where
-/// it would be captured itself if it captures nothing alone, so then they are
-/// put in the trajectory's order.
+/// ones that need both. Unless `pos2` is captured itself, which happens in the
+/// defender's empty base when it captures nothing alone, so then they are put
+/// in the trajectory's order.
 fn chased_dots(field: &mut Field, player: Player, pos1: Pos, pos2: Pos) -> Chased {
   let enemy = player.next();
-  let (first, last) = if field.cell(pos2).is_players_empty_base(enemy) {
-    (pos1, pos2)
+  field.put_point(pos2, player);
+  // `pos2` is captured itself if the defender's score grows
+  let last = if field.get_delta_score(player) < 0 {
+    field.undo();
+    field.put_point(pos1, player);
+    pos2
   } else {
-    (pos2, pos1)
+    pos1
   };
-  field.put_point(first, player);
   // The second point alone can capture the cell of the first one, then the
   // pair captures nothing more than the second point alone.
   if !field.put_point(last, player) {
@@ -278,7 +281,8 @@ impl Search {
     counters: &Captures,
     should_stop: &SS,
   ) -> bool {
-    // `last` alone can capture `inner` when the search missed it as a threat
+    // `last` alone can capture `inner` when the trajectory search reached it
+    // only as the second point of a trajectory
     if all_captured(field, inner) {
       return true;
     }
