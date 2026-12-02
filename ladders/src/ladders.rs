@@ -330,7 +330,26 @@ pub fn ladder_moves<SS: Fn() -> bool>(
       if !tried.insert((our_pos, search.inner.clone())) || !put_attacker_point(field, player, our_pos) {
         continue;
       }
+      // A new ring goes through the first move, so it has a new point next to
+      // the move or, if the move joins several groups, next to all but one of
+      // them. So the largest group is marked like the wall of a longer ladder.
+      search.empty_board[our_pos] = 1;
+      let mut largest = 0..0;
+      for pos in field.directions_diag(our_pos) {
+        let len = search.marks.len();
+        mark_group(field, pos, player, &mut search.empty_board, &mut search.marks);
+        if search.marks.len() - len > largest.len() {
+          largest = len..search.marks.len();
+        }
+      }
+      search.empty_board[our_pos] = 0;
+      // only the largest group stays marked
+      search.clear_marks(largest.end);
+      for pos in search.marks.drain(..largest.start) {
+        search.empty_board[pos] = 0;
+      }
       let win = search.threaten(field, our_pos, other_pos, should_stop);
+      search.clear_marks(0);
       field.undo();
       if win {
         moves.insert(our_pos);
