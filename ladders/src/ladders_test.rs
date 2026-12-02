@@ -357,15 +357,12 @@ fn ladders_viable_complex() {
     ",
   );
 
-  // 4:4 and 4:6 also start capturing trajectories, but black 4:5 captures the
-  // red point at 5:5 which is a part of the red ring. After 6:6 red answers it
-  // with 7:5, which with 5:3 surrounds the whole black group, and chases black
-  // 5:3 to the right edge with 5:2, 7:2 and 8:3. 7:5 wins a point on its own.
+  // Red can win after 5:3, 7:5 and 6:6, but black 4:5 captures the red point
+  // at 5:5 which is a part of every red ring, and red has to answer it: after
+  // 6:6 with 7:5, which with 5:3 surrounds the whole black group. A capture
+  // breaking the ring counts as an escape, so none of them is a ladder.
   let moves = ladder_moves(&mut field, Player::Red);
-  assert_eq!(
-    moves,
-    HashSet::from([field.to_pos(5, 3), field.to_pos(7, 5), field.to_pos(6, 6)])
-  );
+  assert_eq!(moves, HashSet::new());
 }
 
 #[test]
@@ -443,11 +440,10 @@ fn ladders_counter_capture_deep() {
   assert_eq!(moves, HashSet::new());
 }
 
-// Black 11:4 doesn't start a ladder: whichever red points it chases, red
-// can defend them. E.g. 11:4 with 11:7 captures 11:5 and 10:6, but red 9:5
-// captures the black point 10:5 breaking that ring. Black 10:3 then
-// threatens a wide net at 11:7 around 10:4, 9:5, 11:5 and 10:6, but it's its
-// only threat to them, since 12:3 captures only 11:3, so red blocks it.
+// Every black ladder here meets a red capture breaking its ring, e.g. 11:4
+// with 11:7 captures 11:5 and 10:6, but red 9:5 captures the black point 10:5.
+// Black can answer it with 10:3 and a wide net at 11:7, but a capture breaking
+// the ring counts as an escape, so none of them is a ladder.
 #[test]
 fn ladders_wide_net() {
   let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
@@ -470,7 +466,7 @@ fn ladders_wide_net() {
   );
 
   let moves = ladder_moves(&mut field, Player::Black);
-  assert_eq!(moves, HashSet::from([field.to_pos(10, 3), field.to_pos(11, 7)]));
+  assert_eq!(moves, HashSet::new());
 }
 
 // Red closes the gap of 5:3 and 5:4 in several ways, so black can't save 3:3
