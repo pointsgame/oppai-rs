@@ -66,13 +66,6 @@ fn captures_inner(field: &mut Field, player: Player, pos: Pos, inner: &[Pos]) ->
   result
 }
 
-/// Keeps the positions where the player still captures all of `inner`,
-/// returning whether any is left.
-fn check_captures(field: &mut Field, player: Player, captures: &mut Captures, inner: &[Pos]) -> bool {
-  captures.retain(|&mut pos| captures_inner(field, player, pos, inner));
-  !captures.is_empty()
-}
-
 /// The dots of the defender a ladder starting with the trajectory `pos1`,
 /// `pos2` of the attacker `player` chases: the ones it captures only with both
 /// of its dots, sorted so that trajectories capturing the same dots compare
@@ -226,8 +219,7 @@ impl Search {
     counters: &Captures,
     should_stop: &SS,
   ) -> bool {
-    let mut threats = threats.clone();
-    let mut win = check_captures(field, player, &mut threats, inner);
+    let mut win = threats.iter().any(|&pos| captures_inner(field, player, pos, inner));
     if win || should_stop() {
       return win;
     }
@@ -258,16 +250,7 @@ impl Search {
         if !put_attacker_point(field, player, our_pos) {
           continue;
         }
-        win = self.defend(
-          field,
-          player,
-          inner,
-          our_pos,
-          other_pos,
-          &threats,
-          counters,
-          should_stop,
-        );
+        win = self.defend(field, player, inner, our_pos, other_pos, counters, should_stop);
         field.undo();
         if win || should_stop() {
           break 'outer;
@@ -282,9 +265,8 @@ impl Search {
 
   /// Whether the move `last` of the attacker `player` that was just put wins as
   /// a part of a trajectory capturing all of `inner` with the other point
-  /// `other`. A line wins once all of `inner` is captured. `threats` and
-  /// `counters` are the known immediate captures of the attacker and the
-  /// defender.
+  /// `other`. A line wins once all of `inner` is captured. `counters` are the
+  /// known immediate captures of the defender.
   fn defend<SS: Fn() -> bool>(
     &mut self,
     field: &mut Field,
@@ -292,7 +274,6 @@ impl Search {
     inner: &[Pos],
     last: Pos,
     other: Pos,
-    threats: &Captures,
     counters: &Captures,
     should_stop: &SS,
   ) -> bool {
@@ -303,27 +284,19 @@ impl Search {
 
     let enemy = player.next();
 
-    // The attacker's immediate captures of `inner`: the known ones and the new
-    // ones next to its last move. The other point of the trajectory captures
-    // it by construction, so it's not put again, which is costly with a long
-    // chased chain. The new ones are searched only next to the part of the
+    // The attacker's immediate captures of `inner`: the other point of the
+    // trajectory and the new ones next to its last move. The other point
+    // captures it by construction, so it's not put again, which is costly with
+    // a long chased chain. The new ones are searched only next to the part of the
     // group the chase hasn't marked yet, so that long ladders don't walk their
     // whole wall at every step. That misses a wide net whose ring closes next
     // to the marked part.
-    let mut threats = threats.clone();
-    threats.retain(|&mut pos| pos != other);
-    check_captures(field, player, &mut threats, inner);
-    threats.push(other);
+    let mut threats: Captures = SmallVec::from_elem(other, 1);
     self.empty_board[other] += 1;
     let new_threats: SmallVec<[Trajectory<1>; 4]> =
       build_trajectories_from(field, last, inner, player, 1, &mut self.empty_board, should_stop);
     self.empty_board[other] -= 1;
-    for trajectory in new_threats {
-      let pos = trajectory.points[0];
-      if !threats.contains(&pos) {
-        threats.push(pos);
-      }
-    }
+    threats.extend(new_threats.into_iter().map(|trajectory| trajectory.points[0]));
 
     // `inner` is threatened at least by the other point, so any move other
     // than blocking a threat or capturing lets the attacker win
@@ -440,16 +413,7 @@ pub fn ladder_moves<SS: Fn() -> bool>(
       if !tried.insert((our_pos, inner.clone())) || !put_attacker_point(field, player, our_pos) {
         continue;
       }
-      let win = search.defend(
-        field,
-        player,
-        &inner,
-        our_pos,
-        other_pos,
-        &Captures::new(),
-        &counters,
-        should_stop,
-      );
+      let win = search.defend(field, player, &inner, our_pos, other_pos, &counters, should_stop);
       field.undo();
       if win && !should_stop() {
         moves.insert(our_pos);
