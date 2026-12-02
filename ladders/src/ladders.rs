@@ -20,7 +20,7 @@
 //! matters only if it disturbs the attacker's captures of `inner`.
 
 use oppai_common::common::is_last_move_stupid;
-use oppai_common::trajectory::{Trajectory, build_trajectories, build_trajectories_from};
+use oppai_common::trajectory::{Trajectory, build_trajectories_from};
 use oppai_field::field::wave_diag;
 use oppai_field::field::{Field, Pos};
 use oppai_field::player::Player;
@@ -214,31 +214,8 @@ impl Search {
     }
   }
 
-  /// Whether the move `pos` of the attacker `player` that was just put wins as
-  /// a part of a trajectory capturing all of `inner` with the other point
-  /// `other`. A line wins once all of `inner` is captured. `threats` and
-  /// `counters` are the known immediate captures of the attacker and the
-  /// defender.
-  fn evaluate<SS: Fn() -> bool>(
-    &mut self,
-    field: &mut Field,
-    player: Player,
-    inner: &[Pos],
-    pos: Pos,
-    other: Pos,
-    threats: &Captures,
-    counters: &Captures,
-    should_stop: &SS,
-  ) -> bool {
-    if all_captured(field, inner) {
-      true
-    } else {
-      self.defend(field, player, inner, pos, other, threats, counters, should_stop)
-    }
-  }
-
   /// The attacker's turn after its move `last` and the defender's reply, see
-  /// `evaluate`.
+  /// `defend`.
   fn attack<SS: Fn() -> bool>(
     &mut self,
     field: &mut Field,
@@ -281,7 +258,7 @@ impl Search {
         if !put_attacker_point(field, player, our_pos) {
           continue;
         }
-        win = self.evaluate(
+        win = self.defend(
           field,
           player,
           inner,
@@ -303,7 +280,11 @@ impl Search {
     win
   }
 
-  /// The defender's turn after the attacker's move `last`, see `evaluate`.
+  /// Whether the move `last` of the attacker `player` that was just put wins as
+  /// a part of a trajectory capturing all of `inner` with the other point
+  /// `other`. A line wins once all of `inner` is captured. `threats` and
+  /// `counters` are the known immediate captures of the attacker and the
+  /// defender.
   fn defend<SS: Fn() -> bool>(
     &mut self,
     field: &mut Field,
@@ -315,6 +296,11 @@ impl Search {
     counters: &Captures,
     should_stop: &SS,
   ) -> bool {
+    // `last` alone can capture `inner` when the search missed it as a threat
+    if all_captured(field, inner) {
+      return true;
+    }
+
     let enemy = player.next();
 
     // The attacker's immediate captures of `inner`: the known ones and the new
@@ -414,16 +400,25 @@ impl Search {
   }
 }
 
-pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_stop: &SS) -> HashSet<Pos> {
+/// The moves of `player` starting a ladder. `trajectories` and
+/// `enemy_trajectories` are the trajectories of `player` and of the enemy
+/// built with depth 2.
+pub fn ladder_moves<SS: Fn() -> bool>(
+  field: &mut Field,
+  player: Player,
+  trajectories: &[Trajectory<2>],
+  enemy_trajectories: &[Trajectory<2>],
+  should_stop: &SS,
+) -> HashSet<Pos> {
   let mut search = Search::new(field.length());
-  let trajectories: SmallVec<[Trajectory<2>; 8]> =
-    build_trajectories(field, player, 2, &mut search.empty_board, should_stop);
   // immediate captures of the defender
-  let counters =
-    build_trajectories::<1, _, SmallVec<[_; 8]>>(field, player.next(), 1, &mut search.empty_board, should_stop)
-      .into_iter()
-      .map(|trajectory| trajectory.points[0])
-      .collect();
+  let counters = enemy_trajectories
+    .iter()
+    .filter_map(|trajectory| match *trajectory.points.as_slice() {
+      [pos] => Some(pos),
+      _ => None,
+    })
+    .collect();
   // a point is evaluated once per set of chased dots even if it belongs to
   // several trajectories
   let mut tried = HashSet::new();
@@ -442,13 +437,10 @@ pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_
       continue;
     }
     for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
-      if moves.contains(&our_pos)
-        || !tried.insert((our_pos, inner.clone()))
-        || !put_attacker_point(field, player, our_pos)
-      {
+      if !tried.insert((our_pos, inner.clone())) || !put_attacker_point(field, player, our_pos) {
         continue;
       }
-      let win = search.evaluate(
+      let win = search.defend(
         field,
         player,
         &inner,

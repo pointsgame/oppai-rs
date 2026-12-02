@@ -2,6 +2,7 @@
 extern crate criterion;
 
 use criterion::Criterion;
+use oppai_common::trajectory::{Trajectory, build_trajectories};
 use oppai_field::construct_field::{construct_field, construct_moves};
 use oppai_field::field::{Field, to_xy};
 use oppai_field::player::Player;
@@ -11,6 +12,13 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use std::hint::black_box;
 
 const SEED: u64 = 7;
+
+fn trajectories(field: &mut Field, player: Player) -> (Vec<Trajectory<2>>, Vec<Trajectory<2>>) {
+  let mut empty_board = vec![0; field.length()];
+  let trajectories = build_trajectories(field, player, 2, &mut empty_board, &|| false);
+  let enemy_trajectories = build_trajectories(field, player.next(), 2, &mut empty_board, &|| false);
+  (trajectories, enemy_trajectories)
+}
 
 fn ladders_long(c: &mut Criterion) {
   let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
@@ -30,8 +38,18 @@ fn ladders_long(c: &mut Criterion) {
   }
   field.put_point(field.to_pos(252, 252), Player::Red);
 
+  let (trajectories, enemy_trajectories) = trajectories(&mut field, Player::Red);
+
   c.bench_function("ladders_long", |bencher| {
-    bencher.iter(|| ladder_moves(black_box(&mut field), Player::Red, &|| false))
+    bencher.iter(|| {
+      ladder_moves(
+        black_box(&mut field),
+        Player::Red,
+        &trajectories,
+        &enemy_trajectories,
+        &|| false,
+      )
+    })
   });
 }
 
@@ -50,8 +68,18 @@ fn ladders_rotate(c: &mut Criterion) {
     ",
   );
 
+  let (trajectories, enemy_trajectories) = trajectories(&mut field, Player::Red);
+
   c.bench_function("ladders_rotate", |bencher| {
-    bencher.iter(|| ladder_moves(black_box(&mut field), Player::Red, &|| false))
+    bencher.iter(|| {
+      ladder_moves(
+        black_box(&mut field),
+        Player::Red,
+        &trajectories,
+        &enemy_trajectories,
+        &|| false,
+      )
+    })
   });
 }
 
