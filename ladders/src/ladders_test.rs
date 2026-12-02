@@ -357,11 +357,15 @@ fn ladders_viable_complex() {
     ",
   );
 
-  // 4:4, 4:6 and 6:6 also start capturing trajectories, but black 4:5
-  // captures the red point at 5:5 which is a part of the red ring; 7:5 wins a
-  // point on its own
+  // 4:4 and 4:6 also start capturing trajectories, but black 4:5 captures the
+  // red point at 5:5 which is a part of the red ring. After 6:6 red answers it
+  // with 7:5, which with 5:3 surrounds the whole black group, and chases black
+  // 5:3 to the right edge with 5:2, 7:2 and 8:3. 7:5 wins a point on its own.
   let moves = ladder_moves(&mut field, Player::Red);
-  assert_eq!(moves, HashSet::from([field.to_pos(5, 3), field.to_pos(7, 5)]));
+  assert_eq!(
+    moves,
+    HashSet::from([field.to_pos(5, 3), field.to_pos(7, 5), field.to_pos(6, 6)])
+  );
 }
 
 #[test]

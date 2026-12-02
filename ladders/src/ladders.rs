@@ -40,7 +40,7 @@ fn mark_group(field: &mut Field, start_pos: Pos, player: Player, empty_board: &m
       return false;
     }
     let cell = field.points[pos];
-    if cell.is_players_point(player) {
+    if cell.is_live_players_point(player) {
       empty_board[pos] = 1;
       marks.push(pos);
       true
@@ -53,16 +53,6 @@ fn mark_group(field: &mut Field, start_pos: Pos, player: Player, empty_board: &m
 /// Whether all of the chased dots `inner` are captured.
 fn all_captured(field: &Field, inner: &[Pos]) -> bool {
   inner.iter().all(|&pos| field.cell(pos).is_captured())
-}
-
-/// Whether putting a point of the player at `pos` captures all of `inner`.
-fn captures_inner(field: &mut Field, player: Player, pos: Pos, inner: &[Pos]) -> bool {
-  if !field.put_point(pos, player) {
-    return false;
-  }
-  let result = all_captured(field, inner);
-  field.undo();
-  result
 }
 
 /// The dots of the defender a ladder starting with the trajectory `pos1`,
@@ -322,8 +312,14 @@ impl Search {
       }
       if field.get_delta_score(enemy) > 0 {
         counters.push(pos);
-        if !captures_inner(field, player, other, inner) {
+        // The capture can occupy or surround `other` too
+        if !field.put_point(other, player) {
           replies.push(pos);
+        } else {
+          if !all_captured(field, inner) {
+            replies.push(pos);
+          }
+          field.undo();
         }
       }
       field.undo();

@@ -92,7 +92,7 @@ fn next_moves(
       return false;
     }
     let cell = field.points[pos];
-    if cell.is_players_point(player) {
+    if cell.is_live_players_point(player) {
       empty_board[pos] = 1;
       marks.push(pos);
       true
@@ -129,7 +129,7 @@ fn last_moves_of_weak(field: &Field, pos: Pos, player: Player, empty_board: &[u3
   let neighbors = field.directions_diag(pos);
   if neighbors
     .iter()
-    .any(|&neighbor| field.cell(neighbor).is_players_point(player) && empty_board[neighbor] == 0)
+    .any(|&neighbor| field.cell(neighbor).is_live_players_point(player) && empty_board[neighbor] == 0)
   {
     return None;
   }
