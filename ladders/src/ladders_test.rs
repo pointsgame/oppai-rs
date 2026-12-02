@@ -137,31 +137,6 @@ fn ladders_side_capture_1() {
 }
 
 #[test]
-fn ladders_side_capture_2() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let mut field = construct_field(
-    &mut rng,
-    "
-    ..............
-    ..............
-    ............a.
-    ..............
-    ..............
-    ..............
-    .....aa.......
-    .aa.aAAA......
-    .AA..AAa......
-    .aa.aAa.......
-    .....a........
-    ..............
-    ",
-  );
-
-  let moves = ladder_moves(&mut field, Player::Red, &|| false);
-  assert_eq!(moves, HashSet::from([field.to_pos(3, 8)]));
-}
-
-#[test]
 fn ladders_shift() {
   let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
   let mut field = construct_field(
@@ -224,42 +199,6 @@ fn ladders_fake_rotate() {
 
   let moves = ladder_moves(&mut field, Player::Red, &|| false);
   assert_eq!(moves, HashSet::new());
-}
-
-#[test]
-fn ladders_fork() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let mut field = construct_field(
-    &mut rng,
-    "
-    ......
-    .aa...
-    .AA...
-    .aaAa.
-    ......
-    ",
-  );
-
-  let moves = ladder_moves(&mut field, Player::Red, &|| false);
-  assert_eq!(moves, HashSet::from([field.to_pos(3, 2)]));
-}
-
-#[test]
-fn ladders_fork_deep() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let mut field = construct_field(
-    &mut rng,
-    "
-    ..a...
-    ..A...
-    .a....
-    .aAAa.
-    ..aa..
-    ",
-  );
-
-  let moves = ladder_moves(&mut field, Player::Red, &|| false);
-  assert_eq!(moves, HashSet::from([field.to_pos(2, 2)]));
 }
 
 #[test]
@@ -459,36 +398,6 @@ fn ladders_two() {
   assert_eq!(moves, HashSet::from([field.to_pos(3, 3), field.to_pos(12, 3)]));
 }
 
-// Red threatens 6:9 or 7:9 capturing 5:9 and 5:10. Black 3:9 captures 4:9 and
-// 4:10 right away and removes the threat since they are a part of the red
-// ring. Black 2:9 starts a ladder that needs red to block at 2:8, but red
-// captures with 6:9 instead, breaking the black ring.
-#[test]
-fn ladders_counter_capture() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let mut field = construct_field(
-    &mut rng,
-    "
-    ............
-    ............
-    ....b.......
-    ..bbbB......
-    ..BbBB......
-    ...Ba.B.....
-    ...BaBaB....
-    ...BBbBbb...
-    ....Bbbb.b..
-    ....bB..b...
-    ...BbBbBB...
-    ....Bb......
-    ............
-    ............
-    ",
-  );
-  let moves = ladder_moves(&mut field, Player::Black, &|| false);
-  assert_eq!(moves, HashSet::from([field.to_pos(3, 9)]));
-}
-
 // Black chases the red chain 6:13, 7:14, 8:13 with 5:13, 6:14 and 7:13, and
 // 8:14 would threaten 7:15 capturing 7:14. But red 7:12 captures 7:13 which
 // is a part of the black ring, so the ladder loses a point instead.
@@ -521,35 +430,11 @@ fn ladders_counter_capture_deep() {
   assert_eq!(moves, HashSet::new());
 }
 
-// Red 3:2 threatens two captures at once. Black can capture the unrelated
-// red points at 9:2 and 10:2 with 10:3 instead of answering, but that doesn't
-// disturb the red capture, so the ladder still works.
-#[test]
-fn ladders_unrelated_counter_capture() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let mut field = construct_field(
-    &mut rng,
-    "
-    .............
-    .aa......AA..
-    .AA.....AaaA.
-    .aaAa....A...
-    .............
-    ",
-  );
-
-  let moves = ladder_moves(&mut field, Player::Red, &|| false);
-  assert_eq!(moves, HashSet::from([field.to_pos(3, 2)]));
-}
-
-// Black le threatens three captures, and red jf captures a black point
-// removing all of them. Then black kd threatens both md and a wide net at lh
-// around the whole red chain, so le starts a working ladder. The ring of the
-// wide net goes through kd but closes next to the black points mg and ki,
-// which the chase has already marked, and the search for the attacker's
-// threats only looks next to the unmarked part of its group, so it misses
-// the net. Searching the whole group would find it at the cost of walking
-// the whole wall at every step of long ladders.
+// Black 11:4 doesn't start a ladder: whichever red points it chases, red
+// can defend them. E.g. 11:4 with 11:7 captures 11:5 and 10:6, but red 9:5
+// captures the black point 10:5 breaking that ring. Black 10:3 then
+// threatens a wide net at 11:7 around 10:4, 9:5, 11:5 and 10:6, but it's its
+// only threat to them, since 12:3 captures only 11:3, so red blocks it.
 #[test]
 fn ladders_wide_net() {
   let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
@@ -571,7 +456,87 @@ fn ladders_wide_net() {
     ",
   );
 
-  // le, which is 11:4, is missing
   let moves = ladder_moves(&mut field, Player::Black, &|| false);
   assert_eq!(moves, HashSet::from([field.to_pos(10, 3), field.to_pos(11, 7)]));
+}
+
+// Red closes the gap of 5:3 and 5:4 in several ways, so black can't save 3:3
+// even moving first. Every point starting a capture still counts as a ladder.
+#[test]
+fn ladders_unavoidable() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(
+    &mut rng,
+    "
+    ........
+    .aaaaa..
+    .a...a..
+    .a.A....
+    .a......
+    .aaaaa..
+    ........
+    ",
+  );
+
+  let moves = ladder_moves(&mut field, Player::Red, &|| false);
+  assert_eq!(
+    moves,
+    HashSet::from([
+      field.to_pos(4, 3),
+      field.to_pos(5, 3),
+      field.to_pos(6, 3),
+      field.to_pos(3, 4),
+      field.to_pos(4, 4),
+      field.to_pos(5, 4),
+      field.to_pos(6, 4),
+    ])
+  );
+}
+
+// Red 3:2 threatens both 2:3 and 3:3 capturing 2:2, so black can't block both.
+#[test]
+fn ladders_fork_point() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(
+    &mut rng,
+    "
+    ......
+    ..a...
+    .aA...
+    .a....
+    ..a...
+    ......
+    ",
+  );
+
+  let moves = ladder_moves(&mut field, Player::Red, &|| false);
+  assert_eq!(moves, HashSet::from([field.to_pos(3, 2)]));
+}
+
+// Red 4:5 alone captures the cell of 3:4, so the trajectory of both can't be
+// put in the reverse order, and the field must stay as it was.
+#[test]
+fn ladders_second_point_captures_first() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(
+    &mut rng,
+    "
+    .........
+    ...AAA...
+    ..AAaa...
+    .AaaA.aA.
+    ..a.A.a..
+    ..a..Aa..
+    ..aa.aA..
+    ..aA.....
+    .........
+    ",
+  );
+
+  let moves_count = field.moves_count();
+  let hash = field.hash();
+  let moves = ladder_moves(&mut field, Player::Red, &|| false);
+  assert_eq!(field.moves_count(), moves_count);
+  assert_eq!(field.hash(), hash);
+  assert_eq!(ladder_moves(&mut field, Player::Red, &|| false), moves);
 }

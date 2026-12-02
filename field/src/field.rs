@@ -1296,6 +1296,15 @@ impl Field {
     }
   }
 
+  /// The cells the last move changed with their values before it. A cell can
+  /// be listed several times, the first time with its value before the move.
+  pub fn last_changes(&self) -> &[(Pos, Cell)] {
+    self
+      .changes
+      .last()
+      .map_or(&[], |change| &self.cell_changes[change.cell_changes..])
+  }
+
   pub fn get_last_chain(&mut self) -> Vec<Pos> {
     use std::cmp::Ordering;
     let pos = if let Some(&pos) = self.moves.last() {

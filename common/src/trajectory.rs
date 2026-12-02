@@ -162,7 +162,14 @@ fn retain_far(field: &Field, last_pos: Pos, mut moves: SmallVec<[Pos; 7]>) -> Sm
   moves
 }
 
-fn build_trajectories_rec<const N: usize, SS: Fn() -> bool, C: Extend<Trajectory<N>> + AsRef<[Trajectory<N>]>>(
+/// Adds the trajectories continuing with `moves` whose capture satisfies
+/// `accept`, which is called with the last dot of the trajectory put.
+fn build_trajectories_rec<
+  const N: usize,
+  SS: Fn() -> bool,
+  A: Fn(&Field) -> bool,
+  C: Extend<Trajectory<N>> + AsRef<[Trajectory<N>]>,
+>(
   field: &mut Field,
   trajectories: &mut C,
   player: Player,
@@ -171,7 +178,7 @@ fn build_trajectories_rec<const N: usize, SS: Fn() -> bool, C: Extend<Trajectory
   empty_board: &mut [u32],
   last_pos: Pos,
   moves: SmallVec<[Pos; 7]>,
-  ensure_pos: Pos,
+  accept: &A,
   should_stop: &SS,
 ) where
   [Pos; N]: Array<Item = Pos>,
@@ -218,7 +225,7 @@ fn build_trajectories_rec<const N: usize, SS: Fn() -> bool, C: Extend<Trajectory
     let cell = field.cell(pos);
     field.put_point(pos, player);
     if cell.is_players_empty_base(player.next()) {
-      if field.get_delta_score(player) > 0 && (ensure_pos == 0 || field.cell(ensure_pos).is_bound()) {
+      if field.get_delta_score(player) > 0 && accept(field) {
         add_trajectory(
           field,
           trajectories,
@@ -228,7 +235,7 @@ fn build_trajectories_rec<const N: usize, SS: Fn() -> bool, C: Extend<Trajectory
           player,
         );
       }
-    } else if field.get_delta_score(player) > 0 && (ensure_pos == 0 || field.cell(ensure_pos).is_bound()) {
+    } else if field.get_delta_score(player) > 0 && accept(field) {
       add_trajectory(
         field,
         trajectories,
@@ -249,7 +256,7 @@ fn build_trajectories_rec<const N: usize, SS: Fn() -> bool, C: Extend<Trajectory
         empty_board,
         pos,
         retain_far(field, last_pos, next_moves),
-        ensure_pos,
+        accept,
         should_stop,
       );
     } else if depth > 0 {
@@ -265,7 +272,7 @@ fn build_trajectories_rec<const N: usize, SS: Fn() -> bool, C: Extend<Trajectory
         empty_board,
         pos,
         next_moves,
-        ensure_pos,
+        accept,
         should_stop,
       );
       for mark_pos in marks {
@@ -323,7 +330,7 @@ where
       empty_board,
       0,
       moves,
-      0,
+      &|_: &Field| true,
       should_stop,
     );
   }
@@ -335,6 +342,8 @@ where
   trajectories
 }
 
+/// The trajectories of the group containing `pos` that capture all of the
+/// opponent's dots `inner`.
 pub fn build_trajectories_from<
   const N: usize,
   SS: Fn() -> bool,
@@ -342,6 +351,7 @@ pub fn build_trajectories_from<
 >(
   field: &mut Field,
   pos: Pos,
+  inner: &[Pos],
   player: Player,
   depth: u32,
   empty_board: &mut [u32],
@@ -368,7 +378,7 @@ where
     empty_board,
     0,
     moves,
-    pos,
+    &|field: &Field| inner.iter().all(|&pos| field.cell(pos).is_captured()),
     should_stop,
   );
 

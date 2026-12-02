@@ -8,12 +8,16 @@
 //! can be prevented either by occupying the cell that closes the ring or by
 //! capturing a point of the ring, so the defender tries blocking every
 //! immediate capture of the attacker and every move that captures something.
-//! Any other move lets the attacker capture the best of its immediate captures.
+//! Any other move lets the attacker capture `inner` with one of its immediate
+//! captures.
 //!
-//! A ladder has to capture regardless of the defender capturing something
-//! else, so the defender's captures don't count: a counter capture matters
-//! only if it disturbs the attacker's captures. The search only decides
-//! whether the attacker captures something.
+//! A ladder chases the dots of the defender, `inner`, that the trajectory it
+//! starts with captures only with both of its dots, and wins only by
+//! capturing all of them. Every trajectory and threat of the attacker has to
+//! capture them all, so the chase can't drift to capturing something else,
+//! nor to a smaller ring cutting a diagonal link between them off. Other
+//! captures don't count for either side: a counter capture of the defender
+//! matters only if it disturbs the attacker's captures of `inner`.
 
 use oppai_common::common::is_last_move_stupid;
 use oppai_common::trajectory::{Trajectory, build_trajectories, build_trajectories_from};
@@ -27,6 +31,9 @@ use std::iter;
 /// Positions where a player captures with the next move. They are checked
 /// again before use since later moves can spoil them.
 type Captures = SmallVec<[Pos; 8]>;
+
+/// The dots of the defender a ladder chases, sorted, see `chased_dots`.
+type Chased = SmallVec<[Pos; 8]>;
 
 fn mark_group(field: &mut Field, start_pos: Pos, player: Player, empty_board: &mut [u32], marks: &mut Vec<Pos>) {
   wave_diag(&mut field.q, field.stride, start_pos, |pos| {
@@ -44,28 +51,60 @@ fn mark_group(field: &mut Field, start_pos: Pos, player: Player, empty_board: &m
   });
 }
 
-/// The number of the opponent's points the player has captured.
-fn own_captures(field: &Field, player: Player) -> i32 {
-  match player {
-    Player::Red => field.score_red,
-    Player::Black => field.score_black,
-  }
+/// Whether all of the chased dots `inner` are captured.
+fn all_captured(field: &Field, inner: &[Pos]) -> bool {
+  inner.iter().all(|&pos| field.cell(pos).is_captured())
 }
 
-/// Keeps the positions where the player still captures, returning whether
-/// any of the captures brings its score above `target`.
-fn check_captures(field: &mut Field, player: Player, captures: &mut Captures, target: i32) -> bool {
-  let mut win = false;
-  captures.retain(|&mut pos| {
-    if !field.put_point(pos, player) {
-      return false;
-    }
-    let result = field.get_delta_score(player) > 0;
-    win |= result && field.score(player) > target;
+/// Whether putting a point of the player at `pos` captures all of `inner`.
+fn captures_inner(field: &mut Field, player: Player, pos: Pos, inner: &[Pos]) -> bool {
+  if !field.put_point(pos, player) {
+    return false;
+  }
+  let result = all_captured(field, inner);
+  field.undo();
+  result
+}
+
+/// Keeps the positions where the player still captures all of `inner`,
+/// returning whether any is left.
+fn check_captures(field: &mut Field, player: Player, captures: &mut Captures, inner: &[Pos]) -> bool {
+  captures.retain(|&mut pos| captures_inner(field, player, pos, inner));
+  !captures.is_empty()
+}
+
+/// The dots of the defender a ladder starting with the trajectory `pos1`,
+/// `pos2` of the attacker `player` chases: the ones it captures only with both
+/// of its dots, sorted so that trajectories capturing the same dots compare
+/// equal. `pos1` captures nothing alone, see `build_trajectories`, but `pos2`
+/// can, so `pos2` is put first and the dots `pos1` captures after it are the
+/// ones that need both. Unless `pos2` is in the defender's empty base, where
+/// it would be captured itself if it captures nothing alone, so then they are
+/// put in the trajectory's order.
+fn chased_dots(field: &mut Field, player: Player, pos1: Pos, pos2: Pos) -> Chased {
+  let enemy = player.next();
+  let (first, last) = if field.cell(pos2).is_players_empty_base(enemy) {
+    (pos1, pos2)
+  } else {
+    (pos2, pos1)
+  };
+  field.put_point(first, player);
+  // The second point alone can capture the cell of the first one, then the
+  // pair captures nothing more than the second point alone.
+  if !field.put_point(last, player) {
     field.undo();
-    result
-  });
-  win
+    return Chased::new();
+  }
+  let mut inner: Chased = field
+    .last_changes()
+    .iter()
+    .filter(|&&(pos, cell)| cell.is_live_players_point(enemy) && field.cell(pos).is_captured())
+    .map(|&(pos, _)| pos)
+    .collect();
+  field.undo();
+  field.undo();
+  inner.sort_unstable();
+  inner
 }
 
 /// Whether putting a point of the player at the empty `pos` can capture:
@@ -175,28 +214,26 @@ impl Search {
     }
   }
 
-  /// Whether the move `pos` of the attacker `player` that was just put wins as a part of a
-  /// trajectory with the other point `other` and the score after capturing
-  /// with it. A line wins if the attacker's score gets above `target`: its
-  /// score before the ladder minus what the defender captured along the line,
-  /// since a ladder has to capture regardless of the defender capturing
-  /// something else. `threats` and `counters` are the known immediate
-  /// captures of the attacker and the defender.
+  /// Whether the move `pos` of the attacker `player` that was just put wins as
+  /// a part of a trajectory capturing all of `inner` with the other point
+  /// `other`. A line wins once all of `inner` is captured. `threats` and
+  /// `counters` are the known immediate captures of the attacker and the
+  /// defender.
   fn evaluate<SS: Fn() -> bool>(
     &mut self,
     field: &mut Field,
     player: Player,
+    inner: &[Pos],
     pos: Pos,
-    other: (Pos, i32),
+    other: Pos,
     threats: &Captures,
     counters: &Captures,
-    target: i32,
     should_stop: &SS,
   ) -> bool {
-    if field.get_delta_score(player) > 0 {
-      field.score(player) > target
+    if all_captured(field, inner) {
+      true
     } else {
-      self.defend(field, player, pos, other, threats, counters, target, should_stop)
+      self.defend(field, player, inner, pos, other, threats, counters, should_stop)
     }
   }
 
@@ -206,67 +243,58 @@ impl Search {
     &mut self,
     field: &mut Field,
     player: Player,
+    inner: &[Pos],
     last: Pos,
     threats: &Captures,
     counters: &Captures,
-    target: i32,
     should_stop: &SS,
   ) -> bool {
     let mut threats = threats.clone();
-    let mut win = check_captures(field, player, &mut threats, target) | (field.score(player) > target);
+    let mut win = check_captures(field, player, &mut threats, inner);
     if win || should_stop() {
       return win;
     }
 
     let trajectories: SmallVec<[Trajectory<2>; 4]> =
-      build_trajectories_from(field, last, player, 2, &mut self.empty_board, should_stop);
+      build_trajectories_from(field, last, inner, player, 2, &mut self.empty_board, should_stop);
 
     let marks_len = self.marks.len();
     mark_group(field, last, player, &mut self.empty_board, &mut self.marks);
 
     // A point can belong to several trajectories, but its evaluation doesn't
-    // depend on the trajectory, so it's evaluated once.
+    // depend on the trajectory, so it's evaluated once. A single point
+    // capturing `inner` is already among the threats: the defender's reply
+    // can't create one.
     let mut tried = SmallVec::<[Pos; 8]>::new();
     'outer: for trajectory in trajectories {
       if should_stop() {
         break;
       }
-      match *trajectory.points.as_slice() {
-        [pos] => {
-          if put_attacker_point(field, player, pos) {
-            win = field.score(player) > target;
-            field.undo();
-            if win {
-              break;
-            }
-          }
+      let [pos1, pos2] = *trajectory.points.as_slice() else {
+        continue;
+      };
+      for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
+        if tried.contains(&our_pos) {
+          continue;
         }
-        [pos1, pos2] => {
-          for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
-            if tried.contains(&our_pos) {
-              continue;
-            }
-            tried.push(our_pos);
-            if !put_attacker_point(field, player, our_pos) {
-              continue;
-            }
-            win = self.evaluate(
-              field,
-              player,
-              our_pos,
-              (other_pos, trajectory.score),
-              &threats,
-              counters,
-              target,
-              should_stop,
-            );
-            field.undo();
-            if win || should_stop() {
-              break 'outer;
-            }
-          }
+        tried.push(our_pos);
+        if !put_attacker_point(field, player, our_pos) {
+          continue;
         }
-        _ => unreachable!("Trajectory with {} points", trajectory.points.len()),
+        win = self.evaluate(
+          field,
+          player,
+          inner,
+          our_pos,
+          other_pos,
+          &threats,
+          counters,
+          should_stop,
+        );
+        field.undo();
+        if win || should_stop() {
+          break 'outer;
+        }
       }
     }
 
@@ -280,43 +308,39 @@ impl Search {
     &mut self,
     field: &mut Field,
     player: Player,
+    inner: &[Pos],
     last: Pos,
-    (other, other_score): (Pos, i32),
+    other: Pos,
     threats: &Captures,
     counters: &Captures,
-    target: i32,
     should_stop: &SS,
   ) -> bool {
     let enemy = player.next();
 
-    // The attacker's immediate captures: the known ones and the new ones whose
-    // rings go through its last move. The other point of the trajectory
-    // captures with the trajectory score, so it's not put again, which is
-    // costly with a long chased chain. The new ones are searched only next to
-    // the part of the group the chase hasn't marked yet, so that long ladders
-    // don't walk their whole wall at every step. That misses a wide net whose
-    // ring closes next to the marked part, see `ladders_wide_net` in the tests.
+    // The attacker's immediate captures of `inner`: the known ones and the new
+    // ones next to its last move. The other point of the trajectory captures
+    // it by construction, so it's not put again, which is costly with a long
+    // chased chain. The new ones are searched only next to the part of the
+    // group the chase hasn't marked yet, so that long ladders don't walk their
+    // whole wall at every step. That misses a wide net whose ring closes next
+    // to the marked part.
     let mut threats = threats.clone();
     threats.retain(|&mut pos| pos != other);
-    let mut threatened = check_captures(field, player, &mut threats, target) | (other_score > target);
+    check_captures(field, player, &mut threats, inner);
     threats.push(other);
     self.empty_board[other] += 1;
     let new_threats: SmallVec<[Trajectory<1>; 4]> =
-      build_trajectories_from(field, last, player, 1, &mut self.empty_board, should_stop);
+      build_trajectories_from(field, last, inner, player, 1, &mut self.empty_board, should_stop);
     self.empty_board[other] -= 1;
     for trajectory in new_threats {
       let pos = trajectory.points[0];
       if !threats.contains(&pos) {
         threats.push(pos);
-        threatened |= trajectory.score > target;
       }
     }
 
-    // the line loses if no threat captures anything, otherwise any move other
+    // `inner` is threatened at least by the other point, so any move other
     // than blocking a threat or capturing lets the attacker win
-    if !threatened {
-      return false;
-    }
     if should_stop() {
       return true;
     }
@@ -341,26 +365,20 @@ impl Search {
     self.add_candidates(field, enemy, &mut candidates);
 
     // A counter capture matters only if it disturbs the attacker's captures:
-    // if the attacker can still capture something, it wins, since the
+    // if the attacker can still capture all of `inner`, it wins, since the
     // defender's captures are ignored. Only the disturbing counter captures
     // are searched.
     let mut counters = Captures::new();
     let mut disturbing = Captures::new();
     for pos in candidates {
-      let before = own_captures(field, enemy);
       if !field.put_point(pos, enemy) {
         continue;
       }
       if field.get_delta_score(enemy) > 0 {
         counters.push(pos);
-        let gain = own_captures(field, enemy) - before;
-        let undisturbed = threats.iter().any(|&threat| {
-          field.put_point(threat, player) && {
-            let result = field.get_delta_score(player) > 0 && field.score(player) > target - gain;
-            field.undo();
-            result
-          }
-        });
+        let undisturbed = threats
+          .iter()
+          .any(|&threat| captures_inner(field, player, threat, inner));
         if !undisturbed {
           disturbing.push(pos);
         }
@@ -380,12 +398,10 @@ impl Search {
       if should_stop() {
         break;
       }
-      let before = own_captures(field, enemy);
       if !field.put_point(pos, enemy) {
         continue;
       }
-      let gain = own_captures(field, enemy) - before;
-      win = self.attack(field, player, last, &threats, &counters, target - gain, should_stop);
+      win = self.attack(field, player, inner, last, &threats, &counters, should_stop);
       field.undo();
       if !win {
         break;
@@ -408,8 +424,8 @@ pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_
       .into_iter()
       .map(|trajectory| trajectory.points[0])
       .collect();
-  let target = field.score(player);
-  // a point is evaluated once even if it belongs to several trajectories
+  // a point is evaluated once per set of chased dots even if it belongs to
+  // several trajectories
   let mut tried = HashSet::new();
   let mut moves = HashSet::new();
 
@@ -418,33 +434,34 @@ pub fn ladder_moves<SS: Fn() -> bool>(field: &mut Field, player: Player, should_
       break;
     }
 
-    match *trajectory.points.as_slice() {
-      [pos] => {
-        tried.insert(pos);
-        moves.insert(pos);
+    let [pos1, pos2] = *trajectory.points.as_slice() else {
+      continue;
+    };
+    let inner = chased_dots(field, player, pos1, pos2);
+    if inner.is_empty() {
+      continue;
+    }
+    for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
+      if moves.contains(&our_pos)
+        || !tried.insert((our_pos, inner.clone()))
+        || !put_attacker_point(field, player, our_pos)
+      {
+        continue;
       }
-      [pos1, pos2] => {
-        for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
-          if !tried.insert(our_pos) || !put_attacker_point(field, player, our_pos) {
-            continue;
-          }
-          let win = search.evaluate(
-            field,
-            player,
-            our_pos,
-            (other_pos, trajectory.score),
-            &Captures::new(),
-            &counters,
-            target,
-            should_stop,
-          );
-          field.undo();
-          if win && !should_stop() {
-            moves.insert(our_pos);
-          }
-        }
+      let win = search.evaluate(
+        field,
+        player,
+        &inner,
+        our_pos,
+        other_pos,
+        &Captures::new(),
+        &counters,
+        should_stop,
+      );
+      field.undo();
+      if win && !should_stop() {
+        moves.insert(our_pos);
       }
-      _ => unreachable!("Trajectory with {} points", trajectory.points.len()),
     }
   }
 

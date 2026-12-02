@@ -367,23 +367,26 @@ fn build_trajectories_from_1() {
 
   let mut empty_board = iter::repeat_n(0u32, field.length()).collect::<Vec<_>>();
 
-  let pos = field.to_pos(2, 1);
-  let trajectories =
-    build_trajectories_from::<2, _, SmallVec<[_; 1]>>(&mut field, pos, Player::Red, 2, &mut empty_board, &|| false);
-  assert_eq!(trajectories.len(), 1);
-
-  let pos = field.to_pos(3, 2);
-  let trajectories =
-    build_trajectories_from::<2, _, SmallVec<[_; 1]>>(&mut field, pos, Player::Red, 2, &mut empty_board, &|| false);
-  assert_eq!(trajectories.len(), 1);
-
-  let pos = field.to_pos(5, 1);
-  let trajectories =
-    build_trajectories_from::<2, _, SmallVec<[_; 1]>>(&mut field, pos, Player::Red, 2, &mut empty_board, &|| false);
-  assert_eq!(trajectories.len(), 1);
-
-  let pos = field.to_pos(4, 2);
-  let trajectories =
-    build_trajectories_from::<2, _, SmallVec<[_; 1]>>(&mut field, pos, Player::Red, 2, &mut empty_board, &|| false);
-  assert_eq!(trajectories.len(), 1);
+  // the red dots are one group, so every black pair can be captured from any of them
+  for (x, y) in [(2, 1), (3, 2), (5, 1), (4, 2)] {
+    let pos = field.to_pos(x, y);
+    for (inner, ring) in [
+      (field.to_pos(1, 2), [field.to_pos(1, 1), field.to_pos(0, 2)]),
+      (field.to_pos(6, 2), [field.to_pos(6, 1), field.to_pos(7, 2)]),
+    ] {
+      let trajectories = build_trajectories_from::<2, _, SmallVec<[_; 1]>>(
+        &mut field,
+        pos,
+        &[inner],
+        Player::Red,
+        2,
+        &mut empty_board,
+        &|| false,
+      );
+      assert_eq!(trajectories.len(), 1);
+      let mut points = trajectories[0].points.to_vec();
+      points.sort();
+      assert_eq!(points, ring);
+    }
+  }
 }
