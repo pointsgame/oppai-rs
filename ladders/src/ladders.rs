@@ -208,56 +208,99 @@ impl Search {
   /// any of its turns of the ladder played so far. Such a capture is an escape,
   /// so a ladder answering it isn't searched for.
   ///
-  /// The ladder is played again from its start. A new capture of the defender
-  /// goes through its last move or encloses the attacker's last move, and its
-  /// closing cell can be next to any part of the ring, so the candidates are
-  /// the cells next to these groups, in addition to the captures it had
-  /// before the ladder.
+  /// The ladder is taken back turn by turn and then played again. While no
+  /// move captures, the groups only lose points on the way back, so a cell
+  /// where the defender captures at some turn is a capture at every later
+  /// turn it's empty at as well: the ring and the points inside it are still
+  /// there. So a cell is tested once, when it's first seen empty, and only the
+  /// captures found are checked at the earlier turns.
+  ///
+  /// A capture the defender didn't have before the ladder goes through one of
+  /// its moves or encloses one of the attacker's moves, and its closing cell
+  /// can be next to any part of the ring. So the cells to test are the ones
+  /// next to these groups and the ones the ladder occupies, in addition to the
+  /// captures it had before the ladder.
   fn holds(&mut self, field: &mut Field) -> bool {
     let enemy = self.player.next();
-    let line = field.moves[self.start..].to_vec();
-    for _ in &line {
+    let line: SmallVec<[Pos; 16]> = SmallVec::from_slice(&field.moves[self.start..]);
+    // the last move of the attacker has no reply if it captures `inner`
+    if line.len() % 2 == 1 {
       field.undo();
     }
-    // the defender's points whose neighbors are candidates already
-    let mut seen = vec![false; field.length()];
-    let mut candidates = self.counters.clone();
+    // the cells where the defender captures
+    let mut captures = SmallVec::<[Pos; 8]>::new();
+    // the cells to test and the defender's points walked to find them
+    let mut fresh = SmallVec::<[Pos; 64]>::new();
+    let mut seen = SmallVec::<[Pos; 64]>::new();
+    // a move that captures changes the groups, so the cells found after it
+    // don't fit the turns before it and are collected anew
+    let mut collect = true;
     let mut holds = true;
-    for (i, &pos) in line.iter().enumerate() {
-      field.put_point(pos, if i % 2 == 0 { self.player } else { enemy });
-      if !holds || i % 2 == 1 {
-        continue;
-      }
-      let Some(&other) = line.get(i + 1) else {
-        continue;
-      };
-      let prev = i.checked_sub(1).map(|i| line[i]);
-      let starts = prev.into_iter().chain(field.directions_diag(pos));
-      for start in starts {
-        if !field.cell(start).is_live_players_point(enemy) {
-          continue;
-        }
-        wave_diag(&mut field.q, field.stride, start, |pos| {
-          let cell = field.points[pos];
-          if !cell.is_live_players_point(enemy) {
-            if cell.is_putting_allowed() && !candidates.contains(&pos) {
-              candidates.push(pos);
-            }
-            false
-          } else if seen[pos] {
-            false
+    for i in (0..line.len() - 1).step_by(2).rev() {
+      let other = line[i + 1];
+      collect |= field.get_delta_score(enemy) != 0;
+      field.undo();
+      if collect {
+        collect = false;
+        captures.clear();
+        fresh.extend_from_slice(&self.counters);
+        fresh.extend_from_slice(&line[i + 2..]);
+        let len = fresh.len();
+        for (j, &pos) in line[..=i].iter().enumerate() {
+          let starts = if j % 2 == 0 {
+            field.directions_diag(pos)
           } else {
-            seen[pos] = true;
-            true
+            [pos; 8]
+          };
+          for start in starts {
+            // the cells of the taken back moves of the attacker are still
+            // marked, they are among the cells to test already
+            wave_diag(&mut field.q, field.stride, start, |pos| {
+              if self.empty_board[pos] != 0 {
+                return false;
+              }
+              let cell = field.points[pos];
+              if cell.is_live_players_point(enemy) {
+                self.empty_board[pos] = 1;
+                seen.push(pos);
+                true
+              } else {
+                if cell.is_putting_allowed() {
+                  self.empty_board[pos] = 1;
+                  fresh.push(pos);
+                }
+                false
+              }
+            });
           }
-        });
+        }
+        for pos in seen.drain(..).chain(fresh[len..].iter().copied()) {
+          self.empty_board[pos] = 0;
+        }
+      } else {
+        // the cells of the turn that was just taken back
+        fresh.extend_from_slice(&line[i + 2..i + 4]);
       }
-      holds = !candidates
+      for pos in fresh.drain(..) {
+        if field.number_near_groups(pos, enemy) >= 2 && field.put_point(pos, enemy) {
+          if field.get_delta_score(enemy) > 0 {
+            captures.push(pos);
+          }
+          field.undo();
+        }
+      }
+      if captures
         .iter()
-        .any(|&pos| pos != other && breaks(field, self.player, &self.inner, pos, other));
-      if !holds {
+        .any(|&pos| pos != other && breaks(field, self.player, &self.inner, pos, other))
+      {
+        holds = false;
         self.refuted = self.start + i;
       }
+      collect |= field.get_delta_score(self.player) != 0;
+      field.undo();
+    }
+    for (i, &pos) in line.iter().enumerate() {
+      field.put_point(pos, if i % 2 == 0 { self.player } else { enemy });
     }
     holds
   }
