@@ -113,14 +113,14 @@ struct Search {
   /// The number of moves before the current ladder.
   start: usize,
   /// The immediate captures of the defender before the ladder.
-  counters: Vec<Pos>,
+  counters: SmallVec<[Pos; 8]>,
   /// The number of moves before the attacker's move after which the defender
   /// could escape with a capture, see `holds`. Every line through that move
   /// fails, so only the alternatives to it are searched.
   refuted: usize,
   /// Marks the attacker's groups the chase has already passed so that
   /// trajectories are searched only around the new points. The trajectories
-  /// search clears its own temporary marks.
+  /// search adds the group it walks and clears its other, temporary marks.
   empty_board: Vec<u32>,
   marks: Vec<Pos>,
 }
@@ -138,7 +138,8 @@ impl Search {
     // The trajectories are searched only next to the part of the group the
     // chase hasn't marked yet, so that long ladders don't walk their whole wall
     // at every step. That misses a wide net whose ring closes next to the
-    // marked part.
+    // marked part. The search leaves the part it walked marked.
+    let marks_len = self.marks.len();
     let trajectories: SmallVec<[Trajectory<2>; 4]> = build_trajectories_from(
       field,
       last,
@@ -146,16 +147,15 @@ impl Search {
       self.player,
       2,
       &mut self.empty_board,
+      &mut self.marks,
       should_stop,
     );
     // a single point capturing `inner` is an immediate capture the defender's
     // reply left
     if trajectories.iter().any(|trajectory| trajectory.points.len() == 1) {
+      self.clear_marks(marks_len);
       return self.holds(field);
     }
-
-    let marks_len = self.marks.len();
-    mark_group(field, last, self.player, &mut self.empty_board, &mut self.marks);
 
     // A point can belong to several trajectories, but its evaluation doesn't
     // depend on the trajectory, so it's evaluated once.
@@ -350,11 +350,11 @@ pub fn ladder_moves<SS: Fn() -> bool>(
       .collect(),
     refuted: usize::MAX,
     empty_board: vec![0; field.length()],
-    marks: Vec::new(),
+    marks: Vec::with_capacity(field.moves_count()),
   };
   // a point is evaluated once per set of chased dots even if it belongs to
   // several trajectories
-  let mut tried = HashSet::new();
+  let mut tried = HashSet::with_capacity(2 * trajectories.len());
   let mut moves = HashSet::new();
 
   for trajectory in trajectories {

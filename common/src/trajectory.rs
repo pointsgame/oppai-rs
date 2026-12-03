@@ -79,13 +79,18 @@ fn ring_runs_settled(field: &Field, center: Pos, ring: u8, player: Player) -> u3
   }
 }
 
+/// The cells to continue a trajectory with. A walk from a new dot finds a
+/// few, but one through a group the dot joins finds all the cells around that
+/// group, so the inline size is chosen to hold most of these too.
+type Moves = SmallVec<[Pos; 32]>;
+
 fn next_moves(
   field: &mut Field,
   start_pos: Pos,
   player: Player,
   empty_board: &mut [u32],
-  marks: &mut SmallVec<[Pos; 1]>,
-) -> SmallVec<[Pos; 7]> {
+  marks: &mut Vec<Pos>,
+) -> Moves {
   let mut moves = SmallVec::new();
   wave_diag(&mut field.q, field.stride, start_pos, |pos| {
     if empty_board[pos] != 0 {
@@ -121,7 +126,7 @@ const DIAG_DIRECTIONS: [u32; 8] = [0, 4, 6, 2, 7, 1, 5, 3];
 /// a group whose walk already marked it, so the walk from it ends at its
 /// neighbours unless an unmarked dot of the player is next to it, in which
 /// case `None` is returned.
-fn last_moves_of_weak(field: &Field, pos: Pos, player: Player, empty_board: &[u32]) -> Option<SmallVec<[Pos; 7]>> {
+fn last_moves_of_weak(field: &Field, pos: Pos, player: Player, empty_board: &[u32]) -> Option<Moves> {
   let ring = field.live_ring(pos, player);
   if ring_runs_settled(field, pos, ring, player) >= 2 {
     return None;
@@ -148,7 +153,7 @@ fn last_moves_of_weak(field: &Field, pos: Pos, player: Player, empty_board: &[u3
 }
 
 /// Leaves the moves outside the 3x3 neighbourhood of `last_pos` if it's set.
-fn retain_far(field: &Field, last_pos: Pos, mut moves: SmallVec<[Pos; 7]>) -> SmallVec<[Pos; 7]> {
+fn retain_far(field: &Field, last_pos: Pos, moves: &mut Moves) {
   if last_pos != 0 {
     // the same as euclidean(field.stride, last_pos, next_pos) > 2 which
     // means being outside the 3x3 neighborhood, but without divisions;
@@ -159,7 +164,6 @@ fn retain_far(field: &Field, last_pos: Pos, mut moves: SmallVec<[Pos; 7]>) -> Sm
       delta > 1 && (delta - stride).abs() > 1
     });
   }
-  moves
 }
 
 /// Adds the trajectories continuing with `moves` whose capture satisfies
@@ -176,14 +180,15 @@ fn build_trajectories_rec<
   cur_depth: u32,
   depth: u32,
   empty_board: &mut [u32],
+  marks: &mut Vec<Pos>,
   last_pos: Pos,
-  moves: SmallVec<[Pos; 7]>,
+  moves: &[Pos],
   accept: &A,
   should_stop: &SS,
 ) where
   [Pos; N]: Array<Item = Pos>,
 {
-  for pos in moves {
+  for &pos in moves {
     if should_stop() {
       break;
     }
@@ -245,8 +250,9 @@ fn build_trajectories_rec<
         player,
       );
     } else if depth == 1
-      && let Some(next_moves) = last_moves_of_weak(field, pos, player, empty_board)
+      && let Some(mut next_moves) = last_moves_of_weak(field, pos, player, empty_board)
     {
+      retain_far(field, last_pos, &mut next_moves);
       build_trajectories_rec(
         field,
         trajectories,
@@ -254,15 +260,16 @@ fn build_trajectories_rec<
         cur_depth + 1,
         depth - 1,
         empty_board,
+        marks,
         pos,
-        retain_far(field, last_pos, next_moves),
+        &next_moves,
         accept,
         should_stop,
       );
     } else if depth > 0 {
-      let mut marks = SmallVec::new();
-      let next_moves = next_moves(field, pos, player, empty_board, &mut marks);
-      let next_moves = retain_far(field, last_pos, next_moves);
+      let marks_len = marks.len();
+      let mut next_moves = next_moves(field, pos, player, empty_board, marks);
+      retain_far(field, last_pos, &mut next_moves);
       build_trajectories_rec(
         field,
         trajectories,
@@ -270,12 +277,13 @@ fn build_trajectories_rec<
         cur_depth + 1,
         depth - 1,
         empty_board,
+        marks,
         pos,
-        next_moves,
+        &next_moves,
         accept,
         should_stop,
       );
-      for mark_pos in marks {
+      for mark_pos in marks.drain(marks_len..) {
         empty_board[mark_pos] = 0;
       }
     }
@@ -306,7 +314,7 @@ where
   // Every dot the walks pass is marked until the end, so each chain is walked
   // once, from the first of its dots; the rest are skipped without starting
   // a walk.
-  let mut marks = SmallVec::with_capacity(field.moves_count());
+  let mut marks = Vec::with_capacity(field.moves_count());
   // By index rather than over a copy of the moves: every move played below
   // is undone before the next one, so the list is the same at every step.
   for i in 0..field.moves_count() {
@@ -328,8 +336,9 @@ where
       1,
       depth - 1,
       empty_board,
+      &mut marks,
       0,
-      moves,
+      &moves,
       &|_: &Field| true,
       should_stop,
     );
@@ -343,7 +352,9 @@ where
 }
 
 /// The trajectories of the group containing `pos` that capture all of the
-/// opponent's dots `inner`.
+/// opponent's dots `inner`. The dots of the group that weren't marked in
+/// `empty_board` are left marked and added to `marks`, so that the caller
+/// decides when to clear them.
 pub fn build_trajectories_from<
   const N: usize,
   SS: Fn() -> bool,
@@ -355,6 +366,7 @@ pub fn build_trajectories_from<
   player: Player,
   depth: u32,
   empty_board: &mut [u32],
+  marks: &mut Vec<Pos>,
   should_stop: &SS,
 ) -> C
 where
@@ -366,8 +378,7 @@ where
     return trajectories;
   }
 
-  let mut marks = SmallVec::new();
-  let moves = next_moves(field, pos, player, empty_board, &mut marks);
+  let moves = next_moves(field, pos, player, empty_board, marks);
 
   build_trajectories_rec(
     field,
@@ -376,15 +387,12 @@ where
     1,
     depth - 1,
     empty_board,
+    marks,
     0,
-    moves,
+    &moves,
     &|field: &Field| inner.iter().all(|&pos| field.cell(pos).is_captured()),
     should_stop,
   );
-
-  for pos in marks {
-    empty_board[pos] = 0;
-  }
 
   trajectories
 }

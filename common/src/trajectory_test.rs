@@ -366,6 +366,7 @@ fn build_trajectories_from_1() {
   );
 
   let mut empty_board = iter::repeat_n(0u32, field.length()).collect::<Vec<_>>();
+  let mut marks = Vec::new();
 
   // the red dots are one group, so every black pair can be captured from any of them
   for (x, y) in [(2, 1), (3, 2), (5, 1), (4, 2)] {
@@ -381,12 +382,20 @@ fn build_trajectories_from_1() {
         Player::Red,
         2,
         &mut empty_board,
+        &mut marks,
         &|| false,
       );
       assert_eq!(trajectories.len(), 1);
       let mut points = trajectories[0].points.to_vec();
       points.sort();
       assert_eq!(points, ring);
+      // the group stays marked
+      assert_eq!(marks.len(), 8);
+      for pos in marks.drain(..) {
+        assert_eq!(empty_board[pos], 1);
+        empty_board[pos] = 0;
+      }
+      assert!(empty_board.iter().all(|&mark| mark == 0));
     }
   }
 }
