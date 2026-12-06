@@ -1,5 +1,6 @@
 use rand::{Rng, RngExt};
 use rand_distr::{Distribution, weighted::WeightedIndex};
+use std::ops::RangeInclusive;
 
 /// Picks a random offset for a pattern of the given size placed on a field of
 /// the given size.
@@ -10,6 +11,11 @@ use rand_distr::{Distribution, weighted::WeightedIndex};
 /// when the free space can't be split evenly the two offsets closest to the
 /// center are both allowed instead of preferring one of them.
 fn offset<R: Rng>(field_size: u32, size: u32, rng: &mut R) -> u32 {
+  rng.random_range(offset_range(field_size, size))
+}
+
+/// The offsets [`offset`] picks from.
+pub(crate) fn offset_range(field_size: u32, size: u32) -> RangeInclusive<u32> {
   let free = field_size.saturating_sub(size);
   let deviation = field_size / 6;
   // Both bounds are clamped by the same condition (`deviation > free / 2`),
@@ -17,7 +23,7 @@ fn offset<R: Rng>(field_size: u32, size: u32, rng: &mut R) -> u32 {
   let min = (free / 2).saturating_sub(deviation);
   let max = (free / 2 + free % 2 + deviation).min(free);
 
-  rng.random_range(min..=max)
+  min..=max
 }
 
 /// Places a single cross: a 2x2 square with each player's points on one of its

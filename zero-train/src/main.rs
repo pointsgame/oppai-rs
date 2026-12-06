@@ -20,6 +20,7 @@ use oppai_field::{
   zobrist::Zobrist,
 };
 use oppai_initial::opening::opening;
+use oppai_initial::ring::{ring, ring_fits};
 use oppai_sgf::{from_sgf, to_sgf};
 use oppai_zero::{
   batch_model::{batch_model, run_evaluator},
@@ -171,6 +172,13 @@ fn sample_size<R: Rng>(widths: &[u32], heights: &[u32], max_diff: u32, rng: &mut
     .unwrap()
 }
 
+/// Probability that a self-play game starts with the ring opening (see
+/// [`ring`]) instead of a regular one, on fields where it fits. These games
+/// go straight to the searches, without the raw policy moves after the
+/// opening, so that the first searched position still has the ring threat in
+/// it.
+const RING_OPENING_PROB: f64 = 0.0;
+
 /// One of `komis_x_2` drawn at random for a game starting with an opening of
 /// `opening_moves` moves, leaving out the values whose magnitude is not below
 /// that count.
@@ -236,7 +244,12 @@ where
     let mut rng = SmallRng::from_seed(rng.random());
     let model = new_model();
     let (width, height) = sample_size(&params.width, &params.height, params.max_size_diff, &mut rng);
-    let op = opening(width, height, &mut rng);
+    let is_ring = ring_fits(width, height) && rng.random::<f64>() < RING_OPENING_PROB;
+    let op = if is_ring {
+      ring(width, height, &mut rng)
+    } else {
+      opening(width, height, &mut rng)
+    };
     let komi_x_2 = sample_komi_x_2(&params.komi_x_2, op.len(), &mut rng);
     async move {
       let mut player = Player::Red;
@@ -250,9 +263,14 @@ where
       }
 
       let model_failure = |e| anyhow::anyhow!("model failure: {:?}", e);
-      let (visits, side_positions) = episode(&mut field, player, &model, komi_x_2, params.readouts, &mut rng)
-        .await
-        .map_err(model_failure)?;
+      // The ring opening goes straight to the searches, so that the first
+      // searched position still has the ring threat in it.
+      let (visits, side_positions) = if is_ring {
+        play_out(&mut field, player, &model, komi_x_2, params.readouts, &mut rng).await
+      } else {
+        episode(&mut field, player, &model, komi_x_2, params.readouts, &mut rng).await
+      }
+      .map_err(model_failure)?;
       let mut games = vec![(field, visits, side_positions)];
 
       // A finished game may fork a new one, which may fork another in turn.
