@@ -6,7 +6,7 @@ use oppai_common::trajectory::{Trajectory, build_trajectories};
 use oppai_field::construct_field::{construct_field, construct_moves};
 use oppai_field::field::{Field, to_xy};
 use oppai_field::player::Player;
-use oppai_ladders::ladders::ladder_moves;
+use oppai_ladders::ladders::Search;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::hint::black_box;
@@ -40,9 +40,11 @@ fn ladders_long(c: &mut Criterion) {
 
   let (trajectories, enemy_trajectories) = trajectories(&mut field, Player::Red);
 
+  let mut search = Search::new(field.length());
+
   c.bench_function("ladders_long", |bencher| {
     bencher.iter(|| {
-      ladder_moves(
+      search.ladder_moves(
         black_box(&mut field),
         Player::Red,
         &trajectories,
@@ -70,9 +72,11 @@ fn ladders_rotate(c: &mut Criterion) {
 
   let (trajectories, enemy_trajectories) = trajectories(&mut field, Player::Red);
 
+  let mut search = Search::new(field.length());
+
   c.bench_function("ladders_rotate", |bencher| {
     bencher.iter(|| {
-      ladder_moves(
+      search.ladder_moves(
         black_box(&mut field),
         Player::Red,
         &trajectories,

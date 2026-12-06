@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::ladders;
+use crate::ladders::Search;
 use oppai_common::trajectory::{Trajectory, build_trajectories};
 use oppai_field::construct_field::construct_field;
 use oppai_field::field::{Field, Pos};
@@ -10,11 +10,15 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 const SEED: u64 = 7;
 
-fn ladder_moves(field: &mut Field, player: Player) -> HashSet<Pos> {
+fn ladder_moves_with(search: &mut Search, field: &mut Field, player: Player) -> HashSet<Pos> {
   let mut empty_board = vec![0; field.length()];
   let trajectories: Vec<Trajectory<2>> = build_trajectories(field, player, 2, &mut empty_board, &|| false);
   let enemy_trajectories: Vec<Trajectory<2>> = build_trajectories(field, player.next(), 2, &mut empty_board, &|| false);
-  ladders::ladder_moves(field, player, &trajectories, &enemy_trajectories, &|| false)
+  search.ladder_moves(field, player, &trajectories, &enemy_trajectories, &|| false)
+}
+
+fn ladder_moves(field: &mut Field, player: Player) -> HashSet<Pos> {
+  ladder_moves_with(&mut Search::new(field.length()), field, player)
 }
 
 #[test]
@@ -548,4 +552,54 @@ fn ladders_second_point_captures_first() {
   assert_eq!(field.moves_count(), moves_count);
   assert_eq!(field.hash(), hash);
   assert_eq!(ladder_moves(&mut field, Player::Red), moves);
+}
+
+// One solver gives the same answers as fresh ones for different fields and
+// players in any order.
+#[test]
+fn ladders_reuse() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut ladder = construct_field(
+    &mut rng,
+    "
+    .........
+    ......a..
+    .........
+    .........
+    ..aA.....
+    .aAAa....
+    ..aa.....
+    .........
+    ",
+  );
+  let mut escape = construct_field(
+    &mut rng,
+    "
+    .........
+    .........
+    .........
+    .........
+    ..aA.....
+    .aAAa....
+    ..aa.....
+    .........
+    ",
+  );
+
+  let mut search = Search::new(ladder.length());
+  for (use_ladder, player) in [
+    (true, Player::Red),
+    (false, Player::Red),
+    (true, Player::Black),
+    (true, Player::Red),
+    (false, Player::Black),
+  ] {
+    let field = if use_ladder { &mut ladder } else { &mut escape };
+    let expected = ladder_moves(field, player);
+    assert_eq!(ladder_moves_with(&mut search, field, player), expected);
+  }
+  assert_eq!(
+    ladder_moves_with(&mut search, &mut ladder, Player::Red),
+    HashSet::from([ladder.to_pos(3, 3)])
+  );
 }
