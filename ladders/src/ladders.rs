@@ -107,14 +107,14 @@ fn put_attacker_point(field: &mut Field, player: Player, pos: Pos) -> bool {
 }
 
 /// The ladders solver. It keeps its buffers between the calls of
-/// `ladder_moves`, so it's worth reusing for the positions of one field.
+/// `ladders`, so it's worth reusing for the positions of one field.
 pub struct Search {
-  /// The starts tried in the current call, see `ladder_moves`.
+  /// The starts tried in the current call, see `ladders`.
   tried: HashSet<(Pos, Chased)>,
   buffers: Buffers,
 }
 
-/// The buffers of a call of `Search::ladder_moves`, kept to be reused.
+/// The buffers of a call of `Search::ladders`, kept to be reused.
 struct Buffers {
   /// The immediate captures of the defender before the ladder.
   counters: Vec<Pos>,
@@ -150,18 +150,22 @@ impl Search {
     }
   }
 
-  /// The moves of `player` starting a ladder. `trajectories` and
+  /// Calls `on_ladder` for every ladder of `player` found, with the move
+  /// starting it and the dots of the enemy it's guaranteed to capture. A move
+  /// can start several ladders chasing different dots, and a set of dots can
+  /// be chased by ladders starting with different moves. `trajectories` and
   /// `enemy_trajectories` are the trajectories of `player` and of the enemy
-  /// built with depth 2. If `should_stop` interrupts the search, the ladders
-  /// proven so far are returned.
-  pub fn ladder_moves<SS: Fn() -> bool>(
+  /// built with depth 2. If `should_stop` interrupts the search, only the
+  /// ladders proven so far are reported.
+  pub fn ladders<SS: Fn() -> bool, F: FnMut(Pos, &[Pos])>(
     &mut self,
     field: &mut Field,
     player: Player,
     trajectories: &[Trajectory<2>],
     enemy_trajectories: &[Trajectory<2>],
     should_stop: &SS,
-  ) -> HashSet<Pos> {
+    mut on_ladder: F,
+  ) {
     debug_assert_eq!(self.buffers.empty_board.len(), field.length());
     self.buffers.counters.clear();
     self.buffers.counters.extend(enemy_trajectories.iter().filter_map(
@@ -179,7 +183,6 @@ impl Search {
     // a point is evaluated once per set of chased dots even if it belongs to
     // several trajectories
     self.tried.clear();
-    let mut moves = HashSet::new();
 
     for trajectory in trajectories {
       if should_stop() {
@@ -195,16 +198,14 @@ impl Search {
       }
       for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
         if self.tried.insert((our_pos, chase.inner.clone())) && chase.begin(field, our_pos, other_pos, should_stop) {
-          moves.insert(our_pos);
+          on_ladder(our_pos, &chase.inner);
         }
       }
     }
-
-    moves
   }
 }
 
-/// The state of one call of `Search::ladder_moves`.
+/// The state of one call of `Search::ladders`.
 struct Chase<'a> {
   /// The attacker.
   player: Player,

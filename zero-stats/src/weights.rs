@@ -38,7 +38,13 @@ fn plane_groups() -> Vec<(String, std::ops::Range<usize>)> {
   ];
   for i in 0..TACTICAL_CHANNELS {
     let c = board + HISTORY_CHANNELS + i;
-    let kind = if i < CAPTURE_CHANNELS { "tactics" } else { "areas" };
+    let kind = if i < CAPTURE_CHANNELS {
+      "tactics"
+    } else if i < 2 * CAPTURE_CHANNELS {
+      "areas"
+    } else {
+      "ladders"
+    };
     groups.push((format!("{kind} {c}"), c..c + 1));
   }
   groups

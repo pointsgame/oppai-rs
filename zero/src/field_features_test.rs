@@ -2,7 +2,7 @@ use crate::field_features::{
   CHANNELS, GLOBAL_FEATURES, GLOBAL_SHORTFALL, SCORE_ONE_HOT_SIZE, add_unrotated_policy, field_features, global,
   rotation_sizes, score_one_hot,
 };
-use crate::tactics::{CAPTURE_CHANNELS, TACTICAL_CHANNELS, Tactics};
+use crate::tactics::{CAPTURE_CHANNELS, LADDER_CHANNELS, TACTICAL_CHANNELS, Tactics};
 use ndarray::prelude::{Array2, array, s};
 use oppai_field::construct_field::construct_field;
 use oppai_field::field::Field;
@@ -495,7 +495,13 @@ fn tactical_planes(field: &Field, player: Player) -> Vec<Array2<f64>> {
 /// The area planes: the cells the captures of the capture planes take, in the
 /// same order.
 fn area_planes(field: &Field, player: Player) -> Vec<Array2<f64>> {
-  all_tactical_planes(field, player)[CAPTURE_CHANNELS..].to_vec()
+  all_tactical_planes(field, player)[CAPTURE_CHANNELS..2 * CAPTURE_CHANNELS].to_vec()
+}
+
+/// The ladder planes: the moves starting the ladders of the player to move
+/// and of the opponent, then the dots those ladders capture.
+fn ladder_planes(field: &Field, player: Player) -> Vec<Array2<f64>> {
+  all_tactical_planes(field, player)[2 * CAPTURE_CHANNELS..].to_vec()
 }
 
 #[test]
@@ -652,7 +658,11 @@ fn tactical_planes_rotate_with_the_board() {
   let (width, height) = rotation_sizes(field.width(), field.height());
   let expected = all_tactical_planes(&field, Player::Red);
   assert!(expected[..CAPTURE_CHANNELS].iter().any(|plane| plane.sum() > 0.0));
-  assert!(expected[CAPTURE_CHANNELS..].iter().any(|plane| plane.sum() > 0.0));
+  assert!(
+    expected[CAPTURE_CHANNELS..2 * CAPTURE_CHANNELS]
+      .iter()
+      .any(|plane| plane.sum() > 0.0)
+  );
   for rotation in 0..oppai_rotate::rotate::ROTATIONS {
     let features = field_features::<f64>(&field, Player::Red, width, height, rotation);
     for (plane, expected) in expected.iter().enumerate() {
@@ -667,6 +677,64 @@ fn tactical_planes_rotate_with_the_board() {
       );
       assert_eq!(&unrotated, expected, "rotation {rotation}, plane {plane}");
     }
+  }
+}
+
+/// A ladder is marked at the move starting it and at the dots it chases, for
+/// the player it belongs to, whichever side is to move.
+#[test]
+fn ladder_planes_mark_a_ladder() {
+  let field = construct_field(
+    &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
+    "
+    .........
+    ......a..
+    .........
+    .........
+    ..aA.....
+    .aAAa....
+    ..aa.....
+    .........
+    ",
+  );
+  let (width, height) = (field.width() as usize, field.height() as usize);
+  let mut start = Array2::<f64>::zeros((height, width));
+  start[(3, 3)] = 1.0;
+  let mut chased = Array2::<f64>::zeros((height, width));
+  for (x, y) in [(3, 4), (2, 5), (3, 5)] {
+    chased[(y, x)] = 1.0;
+  }
+  let empty = Array2::<f64>::zeros((height, width));
+
+  assert_eq!(LADDER_CHANNELS, 4);
+  assert_eq!(
+    ladder_planes(&field, Player::Red),
+    vec![start.clone(), empty.clone(), chased.clone(), empty.clone()]
+  );
+  assert_eq!(
+    ladder_planes(&field, Player::Black),
+    vec![empty.clone(), start, empty, chased]
+  );
+}
+
+/// Without the far dot the defender escapes, so there's no ladder.
+#[test]
+fn ladder_planes_skip_an_escape() {
+  let field = construct_field(
+    &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
+    "
+    .........
+    .........
+    .........
+    .........
+    ..aA.....
+    .aAAa....
+    ..aa.....
+    .........
+    ",
+  );
+  for player in [Player::Red, Player::Black] {
+    assert!(ladder_planes(&field, player).iter().all(|plane| plane.sum() == 0.0));
   }
 }
 

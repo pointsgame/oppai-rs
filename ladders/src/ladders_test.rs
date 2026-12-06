@@ -14,7 +14,18 @@ fn ladder_moves_with(search: &mut Search, field: &mut Field, player: Player) -> 
   let mut empty_board = vec![0; field.length()];
   let trajectories: Vec<Trajectory<2>> = build_trajectories(field, player, 2, &mut empty_board, &|| false);
   let enemy_trajectories: Vec<Trajectory<2>> = build_trajectories(field, player.next(), 2, &mut empty_board, &|| false);
-  search.ladder_moves(field, player, &trajectories, &enemy_trajectories, &|| false)
+  let mut moves = HashSet::new();
+  search.ladders(
+    field,
+    player,
+    &trajectories,
+    &enemy_trajectories,
+    &|| false,
+    |pos, _| {
+      moves.insert(pos);
+    },
+  );
+  moves
 }
 
 fn ladder_moves(field: &mut Field, player: Player) -> HashSet<Pos> {

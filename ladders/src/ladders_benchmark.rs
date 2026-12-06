@@ -44,13 +44,19 @@ fn ladders_long(c: &mut Criterion) {
 
   c.bench_function("ladders_long", |bencher| {
     bencher.iter(|| {
-      search.ladder_moves(
+      let mut count = 0;
+      search.ladders(
         black_box(&mut field),
         Player::Red,
         &trajectories,
         &enemy_trajectories,
         &|| false,
-      )
+        |pos, _| {
+          black_box(pos);
+          count += 1;
+        },
+      );
+      count
     })
   });
 }
@@ -76,13 +82,19 @@ fn ladders_rotate(c: &mut Criterion) {
 
   c.bench_function("ladders_rotate", |bencher| {
     bencher.iter(|| {
-      search.ladder_moves(
+      let mut count = 0;
+      search.ladders(
         black_box(&mut field),
         Player::Red,
         &trajectories,
         &enemy_trajectories,
         &|| false,
-      )
+        |pos, _| {
+          black_box(pos);
+          count += 1;
+        },
+      );
+      count
     })
   });
 }

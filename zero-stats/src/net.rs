@@ -13,7 +13,7 @@ use oppai_zero::{
   },
   mcgs::{draw_phase, settled},
   model::Model,
-  tactics::{CAPTURE_CHANNELS, TACTICAL_CHANNELS, Tactics},
+  tactics::{CAPTURE_CHANNELS, LADDER_CHANNELS, TACTICAL_CHANNELS, Tactics},
 };
 use oppai_zero_burn::model::{Model as BurnModel, ModelConfig, Predictor};
 use std::{ops::Range, path::PathBuf};
@@ -23,18 +23,20 @@ use std::{ops::Range, path::PathBuf};
 pub enum Blank {
   Tactics,
   Areas,
+  Ladders,
   History,
   Komi,
   Shortfall,
 }
 
 impl Blank {
-  pub const NAMES: &str = "tactics, areas, history, komi, shortfall";
+  pub const NAMES: &str = "tactics, areas, ladders, history, komi, shortfall";
 
   pub fn parse(name: &str) -> Result<Self> {
     match name.trim() {
       "tactics" => Ok(Blank::Tactics),
       "areas" => Ok(Blank::Areas),
+      "ladders" => Ok(Blank::Ladders),
       "history" => Ok(Blank::History),
       "komi" => Ok(Blank::Komi),
       "shortfall" => Ok(Blank::Shortfall),
@@ -46,6 +48,7 @@ impl Blank {
     match self {
       Blank::Tactics => "tactics",
       Blank::Areas => "areas",
+      Blank::Ladders => "ladders",
       Blank::History => "history",
       Blank::Komi => "komi",
       Blank::Shortfall => "shortfall",
@@ -56,7 +59,8 @@ impl Blank {
   fn planes(self) -> Range<usize> {
     match self {
       Blank::Tactics => CHANNELS - TACTICAL_CHANNELS..CHANNELS - TACTICAL_CHANNELS + CAPTURE_CHANNELS,
-      Blank::Areas => CHANNELS - TACTICAL_CHANNELS + CAPTURE_CHANNELS..CHANNELS,
+      Blank::Areas => CHANNELS - TACTICAL_CHANNELS + CAPTURE_CHANNELS..CHANNELS - LADDER_CHANNELS,
+      Blank::Ladders => CHANNELS - LADDER_CHANNELS..CHANNELS,
       Blank::History => CHANNELS - TACTICAL_CHANNELS - HISTORY_CHANNELS..CHANNELS - TACTICAL_CHANNELS,
       Blank::Komi | Blank::Shortfall => 0..0,
     }

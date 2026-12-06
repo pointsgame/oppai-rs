@@ -1,5 +1,5 @@
 //! Tactical features of a position: what the dots of either player can
-//! capture within a move or two.
+//! capture within a move or two, and with a ladder.
 //!
 //! Whether a dot captures depends on a closed loop around the enemy's dots,
 //! which can run across much of the board. A network sees that only as far as
@@ -14,14 +14,20 @@
 use oppai_common::trajectory::{Trajectory, build_trajectories};
 use oppai_field::field::{Field, Pos};
 use oppai_field::player::Player;
+use oppai_ladders::ladders::Search;
 
 /// The number of planes marking the cells where a player captures, the first
 /// of the planes [`Tactics`] provides.
 pub const CAPTURE_CHANNELS: usize = 4;
 
+/// The number of planes marking ladders, the last of the planes [`Tactics`]
+/// provides: the moves starting them, then the dots they capture.
+pub const LADDER_CHANNELS: usize = 4;
+
 /// The number of input planes [`Tactics`] provides, see [`Tactics::plane`]:
-/// the cells where a player captures, then the cells those captures take.
-pub const TACTICAL_CHANNELS: usize = 2 * CAPTURE_CHANNELS;
+/// the cells where a player captures, then the cells those captures take, then
+/// the ladders.
+pub const TACTICAL_CHANNELS: usize = 2 * CAPTURE_CHANNELS + LADDER_CHANNELS;
 
 /// The longest trajectory the planes mark.
 const MAX_LENGTH: u32 = 2;
@@ -38,7 +44,15 @@ const MAX_LENGTH: u32 = 2;
 ///    the capturing dots themselves. These are the enemy's dots, the empty
 ///    cells enclosed with them, and the player's own dots that the enemy had
 ///    captured and the capture frees. Planes 5 and 7 so mark the dots of the
-///    player to move that are at risk.
+///    player to move that are at risk;
+/// 8. the player to move starts a ladder with a dot here, see
+///    [`Search::ladders`];
+/// 9. the same for the opponent;
+/// 10. the enemy's dots a ladder of plane 8 is guaranteed to capture: the
+///     dots it chases, while the ring that takes them closes wherever the
+///     ladder ends;
+/// 11. the same for the ladders of plane 9, so the dots of the player to move
+///     a ladder catches.
 ///
 /// The sets of cells are the trajectories of length 1 and 2 of
 /// [`build_trajectories`]: the cells where a player's dots capture, every one
@@ -47,7 +61,7 @@ const MAX_LENGTH: u32 = 2;
 /// the first, is still listed.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Tactics {
-  planes: Vec<u8>,
+  planes: Vec<u16>,
 }
 
 impl Tactics {
@@ -57,9 +71,10 @@ impl Tactics {
   pub fn new(field: &mut Field, player: Player) -> Self {
     let mut planes = vec![0; field.length()];
     let mut empty_board = vec![0; field.length()];
+    let trajectories: [Vec<Trajectory<2>>; 2] =
+      [player, player.next()].map(|player| build_trajectories(field, player, MAX_LENGTH, &mut empty_board, &|| false));
     for (i, player) in [player, player.next()].into_iter().enumerate() {
-      let trajectories: Vec<Trajectory<2>> = build_trajectories(field, player, MAX_LENGTH, &mut empty_board, &|| false);
-      for trajectory in &trajectories {
+      for trajectory in &trajectories[i] {
         let plane = (trajectory.points.len() - 1) * 2 + i;
         for &pos in &trajectory.points {
           planes[pos] |= 1 << plane;
@@ -72,6 +87,24 @@ impl Tactics {
           1 << (plane + CAPTURE_CHANNELS),
         );
       }
+    }
+    let mut search = Search::new(field.length());
+    for (i, player) in [player, player.next()].into_iter().enumerate() {
+      let start = 1 << (2 * CAPTURE_CHANNELS + i);
+      let captured = 1 << (2 * CAPTURE_CHANNELS + 2 + i);
+      search.ladders(
+        field,
+        player,
+        &trajectories[i],
+        &trajectories[1 - i],
+        &|| false,
+        |pos, chased| {
+          planes[pos] |= start;
+          for &pos in chased {
+            planes[pos] |= captured;
+          }
+        },
+      );
     }
     Tactics { planes }
   }
@@ -92,7 +125,7 @@ impl Tactics {
 /// its own dots and binds its ring. So a cell owned by `player` after a move is
 /// taken by it if any value it had before is not, and the second move of a
 /// pair finds the first dot already owned.
-fn mark_taken(field: &mut Field, player: Player, points: &[Pos], planes: &mut [u8], bit: u8) {
+fn mark_taken(field: &mut Field, player: Player, points: &[Pos], planes: &mut [u16], bit: u16) {
   let mut put = 0;
   for &pos in points {
     if !field.put_point(pos, player) {
