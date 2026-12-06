@@ -247,12 +247,12 @@ impl Search {
         fresh.extend_from_slice(&line[i + 2..]);
         let len = fresh.len();
         for (j, &pos) in line[..=i].iter().enumerate() {
-          let starts = if j % 2 == 0 {
-            field.directions_diag(pos)
+          let starts: &[Pos] = if j % 2 == 0 {
+            &field.directions_diag(pos)
           } else {
-            [pos; 8]
+            &[pos]
           };
-          for start in starts {
+          for &start in starts {
             // the cells of the taken back moves of the attacker are still
             // marked, they are among the cells to test already
             wave_diag(&mut field.q, field.stride, start, |pos| {
