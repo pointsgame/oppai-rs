@@ -9,7 +9,7 @@ edition = "2024"
 [dependencies]
 log.workspace = true
 rayon.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["derive"] }
 oppai-field = { path = "../field" }
 oppai-rotate = { path = "../rotate" }
 
