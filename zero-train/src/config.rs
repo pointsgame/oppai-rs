@@ -1,11 +1,12 @@
 use burn::tensor::Device;
 use clap::{Arg, Command, crate_authors, crate_description, crate_name, crate_version, value_parser};
+use oppai_zero::pit::MoveLimit;
 use oppai_zero_burn::{
   device::{DEVICE_HELP, parse_device},
   model::ModelConfig,
   optimizer::{Lookahead, OptimizerConfig, OptimizerKind},
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 pub struct InitParams {
   pub model: PathBuf,
@@ -75,6 +76,7 @@ pub struct PitParams {
   pub in_flight_passes: usize,
   pub early_stop_margin: f64,
   pub early_stop_error: f64,
+  pub move_limit: MoveLimit,
 }
 
 pub struct BenchParams {
@@ -634,6 +636,26 @@ pub fn cli_parse() -> (Config, Action) {
         .num_args(1)
         .value_parser(value_parser!(f64))
         .default_value("0.05"),
+    )
+    .arg(
+      Arg::new("iterations")
+        .long("iterations")
+        .short('i')
+        .help("Search iterations each model runs per move")
+        .num_args(1)
+        .value_parser(value_parser!(u32).range(1..))
+        .default_value("32"),
+    )
+    .arg(
+      Arg::new("time")
+        .long("time")
+        .help(
+          "Seconds each model searches per move, instead of a fixed number of --iterations. The concurrent games \
+           share the device, so the iterations this buys depend on --parallel-games",
+        )
+        .num_args(1)
+        .value_parser(value_parser!(f64))
+        .conflicts_with("iterations"),
     );
   let devices = Command::new("devices").about("List the compute devices that can be passed to --device");
   let count = Command::new("count").about("Count games and trainable examples").arg(
@@ -877,6 +899,12 @@ pub fn cli_parse() -> (Config, Action) {
       let in_flight_passes = matches.get_one("in-flight-passes").copied().unwrap();
       let early_stop_margin = matches.get_one("early-stop-margin").copied().unwrap();
       let early_stop_error = matches.get_one("early-stop-error").copied().unwrap();
+      let move_limit = match matches.get_one::<f64>("time").copied() {
+        Some(time) => MoveLimit::Time(Duration::try_from_secs_f64(time).unwrap_or_else(|e| {
+          clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("invalid --time: {e}\n")).exit()
+        })),
+        None => MoveLimit::Iterations(matches.get_one("iterations").copied().unwrap()),
+      };
       Action::Pit(PitParams {
         width,
         height,
@@ -895,6 +923,7 @@ pub fn cli_parse() -> (Config, Action) {
         in_flight_passes,
         early_stop_margin,
         early_stop_error,
+        move_limit,
       })
     }
     Some(("count", matches)) => {

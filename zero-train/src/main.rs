@@ -710,6 +710,7 @@ async fn pit_games<M, R, S>(
   parallel: usize,
   model_old: &M,
   model_new: &M,
+  move_limit: pit::MoveLimit,
   rng: &mut R,
   stop: S,
   results: &futures::channel::mpsc::UnboundedSender<PitGame>,
@@ -747,11 +748,30 @@ where
         -pair.komi_x_2
       };
       let score = if index.is_multiple_of(2) {
-        pit::play(&mut field, player, model_new, model_old, pair.komi_x_2, &mut rng, stop).await
+        pit::play(
+          &mut field,
+          player,
+          model_new,
+          model_old,
+          pair.komi_x_2,
+          move_limit,
+          &mut rng,
+          stop,
+        )
+        .await
       } else {
-        pit::play(&mut field, player, model_old, model_new, pair.komi_x_2, &mut rng, stop)
-          .await
-          .map(|score| score.map(|score| -score))
+        pit::play(
+          &mut field,
+          player,
+          model_old,
+          model_new,
+          pair.komi_x_2,
+          move_limit,
+          &mut rng,
+          stop,
+        )
+        .await
+        .map(|score| score.map(|score| -score))
       }
       .map_err(|e| anyhow::anyhow!("model failure: {:?}", e))?;
       Ok::<_, Error>(score.map(|score| PitGame {
@@ -943,10 +963,11 @@ fn pit<R: Rng>(params: PitParams, device: Device, rng: &mut R, should_stop: Arc<
   let stop =
     || decided.load(std::sync::atomic::Ordering::Relaxed) || should_stop.load(std::sync::atomic::Ordering::Relaxed);
   log::info!(
-    "Playing up to {} games on {} threads, {} concurrent",
+    "Playing up to {} games on {} threads, {} concurrent, searching {:?} per move",
     total,
     threads,
-    params.parallel_games
+    params.parallel_games,
+    params.move_limit
   );
 
   let (handle_old, requests_old) = batch_model::<f32>(model_old.predicts_uncertainty());
@@ -973,6 +994,7 @@ fn pit<R: Rng>(params: PitParams, device: Device, rng: &mut R, should_stop: Arc<
             parallel,
             &source_old,
             &source_new,
+            params.move_limit,
             &mut shard_rng,
             stop,
             &results,

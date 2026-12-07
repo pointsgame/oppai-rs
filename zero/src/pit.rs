@@ -7,11 +7,19 @@ use rand::Rng;
 use std::fmt::{Debug, Display};
 use std::iter::Sum;
 use std::mem;
+use std::time::{Duration, Instant};
 
-const MCTS_SIMS: u32 = 32;
+/// How long a model searches before each of its moves.
+#[derive(Clone, Copy, Debug)]
+pub enum MoveLimit {
+  /// A fixed number of search iterations.
+  Iterations(u32),
+  /// A fixed wall-clock time, running at least one iteration.
+  Time(Duration),
+}
 
 /// Plays a game from the position in `field` between `model1`, moving first as
-/// `player`, and `model2`, and returns its score from `model1`'s side, or `None`
+/// `player`, and `model2`, each searching every move for `limit`, and returns its score from `model1`'s side, or `None`
 /// if `should_stop` turned true before the game ended - it's checked before every
 /// move, so that games whose outcome no longer matters can be abandoned.
 ///
@@ -20,12 +28,14 @@ const MCTS_SIMS: u32 = 32;
 /// games its evaluator waits for, and that way a game counts only for the model
 /// it's waiting on: holding both models for the whole game would make each
 /// evaluator wait for games that are submitting to the other one.
+#[allow(clippy::too_many_arguments)]
 pub async fn play<'a, N, M, R, S>(
   field: &mut Field,
   mut player: Player,
   mut model1: &'a M,
   mut model2: &'a M,
   mut komi_x_2: i32,
+  limit: MoveLimit,
   rng: &mut R,
   should_stop: S,
 ) -> Result<Option<i32>, M::E>
@@ -44,8 +54,21 @@ where
       return Ok(None);
     }
     let model = model1.clone();
-    for _ in 0..MCTS_SIMS {
-      search1.mcgs(field, player, &model, komi_x_2, rng).await?;
+    match limit {
+      MoveLimit::Iterations(iterations) => {
+        for _ in 0..iterations {
+          search1.mcgs(field, player, &model, komi_x_2, rng).await?;
+        }
+      }
+      MoveLimit::Time(time) => {
+        let start = Instant::now();
+        loop {
+          search1.mcgs(field, player, &model, komi_x_2, rng).await?;
+          if start.elapsed() >= time {
+            break;
+          }
+        }
+      }
     }
     drop(model);
 
