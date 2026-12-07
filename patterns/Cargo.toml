@@ -8,11 +8,12 @@ edition = "2024"
 
 [dependencies]
 log.workspace = true
-rayon.workspace = true
+regex-automata.workspace = true
 serde = { workspace = true, features = ["derive"] }
 oppai-field = { path = "../field" }
 oppai-rotate = { path = "../rotate" }
 
 [dev-dependencies]
+postcard = { workspace = true, features = [ "use-std" ] }
 rand.workspace = true
 rand_xoshiro.workspace = true

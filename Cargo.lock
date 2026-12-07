@@ -7161,9 +7161,10 @@ dependencies = [
  "log",
  "oppai-field",
  "oppai-rotate",
+ "postcard",
  "rand 0.10.3",
  "rand_xoshiro 0.8.1",
- "rayon",
+ "regex-automata",
  "serde",
 ]
 

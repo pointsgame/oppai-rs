@@ -1,7 +1,6 @@
 #[macro_use]
 extern crate log;
 
-pub mod dfa;
 pub mod patterns;
 pub mod spiral;
 

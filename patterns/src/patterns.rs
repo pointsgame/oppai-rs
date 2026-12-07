@@ -1,34 +1,64 @@
-use crate::dfa::{Dfa, DfaState};
 use crate::spiral::Spiral;
-use oppai_field::cell::Cell;
 use oppai_field::field::{Field, Pos};
 use oppai_field::player::Player;
 use oppai_rotate::rotate::*;
-use serde::{Deserialize, Serialize};
+use regex_automata::{
+  Anchored, MatchKind,
+  dfa::{
+    Automaton, StartKind,
+    dense::{self, DFA},
+  },
+  util::start,
+};
+use serde::{Deserialize, Serialize, Serializer};
 use std::{
   cmp,
+  collections::{HashMap, hash_map::Entry},
   fs::File,
-  io::{BufRead, BufReader},
+  io::Read,
   str::FromStr,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// The bytes board cells are matched as, from the side of the player the
+/// patterns are searched for. They are the pattern symbols with the same
+/// meaning, so the regexes built from patterns stay readable.
+const EMPTY: u8 = b'.';
+const OWN: u8 = b'X';
+const ENEMY: u8 = b'O';
+const BAD: u8 = b'#';
+
+/// The regex matching any cell.
+const ANY: &str = "[.XO#]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Move {
   x: i32,
   y: i32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// The regex of a pattern's rotation and its moves relative to the center.
+type Rule = (String, Vec<Move>);
+
+/// Patterns compiled into a single DFA. Every rotation of every pattern is an
+/// anchored regex over the cells along a spiral from its center, and the DFA
+/// tells which of them match at a point after walking the spiral from it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "SerializedPatterns")]
 pub struct Patterns {
   min_size: u32,
-  dfa: Dfa<Move>,
+  /// The moves of every pattern id of the DFA, relative to the center: those
+  /// of all the rotations sharing its regex.
+  moves: Vec<Vec<Move>>,
+  /// `None` when there are no patterns.
+  dfa: Option<DFA<Vec<u32>>>,
 }
 
 impl Default for Patterns {
   fn default() -> Self {
     Self {
       min_size: u32::MAX,
-      dfa: Dfa::default(),
+      moves: Vec::new(),
+      dfa: None,
     }
   }
 }
@@ -36,31 +66,15 @@ impl Default for Patterns {
 impl FromStr for Patterns {
   type Err = &'static str;
 
+  /// Parses a single pattern.
   fn from_str(string: &str) -> Result<Patterns, &'static str> {
-    let mut split = string
-      .split('\n')
+    let lines = string
+      .lines()
       .map(str::trim)
       .filter(|line| !line.is_empty())
-      .peekable();
-    let width = if let Some(first) = split.peek() {
-      first.len() as u32
-    } else {
-      return Err("Empty pattern.");
-    };
-    let height = split.count() as u32;
-    let chars = string.chars().filter(|c| !c.is_whitespace()).collect::<Vec<_>>();
-
-    let moves = Patterns::get_pattern_moves(width, &chars)?;
-
-    let mut dfa = Dfa::default();
-    for rotation in 0..ROTATIONS {
-      let cur_dfa = Patterns::build_dfa(width, height, &moves, rotation, &chars)?;
-      dfa = dfa.product(&cur_dfa);
-    }
-    Ok(Patterns {
-      dfa,
-      min_size: cmp::min(width, height),
-    })
+      .collect::<Vec<_>>();
+    let (min_size, rules) = Patterns::parse(&lines)?;
+    Ok(Patterns::build(min_size, rules))
   }
 }
 
@@ -71,25 +85,45 @@ impl Patterns {
     (8 * x - 13) * x + 6 - y
   }
 
-  fn build_dfa(
+  /// Parses the rows of a pattern into its smaller side and the regex and
+  /// moves of each of its rotations.
+  fn parse(lines: &[&str]) -> Result<(u32, Vec<Rule>), &'static str> {
+    let Some(first) = lines.first() else {
+      return Err("Empty pattern.");
+    };
+    let width = first.chars().count() as u32;
+    if lines.iter().any(|line| line.chars().count() as u32 != width) {
+      return Err("Rows of the pattern have different lengths.");
+    }
+    let height = lines.len() as u32;
+    let chars = lines.iter().flat_map(|line| line.chars()).collect::<Vec<_>>();
+
+    let moves = Patterns::get_pattern_moves(width, &chars)?;
+
+    let rules = (0..ROTATIONS)
+      .map(|rotation| Patterns::rotation_rule(width, height, &moves, rotation, &chars))
+      .collect::<Result<Vec<_>, _>>()?;
+    Ok((cmp::min(width, height), rules))
+  }
+
+  /// The regex matching the cells of a rotated pattern along the spiral from
+  /// its center, and its moves relative to the center.
+  fn rotation_rule(
     width: u32,
     height: u32,
     moves: &[Move],
     rotation: u8,
     chars: &[char],
-  ) -> Result<Dfa<Move>, &'static str> {
+  ) -> Result<Rule, &'static str> {
     let (rotated_width, rotated_height) = rotate_sizes(width, height, rotation);
     let center_x = (rotated_width - 1) / 2;
     let center_y = (rotated_height - 1) / 2;
     let spiral_length = Patterns::covering_spiral_length(cmp::max(width, height)) as usize;
-    let mut states = Vec::with_capacity(spiral_length + 2);
-    let fs = spiral_length; // "Found" state.
-    let nfs = spiral_length + 1; // "Not found" state.
-    for (i, (shift_x, shift_y)) in Spiral::default().take(spiral_length).enumerate() {
-      let nxt = i + 1;
+    let mut cells = Vec::with_capacity(spiral_length);
+    for (shift_x, shift_y) in Spiral::default().take(spiral_length) {
       let rotated_x = center_x as i32 + shift_x;
       let rotated_y = center_y as i32 + shift_y;
-      let state =
+      let cell =
         if rotated_x >= 0 && rotated_x < rotated_width as i32 && rotated_y >= 0 && rotated_y < rotated_height as i32 {
           let (x, y) = rotate_back(
             rotated_width,
@@ -98,48 +132,26 @@ impl Patterns {
             rotated_y as u32,
             rotation,
           );
-          let pos = y * width + x;
-          match chars[pos as usize] {
-            '.' | '+' => DfaState::new(nxt, nfs, nfs, nfs, false, Vec::new()),
-            '?' => DfaState::new(nxt, nxt, nxt, nfs, false, Vec::new()),
-            '*' => DfaState::new(nxt, nxt, nxt, nxt, false, Vec::new()),
-            'X' => DfaState::new(nfs, nxt, nfs, nfs, false, Vec::new()),
-            'O' => DfaState::new(nfs, nfs, nxt, nfs, false, Vec::new()),
-            'x' => DfaState::new(nxt, nxt, nfs, nfs, false, Vec::new()),
-            'o' => DfaState::new(nxt, nfs, nxt, nfs, false, Vec::new()),
-            '#' => DfaState::new(nfs, nfs, nfs, nxt, false, Vec::new()),
+          match chars[(y * width + x) as usize] {
+            '.' | '+' => r"\.",
+            '?' => "[.XO]",
+            '*' => ANY,
+            'X' => "X",
+            'O' => "O",
+            'x' => "[.X]",
+            'o' => "[.O]",
+            '#' => "#",
             _ => return Err("Invalid character in the pattern."),
           }
         } else {
-          DfaState::new(nxt, nxt, nxt, nxt, false, Vec::new())
+          ANY
         };
-      states.push(state);
+      cells.push(cell);
     }
-    let mut c = 0;
-    for state in states.iter().rev().take(spiral_length - 1) {
-      if state.empty == nfs || state.red == nfs || state.black == nfs || state.bad == nfs {
-        break;
-      }
-      c += 1;
-    }
-    let new_fs = fs - c;
-    let new_nfs = nfs - c;
-    if c > 0 {
-      states.truncate(spiral_length - c);
-      for state in &mut states {
-        if state.empty == nfs {
-          state.empty = new_nfs;
-        }
-        if state.red == nfs {
-          state.red = new_nfs;
-        }
-        if state.black == nfs {
-          state.black = new_nfs;
-        }
-        if state.bad == nfs {
-          state.bad = new_nfs;
-        }
-      }
+    // Cells matching anything at the end don't need to be checked. The first
+    // one is kept so that the regex doesn't match the empty string.
+    while cells.len() > 1 && cells.last() == Some(&ANY) {
+      cells.pop();
     }
     let rotated_moves = moves
       .iter()
@@ -151,9 +163,7 @@ impl Patterns {
         }
       })
       .collect();
-    states.push(DfaState::new(new_fs, new_fs, new_fs, new_fs, true, rotated_moves));
-    states.push(DfaState::new(new_nfs, new_nfs, new_nfs, new_nfs, true, Vec::new()));
-    Ok(Dfa::new(states))
+    Ok((cells.concat(), rotated_moves))
   }
 
   fn get_pattern_moves(width: u32, chars: &[char]) -> Result<Vec<Move>, &'static str> {
@@ -174,102 +184,145 @@ impl Patterns {
     }
   }
 
-  pub fn union(&self, patterns: &Patterns) -> Patterns {
+  /// Builds the DFA of the rules, merging the ones with the same regex - like
+  /// the rotations of a symmetric pattern - into one pattern id with the moves
+  /// of all of them.
+  fn build(min_size: u32, rules: Vec<Rule>) -> Patterns {
+    let mut regexes = Vec::new();
+    let mut moves = Vec::<Vec<Move>>::new();
+    let mut ids = HashMap::<String, usize>::new();
+    for (regex, rule_moves) in rules {
+      match ids.entry(regex) {
+        Entry::Occupied(entry) => moves[*entry.get()].extend(rule_moves),
+        Entry::Vacant(entry) => {
+          regexes.push(entry.key().clone());
+          entry.insert(moves.len());
+          moves.push(rule_moves);
+        }
+      }
+    }
+    if regexes.is_empty() {
+      return Patterns::default();
+    }
+    let dfa = dense::Builder::new()
+      .configure(
+        dense::Config::new()
+          // Every pattern matching along the spiral counts, not just the
+          // first or the longest one.
+          .match_kind(MatchKind::All)
+          .start_kind(StartKind::Anchored),
+      )
+      .build_many(&regexes)
+      .expect("patterns regexes must compile");
     Patterns {
-      dfa: self.dfa.product(&patterns.dfa),
-      min_size: cmp::min(self.min_size, patterns.min_size),
+      min_size,
+      moves,
+      dfa: Some(dfa),
     }
   }
 
-  fn from_strings(strings: &[String]) -> Patterns {
-    let len = strings.len();
-    if strings.is_empty() {
-      Patterns::default()
-    } else if let [ref pattern_str] = *strings {
-      match Patterns::from_str(pattern_str) {
-        Ok(patterns) => patterns,
-        Err(e) => {
-          error!("Failed to parse pattern: {}\n{}", e, pattern_str);
-          Patterns::default()
-        }
-      }
-    } else {
-      let split_idx = len / 2;
-      let left = &strings[0..split_idx];
-      let right = &strings[split_idx..len];
-      let (left_patterns, right_patterns) =
-        rayon::join(|| Patterns::from_strings(left), || Patterns::from_strings(right));
-      left_patterns.union(&right_patterns)
-    }
-  }
-
-  pub fn from_files<T: Iterator<Item = File>>(files: T) -> std::io::Result<Patterns> {
-    let mut strings = Vec::new();
-    let mut string = String::new();
-
-    for file in files {
-      let mut reader = BufReader::new(file);
-      loop {
-        let len = reader.read_line(&mut string)?;
-        if len <= 1 {
-          if string.len() > 1 {
-            strings.push(string);
-            string = String::new();
-          } else {
-            string.clear();
+  /// Parses texts of patterns separated by blank lines, skipping the ones that
+  /// fail to parse.
+  pub(crate) fn from_texts<'a, I: IntoIterator<Item = &'a str>>(texts: I) -> Patterns {
+    let mut min_size = u32::MAX;
+    let mut rules = Vec::new();
+    for text in texts {
+      let lines = text.lines().map(str::trim).collect::<Vec<_>>();
+      for pattern in lines
+        .split(|line| line.is_empty())
+        .filter(|pattern| !pattern.is_empty())
+      {
+        match Patterns::parse(pattern) {
+          Ok((size, pattern_rules)) => {
+            min_size = cmp::min(min_size, size);
+            rules.extend(pattern_rules);
           }
-        }
-        if len == 0 {
-          break;
+          Err(e) => error!("Failed to parse pattern: {}\n{}", e, pattern.join("\n")),
         }
       }
     }
+    Patterns::build(min_size, rules)
+  }
 
-    let patterns = Patterns::from_strings(&strings);
-    info!("DFA total size: {}.", patterns.dfa.states_count());
+  /// Reads patterns separated by blank lines from the files.
+  pub fn from_files<T: Iterator<Item = File>>(files: T) -> std::io::Result<Patterns> {
+    let texts = files
+      .map(|mut file| {
+        let mut text = String::new();
+        file.read_to_string(&mut text).map(|_| text)
+      })
+      .collect::<std::io::Result<Vec<_>>>()?;
+    let patterns = Patterns::from_texts(texts.iter().map(String::as_str));
+    info!(
+      "Patterns DFA: {} patterns, {} bytes.",
+      patterns.moves.len(),
+      patterns.memory_usage()
+    );
     Ok(patterns)
   }
 
+  /// The heap memory used by the DFA.
+  pub fn memory_usage(&self) -> usize {
+    self.dfa.as_ref().map_or(0, DFA::memory_usage)
+  }
+
   pub fn find(&self, field: &Field, player: Player, first_match: bool) -> Vec<Pos> {
-    let width = field.width();
-    let height = field.height();
-    if self.dfa.is_empty() || width < self.min_size - 2 || height < self.min_size - 2 {
+    let width = field.width() as i32;
+    let height = field.height() as i32;
+    let Some(dfa) = &self.dfa else {
+      return Vec::new();
+    };
+    if width < self.min_size.saturating_sub(2) as i32 || height < self.min_size.saturating_sub(2) as i32 {
       return Vec::new();
     }
+    let start = dfa
+      .start_state(&start::Config::new().anchored(Anchored::Yes))
+      .expect("patterns DFA must have an anchored start state");
+    let (red, black) = if player == Player::Red {
+      (OWN, ENEMY)
+    } else {
+      (ENEMY, OWN)
+    };
+    // The byte the cell at the coordinates is matched as.
+    let cell_byte = |x: i32, y: i32| {
+      if x < 0 || x >= width || y < 0 || y >= height {
+        return BAD;
+      }
+      let cell = field.cell(field.to_pos(x as u32, y as u32));
+      if cell.is_bad() {
+        BAD
+      } else {
+        match cell.get_owner() {
+          Some(Player::Red) => red,
+          Some(Player::Black) => black,
+          None => EMPTY,
+        }
+      }
+    };
     let mut matched = Vec::new();
     let left_border = (self.min_size as i32 - 1) / 2 - 1;
     let right_border = self.min_size as i32 / 2 - 1;
-    let inv_color = player == Player::Black;
-    for y in left_border..height as i32 - right_border {
-      for x in left_border..width as i32 - right_border {
-        let moves = self.dfa.run(
-          &mut Spiral::default().map(|(shift_x, shift_y)| {
-            let cur_x = x + shift_x;
-            let cur_y = y + shift_y;
-            if cur_x >= 0 && cur_x < width as i32 && cur_y >= 0 && cur_y < height as i32 {
-              let pos = field.to_pos(cur_x as u32, cur_y as u32);
-              field.cell(pos)
-            } else {
-              Cell::new(true)
+    'scan: for y in left_border..height - right_border {
+      for x in left_border..width - right_border {
+        let mut state = start;
+        for (shift_x, shift_y) in Spiral::default() {
+          state = dfa.next_state(state, cell_byte(x + shift_x, y + shift_y));
+          if dfa.is_special_state(state) {
+            // Matches are reported one cell late, in the state after the cell
+            // following them, so they are the patterns ending before this cell.
+            if dfa.is_match_state(state) {
+              for i in 0..dfa.match_len(state) {
+                for m in &self.moves[dfa.match_pattern(state, i).as_usize()] {
+                  matched.push(field.to_pos((x + m.x) as u32, (y + m.y) as u32));
+                }
+              }
+              if first_match {
+                break 'scan;
+              }
+            } else if dfa.is_dead_state(state) {
+              break;
             }
-          }),
-          inv_color,
-          first_match,
-        );
-        for m in moves {
-          let move_x = (x + m.x) as u32;
-          let move_y = (y + m.y) as u32;
-          matched.push(field.to_pos(move_x, move_y));
-        }
-        if first_match && !matched.is_empty() {
-          info!(
-            "Found first matched moves: {:?}.",
-            matched
-              .iter()
-              .map(|&pos| (field.to_x(pos), field.to_y(pos)))
-              .collect::<Vec<(u32, u32)>>()
-          );
-          return matched;
+          }
         }
       }
     }
@@ -281,5 +334,59 @@ impl Patterns {
         .collect::<Vec<(u32, u32)>>()
     );
     matched
+  }
+}
+
+/// The serialized form of [`Patterns`]: the DFA is stored in the native-endian
+/// format of `regex-automata`, so loading it only validates it.
+#[derive(Serialize, Deserialize)]
+struct SerializedPatterns {
+  min_size: u32,
+  moves: Vec<Vec<Move>>,
+  dfa: Option<Vec<u8>>,
+}
+
+impl Serialize for Patterns {
+  fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    SerializedPatterns {
+      min_size: self.min_size,
+      moves: self.moves.clone(),
+      dfa: self.dfa.as_ref().map(|dfa| {
+        let (mut bytes, padding) = dfa.to_bytes_native_endian();
+        bytes.drain(..padding);
+        bytes
+      }),
+    }
+    .serialize(serializer)
+  }
+}
+
+impl TryFrom<SerializedPatterns> for Patterns {
+  type Error = String;
+
+  fn try_from(patterns: SerializedPatterns) -> Result<Self, String> {
+    let dfa = patterns
+      .dfa
+      .map(|bytes| {
+        // The DFA can only be read from bytes aligned as its `u32` states.
+        let mut buffer = vec![0u8; bytes.len() + 3];
+        let offset = buffer.as_ptr().align_offset(4);
+        let aligned = buffer
+          .get_mut(offset..offset + bytes.len())
+          .ok_or("failed to align the patterns DFA")?;
+        aligned.copy_from_slice(&bytes);
+        DFA::from_bytes(aligned)
+          .map(|(dfa, _)| dfa.to_owned())
+          .map_err(|e| e.to_string())
+      })
+      .transpose()?;
+    if dfa.as_ref().map_or(0, Automaton::pattern_len) != patterns.moves.len() {
+      return Err("patterns DFA doesn't match its moves".to_owned());
+    }
+    Ok(Patterns {
+      min_size: patterns.min_size,
+      moves: patterns.moves,
+      dfa,
+    })
   }
 }

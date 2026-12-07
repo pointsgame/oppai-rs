@@ -269,9 +269,9 @@ fn mcts_last_iterations() {
   assert!(search.nodes[0].children.is_empty());
 }
 
-/// A value head whose output grows with the number of stones on the board (the
+/// A value head whose output grows with the number of dots on the board (the
 /// total feature mass), so that a node's raw value systematically disagrees with
-/// the deeper (higher stone count) values in its subtree. This drives a nonzero
+/// the deeper (higher dot count) values in its subtree. This drives a nonzero
 /// observed bias for the subtree value bias correction to pick up.
 /// The sum of the planes of the `i`-th position of a batch that describe the
 /// board, leaving out the tactical ones: they differ between positions of the
@@ -671,7 +671,7 @@ fn uncertainty_weight_scales_with_error() {
 }
 
 /// A value head that reports a predicted error shrinking with the number of
-/// stones on the board, so that evaluations in the same tree carry genuinely
+/// dots on the board, so that evaluations in the same tree carry genuinely
 /// different weights.
 fn depth_uncertainty_value(inputs: &Array4<f64>) -> Array2<f64> {
   let mut value = depth_value(inputs);

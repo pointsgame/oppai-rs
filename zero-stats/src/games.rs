@@ -57,13 +57,13 @@ impl MoveKinds {
   }
 }
 
-/// How many game moves after its placement a dot counts as a recent stone of
+/// How many game moves after its placement a dot counts as a recent dot of
 /// the move that grounds it.
 const RECENT_MOVES: usize = 10;
 
 /// How the mover handles its ungrounded dots, split by whether it was winning
 /// by the search's value ([`WINNING_VALUE`]) or not: index 0 not winning, 1
-/// winning. A side that grounds its groups well places ungrounded stones
+/// winning. A side that grounds its groups well places ungrounded dots
 /// between a group and the edge or a grounded chain and then connects them,
 /// rather than crawling from the edge one grounded dot at a time.
 #[derive(Default, Clone, Copy)]
@@ -82,12 +82,12 @@ struct Grounding {
   grounded_dots: [usize; 2],
   /// Of them, those placed ungrounded by the mover in the last
   /// [`RECENT_MOVES`] moves.
-  recent_stones: [usize; 2],
-  /// Grounding moves that grounded at least one recent stone.
+  recent_dots: [usize; 2],
+  /// Grounding moves that grounded at least one recent dot.
   grounding_recent: [usize; 2],
   /// The ungrounded dots placed, by what became of them: grounded within
   /// [`RECENT_MOVES`], grounded later, captured, ungrounded at the end.
-  stones: [[usize; 4]; 2],
+  ungrounded_placed: [[usize; 4]; 2],
 }
 
 impl Grounding {
@@ -99,10 +99,10 @@ impl Grounding {
       self.same[i] += other.same[i];
       self.adding[i] += other.adding[i];
       self.grounded_dots[i] += other.grounded_dots[i];
-      self.recent_stones[i] += other.recent_stones[i];
+      self.recent_dots[i] += other.recent_dots[i];
       self.grounding_recent[i] += other.grounding_recent[i];
       for k in 0..4 {
-        self.stones[i][k] += other.stones[i][k];
+        self.ungrounded_placed[i][k] += other.ungrounded_placed[i][k];
       }
     }
   }
@@ -172,7 +172,7 @@ impl GameStats {
     let mut grounding = Grounding::default();
     // The ungrounded dots of both sides not yet grounded or captured: where,
     // whose, the move that placed them and whether its mover was winning.
-    let mut stones: Vec<(oppai_field::field::Pos, Player, usize, usize)> = Vec::new();
+    let mut ungrounded: Vec<(oppai_field::field::Pos, Player, usize, usize)> = Vec::new();
     for (i, &(pos, player)) in game.moves.iter().enumerate() {
       let own = |field: &oppai_field::field::Field| match player {
         Player::Red => field.non_grounded_red,
@@ -223,8 +223,8 @@ impl GameStats {
       }
       let grounding_move = field.get_delta_score(player) == 0 && after < before;
       let mut recent = 0;
-      stones.retain(|&(stone, owner, placed, stone_winning)| {
-        let cell = field.cell(stone);
+      ungrounded.retain(|&(dot, owner, placed, dot_winning)| {
+        let cell = field.cell(dot);
         let fate = if cell.is_captured() {
           2
         } else if cell.is_grounded() {
@@ -238,16 +238,16 @@ impl GameStats {
         } else {
           return true;
         };
-        grounding.stones[stone_winning][fate] += 1;
+        grounding.ungrounded_placed[dot_winning][fate] += 1;
         false
       });
-      grounding.recent_stones[winning] += recent;
+      grounding.recent_dots[winning] += recent;
       if recent > 0 {
         grounding.grounding_recent[winning] += 1;
       }
       let cell = field.cell(pos);
       if !cell.is_captured() && !cell.is_grounded() {
-        stones.push((pos, player, i, winning));
+        ungrounded.push((pos, player, i, winning));
       }
       if field.get_delta_score(player) != 0 {
         captures += 1;
@@ -270,8 +270,8 @@ impl GameStats {
       }
     }
 
-    for &(_, _, _, stone_winning) in &stones {
-      grounding.stones[stone_winning][3] += 1;
+    for &(_, _, _, dot_winning) in &ungrounded {
+      grounding.ungrounded_placed[dot_winning][3] += 1;
     }
 
     GameStats {
@@ -440,7 +440,7 @@ fn rows(name: &str, games: &[&GameStats]) -> Rows {
   }
   let grounding_rows = (0..2)
     .map(|w| {
-      let stones = g.stones[w].iter().sum();
+      let placed = g.ungrounded_placed[w].iter().sum();
       vec![
         name.to_string(),
         (if w == 1 { "winning" } else { "not winning" }).to_string(),
@@ -457,13 +457,13 @@ fn rows(name: &str, games: &[&GameStats]) -> Rows {
           1,
         ),
         percent(g.grounding_recent[w], g.grounding[w]),
-        percent(g.recent_stones[w], g.grounded_dots[w]),
+        percent(g.recent_dots[w], g.grounded_dots[w]),
         format!(
           "{} / {} / {} / {}",
-          percent(g.stones[w][0], stones),
-          percent(g.stones[w][1], stones),
-          percent(g.stones[w][2], stones),
-          percent(g.stones[w][3], stones)
+          percent(g.ungrounded_placed[w][0], placed),
+          percent(g.ungrounded_placed[w][1], placed),
+          percent(g.ungrounded_placed[w][2], placed),
+          percent(g.ungrounded_placed[w][3], placed)
         ),
       ]
     })
@@ -622,8 +622,8 @@ pub fn run(files: &[PathBuf], limit: Option<usize>, by_size: bool) -> Result<()>
       "moves",
       "capture / grounding / grounded, no change / new ungrounded",
       "dots grounded per grounding move",
-      "grounding moves with recent stones",
-      "recent stones of grounded dots",
+      "grounding moves with recent dots",
+      "recent dots of grounded dots",
       "new ungrounded dots: grounded in 10 / later / captured / never",
     ],
   );

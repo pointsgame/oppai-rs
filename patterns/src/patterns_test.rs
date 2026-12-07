@@ -8,22 +8,20 @@ use std::str::FromStr;
 const SEED: u64 = 7;
 
 fn construct_patterns(strings: &[&str]) -> Patterns {
-  let mut p = Patterns::default();
-  for s in strings {
-    p = p.union(&Patterns::from_str(s).unwrap());
-  }
-  p
+  Patterns::from_texts(strings.iter().copied())
 }
 
 #[test]
-#[should_panic]
 fn pattern_without_moves_on_image() {
-  construct_patterns(&["
+  let p = Patterns::from_str(
+    "
     ....
     .XO.
     .OX.
     ....
-    "]);
+    ",
+  );
+  assert_eq!(p.err(), Some("Moves are not defined."));
 }
 
 #[test]
@@ -469,4 +467,33 @@ fn multiple_patterns() {
       field.to_pos(3, 4),
     ]
   );
+}
+
+/// A pattern one cell thick used to make the board size check underflow.
+#[test]
+fn pattern_one_cell_thick_matches() {
+  let p = construct_patterns(&[".+X"]);
+  let field = construct_field(
+    &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
+    "
+    ...
+    ..a
+    ...
+    ",
+  );
+  // The pattern is its own reflection across its row, so the move is found by
+  // two of its rotations.
+  assert_eq!(p.find(&field, Player::Red, false), vec![field.to_pos(1, 1); 2]);
+}
+
+#[test]
+fn pattern_with_ragged_rows_is_rejected() {
+  let p = Patterns::from_str(
+    "
+    ....
+    .XO
+    .O+.
+    ",
+  );
+  assert_eq!(p.err(), Some("Rows of the pattern have different lengths."));
 }
