@@ -1032,16 +1032,19 @@ impl<N: Float + Sum + Copy> Search<N> {
     child.weight_sum * N::from(edge_visits).unwrap() / N::from(child.visits).unwrap()
   }
 
-  /// The squared-weight sum an edge contributes, scaled by the edge's share of
-  /// the child's visits. Note that this share enters linearly here while
-  /// [`Self::update_node`] scales by its square: this is the squared-weight sum
-  /// of a *subsample* of the child's playouts, so it shrinks proportionally to
-  /// how many of them the edge accounts for.
+  /// The squared-weight sum an edge contributes, scaled by the square of the
+  /// edge's share of the child's visits. [`Self::child_weight`] scales every
+  /// weight inside the child by that share, so their squares scale by its
+  /// square, as in [`Self::update_node`]. This keeps the edge's effective sample
+  /// size `weight_sum² / weight_sq_sum` at the child's own: the value the edge
+  /// stands for is the child's full average, which is no less certain for
+  /// having been reached through other paths too.
   fn child_weight_sq(child: &Node<N>, edge_visits: u64) -> N {
     if child.visits == 0 {
       return N::zero();
     }
-    child.weight_sq_sum * N::from(edge_visits).unwrap() / N::from(child.visits).unwrap()
+    let share = N::from(edge_visits).unwrap() / N::from(child.visits).unwrap();
+    child.weight_sq_sum * share * share
   }
 
   /// Hyperparameter for forced playouts at the root with Dirichlet noise.

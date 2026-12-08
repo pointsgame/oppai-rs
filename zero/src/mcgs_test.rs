@@ -194,6 +194,36 @@ fn lcb_prefers_stable_value_over_visits() {
 }
 
 #[test]
+fn lcb_keeps_the_effective_sample_size_of_a_transposed_child() {
+  let mut search = Search::<f64>::new(PARAMS);
+
+  // Two children with the same noisy values (all observations are +-1). The
+  // first is reached only through its edge, so its 100 visits give a 5-stdev
+  // confidence radius of ~0.48 and an LCB of ~-0.18.
+  add_root_child(&mut search, 10, 100, 100, -0.3, 1.0);
+  // The second was searched 400 times, only 50 of them through this edge. The
+  // edge still stands for the child's full average, which is as certain as 400
+  // observations make it: a radius of ~0.24 and an LCB of ~0.06. Scaling the
+  // squared weights by the edge's share linearly would leave it with the
+  // certainty of 50 observations and a lower LCB than the first child.
+  add_root_child(&mut search, 11, 50, 400, -0.3, 1.0);
+  search.nodes[0].visits = 151;
+
+  assert_eq!(search.best_move().map(|pos| pos.get()), Some(11));
+
+  let selection = search.play_selection();
+  let lcb = |pos| {
+    selection
+      .iter()
+      .find_map(|&(p, ref w)| if p == pos { w.clone().right() } else { None })
+      .unwrap()
+  };
+  let expected = |ess: f64| 0.3 - 5.0 * ((1.0 - 0.09) / ess).sqrt();
+  assert!((lcb(10) - expected(100.0)).abs() < 1e-3);
+  assert!((lcb(11) - expected(400.0)).abs() < 1e-3);
+}
+
+#[test]
 fn lcb_variance_prior_dominates_low_counts() {
   let mut search = Search::<f64>::new(PARAMS);
 
@@ -899,11 +929,11 @@ fn policy_target_is_weight_based() {
 }
 
 // The squared-weight sum feeding the LCB's effective sample size accumulates
-// correctly. The edge's share of its child enters this recurrence *squared*,
-// unlike the linear share in `child_weight_sq`: taking a fraction of a child's
-// playouts scales each of their weights by that fraction, so the squares scale by
-// its square. Getting the two confused would silently mis-scale every confidence
-// radius, so the recurrence is checked against an independent recomputation.
+// correctly. The edge's share of its child enters this recurrence *squared*, as
+// in `child_weight_sq`: taking a fraction of a child's playouts scales each of
+// their weights by that fraction, so the squares scale by its square. Scaling
+// them linearly instead would silently mis-scale every confidence radius, so the
+// recurrence is checked against an independent recomputation.
 //
 // Only the root is checked: it lies on every playout and so is recomputed last,
 // whereas a deeper node's totals go stale as soon as a transposition updates one
