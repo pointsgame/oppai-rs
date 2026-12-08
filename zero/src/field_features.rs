@@ -258,6 +258,38 @@ pub fn captured_features_to_vec<N: Float + Zero + One + Copy>(
   );
 }
 
+/// Two planes marking the grounded dots in the given field state: first the
+/// ones `player` owns, then the ones the enemy owns. A captured dot is owned
+/// by its capturer, as in [`Field::non_grounded_red`] and
+/// [`Field::non_grounded_black`]: the dots a side owns that its plane leaves
+/// unmarked are exactly the ones those count, and so its shortfall, see
+/// [`shortfall_x_2`].
+pub fn grounded_features_to_vec<N: Float + Zero + One + Copy>(
+  field: &Field,
+  player: Player,
+  width: u32,
+  height: u32,
+  rotation: u8,
+  features: &mut Vec<N>,
+) {
+  for owner in [player, player.next()] {
+    push_features(
+      field,
+      |cell| {
+        if cell.is_put() && cell.is_grounded() && cell.is_owner(owner) {
+          N::one()
+        } else {
+          N::zero()
+        }
+      },
+      features,
+      width,
+      height,
+      rotation,
+    );
+  }
+}
+
 /// One plane of the dots in the given field state: 1 for a dot of `player`,
 /// -1 for a dot of the enemy and 0 for a cell without one. Captured dots stay
 /// on the board in dots, so they count as dots of whoever put them, the same

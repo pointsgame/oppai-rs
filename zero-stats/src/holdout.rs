@@ -109,6 +109,7 @@ pub fn run(params: HoldoutParams) -> Result<()> {
           batch.td_scores,
           batch.scores,
           batch.captured,
+          batch.grounded,
           batch.future,
           batch.q_values,
           batch.outcome_weights,

@@ -226,6 +226,69 @@ fn batch_future_positions_follow_the_game() {
   assert!(past_the_end, "some future position should be past the end of the game");
 }
 
+// The grounded target is the grounded dots of the game's final position, by
+// who owns them, from the perspective of the player to move. The last move
+// grounds a red chain that is loose until then, so the target has to come
+// from a replay that keeps grounding up to date, not from the dots grounded
+// at the row's own position.
+#[test]
+fn batch_grounded_is_the_final_grounded_dots() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+  let field = construct_field(
+    &mut rng,
+    "
+    .......
+    .A...B.
+    ...a...
+    .C.b.D.
+    ...c...
+    ...d.E.
+    ...e...
+    ",
+  );
+  let (width, height) = (field.width(), field.height());
+  assert_eq!(field.non_grounded_red, 0);
+  assert_eq!(field.non_grounded_black, 5);
+
+  let mut examples = Examples::default();
+  let visits = (0..field.moves_count())
+    .map(|_| Visits(Vec::new(), 1.0, 0.0, 0.0, 0.0, Vec::new()))
+    .collect();
+  examples.add(0, visits, &field, false, false, &mut rng);
+  // Unrotated, so the expected planes can be read off the field directly.
+  for example in &mut examples.examples {
+    example.rotation = 0;
+  }
+
+  let zobrist = Arc::new(Zobrist::new(length(width, height) * 3, &mut rng));
+  let rows = examples.len();
+  let batch = examples.batches::<f64>(zobrist, rows).next().unwrap();
+  assert_eq!(batch.grounded.dim(), (rows, 2, height as usize, width as usize));
+
+  for (row, example) in examples.examples.iter().enumerate() {
+    let player = examples.games[example.game].moves[example.position].1;
+    for (channel, owner) in [player, player.next()].into_iter().enumerate() {
+      for y in 0..height {
+        for x in 0..width {
+          let cell = field.cell(field.to_pos(x, y));
+          let expected = if cell.is_put() && cell.get_player() == owner {
+            // Red's chain reaches the bottom edge with the last move, the
+            // black dots never do.
+            if owner == Player::Red { 1.0 } else { 0.0 }
+          } else {
+            0.0
+          };
+          assert_eq!(
+            batch.grounded[(row, channel, y as usize, x as usize)],
+            expected,
+            "row {row} channel {channel} at ({x}, {y})"
+          );
+        }
+      }
+    }
+  }
+}
+
 // The longer TD horizons are fractions of a typical game, the shortest a fixed
 // number of turns, and they stay ordered longest first however small the
 // board.
@@ -564,6 +627,7 @@ fn side_positions_learn_from_their_own_search() {
   assert_eq!(batch.scores.index_axis(Axis(0), row).len(), SCORE_ONE_HOT_SIZE);
   assert!(batch.scores.index_axis(Axis(0), row).iter().all(|&v| v == 0.0));
   assert!(batch.captured.index_axis(Axis(0), row).iter().all(|&v| v == 0.0));
+  assert!(batch.grounded.index_axis(Axis(0), row).iter().all(|&v| v == 0.0));
   assert!(batch.future.index_axis(Axis(0), row).iter().all(|&v| v == 0.0));
   assert_eq!(batch.opponent_policies.index_axis(Axis(0), row).sum(), 0.0);
   assert!((batch.policies.index_axis(Axis(0), row).sum() - 1.0).abs() < 1e-12);

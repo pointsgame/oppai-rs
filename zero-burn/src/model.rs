@@ -874,16 +874,23 @@ impl PolicyHead {
 /// Output channels of the captured head: the logits of the cells captured by
 /// the current player and by the opponent at the end of the game, then for
 /// each future position the pre-tanh prediction of its dots, see
-/// [`Batch::future`](oppai_zero::examples::Batch::future).
-const CAPTURED_OUTPUTS: usize = 2 + FUTURE_POSITIONS;
+/// [`Batch::future`](oppai_zero::examples::Batch::future), then the logits of
+/// the dots grounded at the end of the game owned by the current player and
+/// by the opponent, see [`GROUNDED_OUTPUT`].
+const CAPTURED_OUTPUTS: usize = GROUNDED_OUTPUT + 2;
+
+/// Index of the first of the two grounded dots channels of the captured head.
+/// They come last, so that the channels before them keep their indices.
+const GROUNDED_OUTPUT: usize = 2 + FUTURE_POSITIONS;
 
 /// How much each future position counts towards its loss, nearest first: the
 /// farther one is much harder to predict, so it gets less of the weight.
 const FUTURE_POSITION_WEIGHTS: [f32; FUTURE_POSITIONS] = [1.0, 0.25];
 
-/// The per-cell predictions of the board ahead: the captured cells at the end
-/// of the game and the future positions, see [`CAPTURED_OUTPUTS`]. Search
-/// reads neither, they are there to be learned.
+/// The per-cell predictions of the board ahead: the captured cells and the
+/// grounded dots at the end of the game and the future positions, see
+/// [`CAPTURED_OUTPUTS`]. Search reads none of them, they are there to be
+/// learned.
 #[derive(Module, Debug)]
 pub struct CapturedHead {
   conv: Conv2d,
@@ -1381,7 +1388,7 @@ fn scale_gradients(model: &Model, grads: GradientsParams, scale: f32) -> Gradien
 
 /// Every term of the training loss, each already weighted and averaged over the
 /// batch, named as they are logged and in that order.
-pub struct Losses(pub [(&'static str, Tensor<1>); 17]);
+pub struct Losses(pub [(&'static str, Tensor<1>); 18]);
 
 impl Losses {
   /// The terms as numbers, reading them back from the device.
@@ -1408,9 +1415,11 @@ impl Predictor {
 
   /// What the captured head predicts for each cell: the probabilities of it
   /// being captured at the end of the game by the player to move and by the
-  /// opponent, then the predicted dots of each future position, see
-  /// [`CAPTURED_OUTPUTS`]. Search never reads these, they are for checking
-  /// what the head has learned.
+  /// opponent, then the predicted dots of each future position, then the
+  /// probabilities of it holding a grounded dot at the end of the game owned
+  /// by the player to move and by the opponent, see [`CAPTURED_OUTPUTS`].
+  /// Search never reads these, they are for checking what the head has
+  /// learned.
   pub fn predict_board_ahead(&self, inputs: Array4<f32>, global: Array2<f32>) -> Result<Array4<f32>, ModelError> {
     let (batch, channels, height, width) = inputs.dim();
     let dtype = self.model.input_dtype();
@@ -1429,7 +1438,8 @@ impl Predictor {
     let outputs = Tensor::cat(
       vec![
         sigmoid(captured.clone().slice(s![.., 0..2])),
-        tanh(captured.slice(s![.., 2..CAPTURED_OUTPUTS])),
+        tanh(captured.clone().slice(s![.., 2..GROUNDED_OUTPUT])),
+        sigmoid(captured.slice(s![.., GROUNDED_OUTPUT..CAPTURED_OUTPUTS])),
       ],
       1,
     );
@@ -1455,6 +1465,7 @@ impl Predictor {
     td_scores: Array2<f32>,
     scores: Array2<f32>,
     captured: Array4<f32>,
+    grounded: Array4<f32>,
     future: Array4<f32>,
     q_values: Array4<f32>,
     outcome_weights: Array1<f32>,
@@ -1494,6 +1505,10 @@ impl Predictor {
       TensorData::new(into_data_vec(captured), [batch, 2, height, width]),
       &self.device,
     );
+    let grounded = Tensor::from_data(
+      TensorData::new(into_data_vec(grounded), [batch, 2, height, width]),
+      &self.device,
+    );
     let future: Tensor<4> = Tensor::from_data(
       TensorData::new(into_data_vec(future), [batch, FUTURE_POSITIONS, height, width]),
       &self.device,
@@ -1511,9 +1526,9 @@ impl Predictor {
     let q_targets = q_values.clone().slice(s![.., 0..1]).reshape([0, -1]);
     let q_score_targets = q_values.clone().slice(s![.., 1..2]).reshape([0, -1]);
     let q_weights = q_values.slice(s![.., 2..3]).reshape([0, -1]);
-    // The captured head predicts the terminal captured state and the future
-    // dots of every board cell, so its losses are masked only by the board
-    // mask.
+    // The captured head predicts the terminal captured and grounded state and
+    // the future dots of every board cell, so its losses are masked only by
+    // the board mask.
     let mask = inputs.clone().slice(s![.., 0..1]);
     let mask_sum_hw = mask.clone().sum_dim(2).sum_dim(3);
     let model = match compute_dtype {
@@ -1522,7 +1537,8 @@ impl Predictor {
     };
     let (out_policy_logits, out_value, out_captured) = model.forward(inputs, global);
     let out_captured_logits = out_captured.clone().slice(s![.., 0..2]);
-    let out_future = tanh(out_captured.slice(s![.., 2..CAPTURED_OUTPUTS]));
+    let out_future = tanh(out_captured.clone().slice(s![.., 2..GROUNDED_OUTPUT]));
+    let out_grounded_logits = out_captured.slice(s![.., GROUNDED_OUTPUT..CAPTURED_OUTPUTS]);
     let ValuePredictions {
       value: out_value_logits,
       value_error: out_value_error,
@@ -1711,13 +1727,20 @@ impl Predictor {
     // Binary cross-entropy with logits in the numerically stable form
     // `max(z, 0) - z * t + ln(1 + exp(-|z|))`, normalized by the board area
     // like KataGo's ownership loss.
-    let captured_bce = out_captured_logits.clone().clamp_min(0.0) - out_captured_logits.clone() * captured
-      + (-out_captured_logits.abs()).exp().log1p();
-    let captured_loss = ((captured_bce * mask.clone()).sum_dim(2).sum_dim(3) / mask_sum_hw.clone()
-      * outcome_weights.clone().reshape([0, 1, 1, 1]))
-    .sum()
-      * 1.5
-      / batch;
+    let board_bce = |logits: Tensor<4>, targets: Tensor<4>| {
+      let bce = logits.clone().clamp_min(0.0) - logits.clone() * targets + (-logits.abs()).exp().log1p();
+      ((bce * mask.clone()).sum_dim(2).sum_dim(3) / mask_sum_hw.clone()
+        * outcome_weights.clone().reshape([0, 1, 1, 1]))
+      .sum()
+        / batch
+    };
+    let captured_loss = board_bce(out_captured_logits, captured) * 1.5;
+    // The same for the dots grounded at the end. Most of it is settled
+    // already - the dots grounded now stay grounded, and the cells without a
+    // dot mostly stay empty - so what there is to learn is which of the
+    // ungrounded dots get grounded before the game ends: how far the
+    // shortfall of each side is from being closed by grounding.
+    let grounded_loss = board_bce(out_grounded_logits, grounded) * 1.5;
     // The squared error of the predicted dots at each future position. The
     // future positions are a fixed number of moves ahead, so about the same
     // number of cells changes by then on every board - which would make it a
@@ -1782,6 +1805,7 @@ impl Predictor {
       ("pdf", pdf_loss),
       ("cdf", cdf_loss),
       ("captured", captured_loss),
+      ("grounded", grounded_loss),
       ("future position", future_loss),
       ("q", q_values_loss),
       ("q score", q_scores_loss),
@@ -1804,6 +1828,7 @@ impl Learner {
     td_scores: Array2<f32>,
     scores: Array2<f32>,
     captured: Array4<f32>,
+    grounded: Array4<f32>,
     future: Array4<f32>,
     q_values: Array4<f32>,
     outcome_weights: Array1<f32>,
@@ -1819,6 +1844,7 @@ impl Learner {
       td_scores,
       scores,
       captured,
+      grounded,
       future,
       q_values,
       outcome_weights,
@@ -1840,6 +1866,7 @@ impl OppaiTrainableModel<f32> for Learner {
     td_scores: Array2<f32>,
     scores: Array2<f32>,
     captured: Array4<f32>,
+    grounded: Array4<f32>,
     future: Array4<f32>,
     q_values: Array4<f32>,
     outcome_weights: Array1<f32>,
@@ -1855,6 +1882,7 @@ impl OppaiTrainableModel<f32> for Learner {
       td_scores,
       scores,
       captured,
+      grounded,
       future,
       q_values,
       outcome_weights,
@@ -2600,6 +2628,7 @@ mod tests {
         let mut scores = Array2::from_elem((1, SCORE_ONE_HOT_SIZE), 0.0);
         scores[(0, 0)] = 1.0;
         let captured = Array4::from_elem((1, 2, 4, 8), 1.0);
+        let grounded = Array4::from_elem((1, 2, 4, 8), 0.5);
         let future = Array4::from_elem((1, FUTURE_POSITIONS, 4, 8), 0.5);
         // One explored move with a recorded q value, q score and search
         // weight; every other cell keeps zero weight and stays out of the q
@@ -2622,6 +2651,7 @@ mod tests {
             td_scores,
             scores,
             captured,
+            grounded,
             future,
             q_values,
             array![1.0],
@@ -2669,6 +2699,7 @@ mod tests {
       Array2::from_elem((1, TD_VALUES), 3.0),
       scores,
       Array4::from_elem((1, 2, 4, 8), 0.0),
+      Array4::from_elem((1, 2, 4, 8), 0.0),
       Array4::from_elem((1, FUTURE_POSITIONS, 4, 8), -1.0),
       q_values,
       array![1.0],
@@ -2676,7 +2707,7 @@ mod tests {
     let losses = |learner: &Learner| {
       let b = batch.clone();
       learner
-        .losses(b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11)
+        .losses(b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12)
         .values()
     };
 
@@ -2687,7 +2718,7 @@ mod tests {
     assert!(!valid.device.is_autodiff());
     let b = batch.clone();
     let valid_losses = valid
-      .losses(None, b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11)
+      .losses(None, b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12)
       .values();
     for (&(name, training), &(_, validation)) in before.iter().zip(&valid_losses) {
       assert!(
@@ -2696,15 +2727,15 @@ mod tests {
       );
     }
     let names = before.iter().map(|&(name, _)| name).collect::<Vec<_>>();
-    assert_eq!(names.len(), 17);
-    assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), 17);
+    assert_eq!(names.len(), 18);
+    assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), 18);
     assert_eq!(&names[..2], &["value", "td value"]);
     assert!(before.iter().all(|&(_, loss)| loss.is_finite()));
 
     for _ in 0..4 {
       let b = batch.clone();
       learner = learner
-        .train(b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, 0.01)
+        .train(b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12, 0.01)
         .unwrap();
     }
     let total = |losses: &[(&str, f32)]| losses.iter().map(|&(_, loss)| loss).sum::<f32>();
@@ -2713,8 +2744,9 @@ mod tests {
 
   // A side position has no game played out from it, so the targets of the
   // game's end - the final score, the TD scores, the captured cells, the
-  // future positions and the policy of the won games - are left out of its losses, whatever they hold,
-  // while the targets of its own search still count.
+  // grounded dots, the future positions and the policy of the won games - are
+  // left out of its losses, whatever they hold, while the targets of its own
+  // search still count.
   #[cfg(feature = "flex")]
   #[test]
   fn side_positions_have_no_outcome_losses() {
@@ -2736,6 +2768,7 @@ mod tests {
           Array2::from_elem((1, TD_VALUES), 3.0),
           scores.clone(),
           Array4::from_elem((1, 2, 4, 8), 1.0),
+          Array4::from_elem((1, 2, 4, 8), 1.0),
           Array4::from_elem((1, FUTURE_POSITIONS, 4, 8), 1.0),
           Array4::from_elem((1, 3, 4, 8), 0.0),
           array![outcome_weight],
@@ -2749,6 +2782,7 @@ mod tests {
       "pdf",
       "cdf",
       "captured",
+      "grounded",
       "future position",
     ];
     let played_out = losses(1.0);
@@ -2809,6 +2843,7 @@ mod tests {
         Array2::from_elem((2, TD_VALUES), 3.0),
         scores.clone(),
         Array4::from_elem((2, 2, 4, 8), 0.0),
+        Array4::from_shape_fn((2, 2, 4, 8), |(b, c, y, x)| ((b + c + y + x) % 2) as f32),
         Array4::from_shape_fn((2, FUTURE_POSITIONS, 4, 8), |(b, _, y, x)| {
           [-1.0, 0.0, 1.0][(b + y + x) % 3]
         }),

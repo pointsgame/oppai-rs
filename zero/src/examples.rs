@@ -2,7 +2,7 @@ use crate::{
   episode::{SidePosition, Visits},
   field_features::{
     CHANNELS, GLOBAL_FEATURES, HISTORY_CHANNELS, SCORE_ONE_HOT_SIZE, captured_features_to_vec, field_features_to_vec,
-    future_features_to_vec, global_to_vec, score_one_hot_to_vec,
+    future_features_to_vec, global_to_vec, grounded_features_to_vec, score_one_hot_to_vec,
   },
   game_length::typical_game_length,
   tactics::Tactics,
@@ -88,6 +88,12 @@ pub struct Batch<N> {
   /// Captured cells at the terminal game state, 2 channels:
   /// the cells captured by the current player and by the opponent.
   pub captured: Array4<N>,
+  /// Grounded dots at the terminal game state, 2 channels: the ones the
+  /// current player owns and the ones the opponent owns, see
+  /// [`grounded_features_to_vec`]. Together with the dots on the board now
+  /// they tell which of the ungrounded ones get grounded before the game
+  /// ends - the part of the shortfall that gets closed by grounding.
+  pub grounded: Array4<N>,
   /// The dots on the board [`FUTURE_POSITION_MOVES`] ahead, one channel per
   /// future position, nearest first: 1 for a dot of the current player, -1
   /// for a dot of the opponent, 0 for no dot. A future position past the end
@@ -100,7 +106,8 @@ pub struct Batch<N> {
   /// zero weight, which masks them out of the loss.
   pub q_values: Array4<N>,
   /// The weight of the targets only the end of the game gives - the final
-  /// score, the TD scores, the captured cells and the future positions: 1 for
+  /// score, the TD scores, the captured cells, the grounded dots and the
+  /// future positions: 1 for
   /// a position of a game
   /// played out, 0 for a side position, which has none, see
   /// [`ExampleGame::played_out`].
@@ -538,6 +545,7 @@ impl Examples {
     let mut td_scores = Vec::<N>::with_capacity(range.len() * TD_VALUES);
     let mut scores = Vec::<N>::with_capacity(range.len() * SCORE_ONE_HOT_SIZE);
     let mut captured = Vec::<N>::with_capacity(range.len() * 2 * height as usize * width as usize);
+    let mut grounded = Vec::<N>::with_capacity(range.len() * 2 * height as usize * width as usize);
     let mut future = Vec::<N>::with_capacity(range.len() * FUTURE_POSITIONS * height as usize * width as usize);
     let mut q_values = Vec::<N>::with_capacity(range.len() * 3 * height as usize * width as usize);
     let mut outcome_weights = Vec::<N>::with_capacity(range.len());
@@ -613,6 +621,7 @@ impl Examples {
         td_scores.extend(iter::repeat_n(N::zero(), TD_VALUES));
         scores.extend(iter::repeat_n(N::zero(), SCORE_ONE_HOT_SIZE));
         captured.extend(iter::repeat_n(N::zero(), 2 * (width * height) as usize));
+        grounded.extend(iter::repeat_n(N::zero(), 2 * (width * height) as usize));
         future.extend(iter::repeat_n(N::zero(), FUTURE_POSITIONS * (width * height) as usize));
         outcome_weights.push(N::zero());
         continue;
@@ -626,11 +635,10 @@ impl Examples {
         &mut td_values,
       );
       score_one_hot_to_vec(score, komi_x_2, &mut scores);
-      // Replay the rest of the game to get the captured dots at the terminal
-      // state and the future positions on the way there, collecting the score
-      // the game stood at on every turn from this position on for the TD
-      // score targets. Grounded state is not updated since it affects neither
-      // the dots, the captures nor the score.
+      // Replay the rest of the game to get the captured cells and the grounded
+      // dots at the terminal state and the future positions on the way there,
+      // collecting the score the game stood at on every turn from this
+      // position on for the TD score targets.
       let komi = f64::from(komi_x_2) / 2.0;
       let mut future_positions = FUTURE_POSITION_MOVES.iter().peekable();
       let mut turn_scores = Vec::with_capacity(game.moves.len() - example.position);
@@ -640,6 +648,7 @@ impl Examples {
         }
         turn_scores.push(f64::from(field.score(player)) + komi);
         assert!(field.put_point(pos, move_player));
+        field.update_grounded();
       }
       for _ in future_positions {
         future_features_to_vec(&field, player, width, height, example.rotation, &mut future);
@@ -651,6 +660,7 @@ impl Examples {
         &mut td_scores,
       );
       captured_features_to_vec(&field, player, width, height, example.rotation, &mut captured);
+      grounded_features_to_vec(&field, player, width, height, example.rotation, &mut grounded);
       outcome_weights.push(N::one());
     }
     Batch {
@@ -677,6 +687,9 @@ impl Examples {
         .into_shape_with_order((range.len(), SCORE_ONE_HOT_SIZE))
         .unwrap(),
       captured: Array::from(captured)
+        .into_shape_with_order((range.len(), 2, height as usize, width as usize))
+        .unwrap(),
+      grounded: Array::from(grounded)
         .into_shape_with_order((range.len(), 2, height as usize, width as usize))
         .unwrap(),
       future: Array::from(future)
