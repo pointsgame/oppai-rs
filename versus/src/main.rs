@@ -2,10 +2,12 @@ mod config;
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::fs::{File, OpenOptions};
 #[cfg(feature = "term-render")]
 use std::io::Error;
 use std::io::Write;
 use std::io::{Result, stdout};
+use std::iter;
 use std::ops::Add;
 use std::time::Duration;
 
@@ -19,14 +21,13 @@ use oppai_client::{Client, Constraint};
 use oppai_field::extended_field::ExtendedField;
 use oppai_field::field::{NonZeroPos, Pos};
 use oppai_field::player::Player;
-use oppai_initial::initial::InitialPosition;
+use oppai_initial::opening::opening;
+use oppai_sgf::to_sgf;
 #[cfg(feature = "term-render")]
 use oppai_term_render::render;
 use rand::make_rng;
 use rand::rngs::SmallRng;
-
-const INITIAL_POSITION: InitialPosition = InitialPosition::Cross;
-const TIME: Duration = Duration::from_secs(1);
+use sgf_parse::{GameTree, SimpleText, serialize, unknown_game::Prop};
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 struct Stats {
@@ -77,14 +78,15 @@ struct Game {
   field: ExtendedField,
   client1: Client,
   client2: Client,
+  time: Duration,
 }
 
 impl Game {
   async fn best_move(&mut self, player: Player, swap: bool) -> Result<Option<NonZeroPos>> {
     let moves = if swap {
-      self.client2.analyze(player, Constraint::Time(TIME)).await?
+      self.client2.analyze(player, Constraint::Time(self.time)).await?
     } else {
-      self.client1.analyze(player, Constraint::Time(TIME)).await?
+      self.client1.analyze(player, Constraint::Time(self.time)).await?
     };
     Ok(
       moves
@@ -106,9 +108,13 @@ impl Game {
     }
   }
 
-  async fn place_points(&mut self, points: &[(Pos, Player)]) -> Result<()> {
-    for &(pos, player) in points {
+  /// Places the opening moves, which alternate between the players starting
+  /// with `player`.
+  async fn place_opening(&mut self, moves: &[(u32, u32)], mut player: Player) -> Result<()> {
+    for &(x, y) in moves {
+      let pos = self.field.field.to_pos(x, y);
       self.put_point(pos, player).await?;
+      player = player.next();
     }
     Ok(())
   }
@@ -135,6 +141,24 @@ impl Game {
       }
       Ordering::Equal => Stats::DRAW,
     }
+  }
+
+  /// The played game as an SGF, with the AIs named by their commands.
+  fn sgf(&self, red: &str, black: &str) -> Option<String> {
+    let mut node = to_sgf(&self.field)?;
+    node.properties.push(Prop::PW(red.into()));
+    node.properties.push(Prop::PB(black.into()));
+    let score = self.field.field.score(Player::Red);
+    node.properties.push(Prop::RE(match score.cmp(&0) {
+      Ordering::Equal => "0".into(),
+      Ordering::Greater => SimpleText {
+        text: format!("W+{}", score),
+      },
+      Ordering::Less => SimpleText {
+        text: format!("B+{}", -score),
+      },
+    }));
+    Some(serialize(iter::once(&GameTree::Unknown(node))))
   }
 
   fn clear_screen() {
@@ -202,17 +226,35 @@ impl Game {
   }
 }
 
+/// The command line an AI is run with, to name it.
+fn command_line(ai: &str, args: &[String]) -> String {
+  iter::once(ai)
+    .chain(args.iter().map(String::as_str))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
 fn main() -> Result<()> {
   let env = env_logger::Env::default().filter_or("RUST_LOG", "info");
   env_logger::Builder::from_env(env).init();
 
   let config = cli_parse();
 
+  let ai1_name = command_line(&config.ai1, &config.ai1_args);
+  let ai2_name = command_line(&config.ai2, &config.ai2_args);
+  // Appended to, so that games of earlier runs are kept.
+  let mut sgf_file: Option<File> = config
+    .sgf
+    .as_ref()
+    .map(|path| OpenOptions::new().create(true).append(true).open(path))
+    .transpose()?;
+
   let mut rng = make_rng::<SmallRng>();
   let mut game = Game {
     field: ExtendedField::new_from_rng(config.width, config.height, &mut rng),
     client1: Client::spawn(config.ai1, config.ai1_args)?,
     client2: Client::spawn(config.ai2, config.ai2_args)?,
+    time: config.time,
   };
 
   let player = Player::default();
@@ -224,16 +266,37 @@ fn main() -> Result<()> {
   #[cfg(not(feature = "term-render"))]
   let ascii = true;
   let future = async {
-    let mut initial_points = Vec::new();
+    let mut opening_moves = Vec::new();
     loop {
       // Both games of a pair, with the colours swapped, start from the same
-      // position.
+      // opening. Openings have an even number of moves, so the first player
+      // moves next.
       if !swap {
-        initial_points = INITIAL_POSITION.points(config.width, config.height, player, &mut rng);
+        opening_moves = opening(config.width, config.height, &mut rng);
       }
       game.init().await?;
-      game.place_points(&initial_points).await?;
+      game.place_opening(&opening_moves, player).await?;
       game.play(player, swap, &mut stats, ascii).await?;
+      if let Some(file) = sgf_file.as_mut() {
+        // The first AI moves first unless the colours are swapped.
+        let (first, second) = if swap {
+          (&ai2_name, &ai1_name)
+        } else {
+          (&ai1_name, &ai2_name)
+        };
+        let (red, black) = if player == Player::Red {
+          (first, second)
+        } else {
+          (second, first)
+        };
+        match game.sgf(red, black) {
+          Some(sgf) => {
+            writeln!(file, "{}", sgf)?;
+            file.flush()?;
+          }
+          None => log::warn!("The field is too big to be saved as SGF"),
+        }
+      }
       swap = !swap;
     }
   };

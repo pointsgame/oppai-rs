@@ -12,10 +12,13 @@ log.workspace = true
 env_logger.workspace = true
 clap = { workspace = true, features = [ "cargo" ] }
 futures = { workspace = true, features = [ "executor" ] }
+humantime.workspace = true
+sgf-parse.workspace = true
 crossterm = "0.29"
 oppai-field = { path = "../field" }
 oppai-initial = { path = "../initial" }
 oppai-client = { path = "../client" }
+oppai-sgf = { path = "../sgf" }
 oppai-svg = { path = "../svg", optional = true }
 oppai-term-render = { path = "../term-render", optional = true }
 

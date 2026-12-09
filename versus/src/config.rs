@@ -1,6 +1,7 @@
 #[cfg(feature = "term-render")]
 use clap::ArgAction;
 use clap::{Arg, Command};
+use std::time::Duration;
 
 pub struct Config {
   pub width: u32,
@@ -9,6 +10,8 @@ pub struct Config {
   pub ai2: String,
   pub ai1_args: Vec<String>,
   pub ai2_args: Vec<String>,
+  pub time: Duration,
+  pub sgf: Option<String>,
   #[cfg(feature = "term-render")]
   pub ascii: bool,
 }
@@ -61,6 +64,20 @@ pub fn cli_parse() -> Config {
         .help("Args for the second AI, separated by ','")
         .num_args(1..)
         .value_delimiter(','),
+    )
+    .arg(
+      Arg::new("time")
+        .long("time")
+        .help("Time for each move")
+        .num_args(1)
+        .value_parser(clap::value_parser!(humantime::Duration))
+        .default_value("1s"),
+    )
+    .arg(
+      Arg::new("sgf")
+        .long("sgf")
+        .help("File to append the played games to, one SGF per line")
+        .num_args(1),
     );
   #[cfg(feature = "term-render")]
   let command = command.arg(
@@ -84,6 +101,12 @@ pub fn cli_parse() -> Config {
       .get_many::<String>("ai2-args")
       .map(|args| args.cloned().collect())
       .unwrap_or_default(),
+    time: matches
+      .get_one::<humantime::Duration>("time")
+      .copied()
+      .expect("`time` has a default")
+      .into(),
+    sgf: matches.get_one::<String>("sgf").cloned(),
     #[cfg(feature = "term-render")]
     ascii: matches.get_flag("ascii"),
   }

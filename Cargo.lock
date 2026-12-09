@@ -7301,13 +7301,16 @@ dependencies = [
  "crossterm",
  "env_logger",
  "futures",
+ "humantime",
  "log",
  "oppai-client",
  "oppai-field",
  "oppai-initial",
+ "oppai-sgf",
  "oppai-svg",
  "oppai-term-render",
  "rand 0.10.3",
+ "sgf-parse",
 ]
 
 [[package]]
