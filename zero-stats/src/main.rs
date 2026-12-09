@@ -246,6 +246,12 @@ fn cli() -> Command {
             .value_parser(value_parser!(usize)),
         )
         .arg(
+          Arg::new("half")
+            .long("half")
+            .help("Evaluate in half precision, as self-play does")
+            .action(ArgAction::SetTrue),
+        )
+        .arg(
           Arg::new("blank")
             .long("blank")
             .short('b')
@@ -361,6 +367,7 @@ fn main() -> Result<()> {
         from: *m.get_one::<usize>("from").unwrap(),
         stride: *m.get_one::<usize>("stride").unwrap(),
         blanks,
+        half: m.get_flag("half"),
       })
     }
     Some(("analyze", m)) => analyze::run(analyze::AnalyzeParams {

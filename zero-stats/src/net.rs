@@ -15,6 +15,7 @@ use oppai_zero::{
   model::Model,
   tactics::{CAPTURE_CHANNELS, LADDER_CHANNELS, TACTICAL_CHANNELS, Tactics},
 };
+use burn::tensor::{DeviceConfig, FloatDType};
 use oppai_zero_burn::model::{Model as BurnModel, ModelConfig, Predictor};
 use std::{ops::Range, path::PathBuf};
 
@@ -100,6 +101,8 @@ pub struct NetParams {
   pub from: usize,
   pub stride: usize,
   pub blanks: Vec<Vec<Blank>>,
+  /// Whether to evaluate in half precision, as self-play does.
+  pub half: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -135,6 +138,12 @@ struct Position {
   /// predicts the latter of.
   captured_now: [Vec<bool>; 2],
   captured_end: [Vec<bool>; 2],
+  /// For every cell, whether it holds a grounded dot owned by the player to
+  /// move and by the opponent now and at the end of the game, and whether it
+  /// holds such a dot not grounded yet: what the grounded head predicts.
+  grounded_now: [Vec<bool>; 2],
+  grounded_end: [Vec<bool>; 2],
+  ungrounded_now: [Vec<bool>; 2],
 }
 
 /// The inputs for the positions of one game.
@@ -209,6 +218,18 @@ fn batch(game: &Game, from: usize, stride: usize) -> Option<Batch> {
           .collect()
       };
       let captured_now = [captured(&field, player), captured(&field, player.next())];
+      let dots = |field: &oppai_field::field::Field, owner: Player, grounded: bool| -> Vec<bool> {
+        (0..height)
+          .flat_map(|y| (0..width).map(move |x| (x, y)))
+          .map(|(x, y)| {
+            let cell = field.cell(field.to_pos(x, y));
+            cell.is_put() && cell.is_owner(owner) && cell.is_grounded() == grounded
+          })
+          .collect()
+      };
+      let grounded_now = [dots(&field, player, true), dots(&field, player.next(), true)];
+      let grounded_end = [dots(&final_field, player, true), dots(&final_field, player.next(), true)];
+      let ungrounded_now = [dots(&field, player, false), dots(&field, player.next(), false)];
       let captured_end = [captured(&final_field, player), captured(&final_field, player.next())];
       let red_outcome = result_x_2.signum() as f64;
       positions.push(Position {
@@ -226,6 +247,9 @@ fn batch(game: &Game, from: usize, stride: usize) -> Option<Batch> {
         captures,
         captured_now,
         captured_end,
+        grounded_now,
+        grounded_end,
+        ungrounded_now,
       });
     }
     if i < length {
@@ -305,10 +329,13 @@ struct CapturedStats {
   p_now: f64,
   /// The predictions and the outcomes on the cells not captured yet.
   open: Vec<(f32, bool)>,
+  /// The predictions and the outcomes on the cells of a focus subset of the
+  /// open ones.
+  focus: Vec<(f32, bool)>,
 }
 
 impl CapturedStats {
-  fn add(&mut self, p: f32, now: bool, end: bool) {
+  fn add(&mut self, p: f32, now: bool, end: bool, focus: bool) {
     let q = (p as f64).clamp(1e-7, 1.0 - 1e-7);
     self.cells += 1;
     self.bce -= if end { q.ln() } else { (1.0 - q).ln() };
@@ -319,6 +346,9 @@ impl CapturedStats {
       self.p_now += p as f64;
     } else {
       self.open.push((p, end));
+      if focus {
+        self.focus.push((p, end));
+      }
     }
   }
 
@@ -344,25 +374,20 @@ impl CapturedStats {
   /// The probability that a cell not captured yet that gets captured is
   /// predicted higher than one that does not (the area under the ROC curve).
   fn open_auc(&mut self) -> Option<f64> {
-    self.open.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let positives = self.open.iter().filter(|(_, end)| *end).count();
-    let negatives = self.open.len() - positives;
-    if positives == 0 || negatives == 0 {
-      return None;
-    }
-    // Ranks with ties averaged.
-    let mut rank_sum = 0.0;
-    let mut i = 0;
-    while i < self.open.len() {
-      let mut j = i;
-      while j < self.open.len() && self.open[j].0 == self.open[i].0 {
-        j += 1;
-      }
-      let rank = (i + j + 1) as f64 / 2.0;
-      rank_sum += rank * self.open[i..j].iter().filter(|(_, end)| *end).count() as f64;
-      i = j;
-    }
-    Some((rank_sum - (positives * (positives + 1)) as f64 / 2.0) / (positives * negatives) as f64)
+    auc(&mut self.open)
+  }
+
+  /// The same for the focus subset.
+  fn focus_auc(&mut self) -> Option<f64> {
+    auc(&mut self.focus)
+  }
+
+  /// The share of the focus subset that turns positive, and the mean
+  /// prediction on it.
+  fn focus_rates(&self) -> (usize, usize, Option<f64>) {
+    let positives = self.focus.iter().filter(|(_, end)| *end).count();
+    let p: Vec<f64> = self.focus.iter().map(|&(p, _)| p as f64).collect();
+    (positives, self.focus.len(), mean(&p))
   }
 
   /// The mean prediction on the cells not captured yet that get captured and
@@ -380,6 +405,30 @@ impl CapturedStats {
   }
 }
 
+/// The probability that a positive is predicted higher than a negative (the
+/// area under the ROC curve).
+fn auc(cells: &mut [(f32, bool)]) -> Option<f64> {
+  cells.sort_by(|a, b| a.0.total_cmp(&b.0));
+  let positives = cells.iter().filter(|(_, end)| *end).count();
+  let negatives = cells.len() - positives;
+  if positives == 0 || negatives == 0 {
+    return None;
+  }
+  // Ranks with ties averaged.
+  let mut rank_sum = 0.0;
+  let mut i = 0;
+  while i < cells.len() {
+    let mut j = i;
+    while j < cells.len() && cells[j].0 == cells[i].0 {
+      j += 1;
+    }
+    let rank = (i + j + 1) as f64 / 2.0;
+    rank_sum += rank * cells[i..j].iter().filter(|(_, end)| *end).count() as f64;
+    i = j;
+  }
+  Some((rank_sum - (positives * (positives + 1)) as f64 / 2.0) / (positives * negatives) as f64)
+}
+
 fn argmax(values: &[f32]) -> usize {
   values
     .iter()
@@ -393,7 +442,12 @@ fn kind_index(kind: Kind) -> usize {
 }
 
 pub fn run(params: NetParams) -> Result<()> {
-  let device = oppai_zero_burn::device::parse_device(&params.device)?;
+  let mut device = oppai_zero_burn::device::parse_device(&params.device)?;
+  if params.half {
+    device
+      .configure(DeviceConfig::default().float_dtype(FloatDType::F16))
+      .map_err(|e| anyhow!("configuring the device: {e:?}"))?;
+  }
   let config = ModelConfig::from_file(&params.config)?;
   let batches: Vec<Batch> = params
     .games
@@ -465,6 +519,25 @@ pub fn run(params: NetParams) -> Result<()> {
       "AUC of later",
     ],
   );
+  let mut grounded_table = Table::new(
+    "Grounded head: cells holding a grounded dot at the end of the game owned by the player to move (own) and the opponent, cross-entropy per cell against a constant and against copying the current grounded dots, the mean predicted probability by what happened, and on the dots not grounded yet",
+    &[
+      "model",
+      "dots",
+      "grounded at end",
+      "of them already",
+      "BCE",
+      "constant",
+      "copy current",
+      "p already",
+      "p grounded later",
+      "p never",
+      "AUC of later",
+      "ungrounded dots: get grounded",
+      "mean p",
+      "AUC",
+    ],
+  );
 
   for path in &params.models {
     let model = BurnModel::load(&device, &config, path).map_err(|e| anyhow!("loading {}: {e:?}", path.display()))?;
@@ -481,6 +554,7 @@ pub fn run(params: NetParams) -> Result<()> {
     let mut draws = DrawStats::default();
     let mut ablations: Vec<Ablation> = params.blanks.iter().map(|_| Ablation::default()).collect();
     let mut captured_stats = [CapturedStats::default(), CapturedStats::default()];
+    let mut grounded_stats = [CapturedStats::default(), CapturedStats::default()];
 
     for batch in &batches {
       let (policies, values) = predict(batch.inputs.clone(), batch.global.clone())?;
@@ -496,7 +570,18 @@ pub fn run(params: NetParams) -> Result<()> {
             .zip(&position.captured_now[channel])
             .zip(&position.captured_end[channel])
           {
-            stats.add(p, now, end);
+            stats.add(p, now, end, false);
+          }
+        }
+        for (channel, stats) in grounded_stats.iter_mut().enumerate() {
+          let p = ahead.slice(s![j, ahead.len_of(ndarray::Axis(1)) - 2 + channel, .., ..]);
+          for (((&p, &now), &end), &ungrounded) in p
+            .iter()
+            .zip(&position.grounded_now[channel])
+            .zip(&position.grounded_end[channel])
+            .zip(&position.ungrounded_now[channel])
+          {
+            stats.add(p, now, end, ungrounded);
           }
         }
       }
@@ -654,6 +739,27 @@ pub fn run(params: NetParams) -> Result<()> {
       ]);
     }
 
+    for (channel, stats) in ["own", "opponent's"].into_iter().zip(&mut grounded_stats) {
+      let (later, never) = stats.open_means();
+      let (focus_positives, focus, focus_p) = stats.focus_rates();
+      grounded_table.row(vec![
+        name.clone(),
+        channel.to_string(),
+        percent(stats.captured_end, stats.cells),
+        percent(stats.now_kept, stats.captured_end),
+        fmt(Some(stats.bce / stats.cells as f64), 4),
+        fmt(Some(stats.base_bce()), 4),
+        fmt(Some(stats.copy_bce()), 4),
+        fmt(Some(stats.p_now / stats.now.max(1) as f64), 3),
+        fmt(later, 3),
+        fmt(never, 4),
+        fmt(stats.open_auc(), 3),
+        percent(focus_positives, focus),
+        fmt(focus_p, 3),
+        fmt(stats.focus_auc(), 3),
+      ]);
+    }
+
     for (blanks, ablation) in params.blanks.iter().zip(&ablations) {
       let n = ablation.positions.max(1) as f64;
       let captures = |(count, before, after): (usize, f64, f64)| {
@@ -690,6 +796,7 @@ pub fn run(params: NetParams) -> Result<()> {
   draw_table.print();
   level_table.print();
   captured_table.print();
+  grounded_table.print();
   if !params.blanks.is_empty() {
     ablation_table.print();
   }
