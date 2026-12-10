@@ -509,7 +509,8 @@ pub struct ValueHead {
   /// uncertain that score is - the score's counterpart of `linear_error`.
   linear_score_error: Linear,
   /// Predicts the moves left until the end of the game, see
-  /// [`ValuePredictions::moves_left`]. Search does not read it yet.
+  /// [`ValuePredictions::moves_left`]; the search compares the game lengths it
+  /// implies, see `Search::length_bonus`.
   linear_moves_left: Linear,
   // Score belief components
   linear_s2: Linear,
@@ -1488,8 +1489,8 @@ impl Predictor {
 
   /// What the value head predicts for the moves left until the end of the
   /// game, `[batch]`, as a fraction of a typical game on the board, see
-  /// [`ValuePredictions::moves_left`]. Search does not read it yet; it is
-  /// there to check what the head has learned.
+  /// [`ValuePredictions::moves_left`]: a direct way to check what the head
+  /// has learned.
   pub fn predict_moves_left(&self, inputs: Array4<f32>, global: Array2<f32>) -> Result<Array1<f32>, ModelError> {
     let (batch, channels, height, width) = inputs.dim();
     let dtype = self.model.input_dtype();

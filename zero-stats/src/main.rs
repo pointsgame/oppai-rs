@@ -4,6 +4,7 @@
 //! so it works with any layout of the run's files and any model config.
 
 mod analyze;
+mod bonus;
 mod chains;
 mod common;
 mod dead;
@@ -286,6 +287,89 @@ fn cli() -> Command {
         ),
     )
     .subcommand(
+      Command::new("bonus")
+        .about("Searches positions of recorded games with and without the length bonus and compares the moves self-play would choose")
+        .arg(Arg::new("device").long("device").short('d').help(DEVICE_HELP).default_value("auto"))
+        .arg(
+          Arg::new("config")
+            .long("config")
+            .help("Model config")
+            .required(true)
+            .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+          Arg::new("model")
+            .long("model")
+            .short('m')
+            .help("Model file")
+            .required(true)
+            .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+          Arg::new("games")
+            .long("games")
+            .short('g')
+            .help("Games file to take the positions from")
+            .required(true)
+            .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+          Arg::new("count")
+            .long("count")
+            .short('c')
+            .help("Read at most this many games")
+            .default_value("1024")
+            .value_parser(value_parser!(usize)),
+        )
+        .arg(
+          Arg::new("positions")
+            .long("positions")
+            .short('p')
+            .help("Positions of each kind")
+            .default_value("150")
+            .value_parser(value_parser!(usize)),
+        )
+        .arg(
+          Arg::new("visits")
+            .long("visits")
+            .short('v')
+            .help("Root visits of every search")
+            .default_value("200")
+            .value_parser(value_parser!(u32)),
+        )
+        .arg(
+          Arg::new("readouts")
+            .long("readouts")
+            .help("Playouts per forward pass; self-play runs 1, but over many games at once")
+            .default_value("8")
+            .value_parser(value_parser!(usize)),
+        )
+        .arg(
+          Arg::new("half")
+            .long("half")
+            .help("Evaluate in half precision, as self-play does")
+            .action(ArgAction::SetTrue),
+        )
+        .arg(
+          Arg::new("finish-factor")
+            .long("finish-factor")
+            .help("Finish weight of the length bonus instead of self-play's")
+            .value_parser(value_parser!(f64)),
+        )
+        .arg(
+          Arg::new("draw-factor")
+            .long("draw-factor")
+            .help("Draw weight of the length bonus instead of self-play's")
+            .value_parser(value_parser!(f64)),
+        )
+        .arg(
+          Arg::new("scale")
+            .long("scale")
+            .help("Length difference, in typical games, at which the bonus reaches half its weight, instead of self-play's")
+            .value_parser(value_parser!(f64)),
+        ),
+    )
+    .subcommand(
       Command::new("analyze")
         .about("What a network makes of one recorded game, position by position, optionally with search at some of them")
         .arg(Arg::new("device").long("device").short('d').help(DEVICE_HELP).default_value("auto"))
@@ -398,6 +482,22 @@ fn main() -> Result<()> {
         half: m.get_flag("half"),
       })
     }
+    Some(("bonus", m)) => bonus::run(bonus::BonusParams {
+      device: m.get_one::<String>("device").unwrap().clone(),
+      config: m.get_one::<PathBuf>("config").unwrap().clone(),
+      model: m.get_one::<PathBuf>("model").unwrap().clone(),
+      games: common::read_games(
+        m.get_one::<PathBuf>("games").unwrap(),
+        Some(*m.get_one::<usize>("count").unwrap()),
+      )?,
+      positions: *m.get_one::<usize>("positions").unwrap(),
+      visits: *m.get_one::<u32>("visits").unwrap(),
+      readouts: *m.get_one::<usize>("readouts").unwrap(),
+      half: m.get_flag("half"),
+      finish_bonus_factor: m.get_one::<f64>("finish-factor").copied(),
+      draw_bonus_factor: m.get_one::<f64>("draw-factor").copied(),
+      length_bonus_scale: m.get_one::<f64>("scale").copied(),
+    }),
     Some(("analyze", m)) => analyze::run(analyze::AnalyzeParams {
       device: m.get_one::<String>("device").unwrap().clone(),
       config: m.get_one::<PathBuf>("config").unwrap().clone(),

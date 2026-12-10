@@ -564,6 +564,12 @@ pub struct Params {
   /// game from the ones that only fill the board. See
   /// [`Search::length_bonus`].
   pub draw_bonus_factor: f64,
+  /// The difference of game length, in typical games of the board, at which
+  /// the length bonus reaches half of its weight: 0.05 is about 11 moves on a
+  /// 30x30 board. In those units the net's error in the moves left has about
+  /// the same size on every board, and so the scale is the same on every board
+  /// too. See [`Search::length_bonus`].
+  pub length_bonus_scale: f64,
   /// How many paths one [`Search::mcgs`] call selects and sends to the net
   /// together, each later one steered away from the earlier ones by a virtual
   /// loss. A virtual loss is a guess about a playout that hasn't come back, so
@@ -602,7 +608,14 @@ impl Params {
     noise_prune_utility_scale: 0.0,
     score_utility_factor: 0.1,
     finish_bonus_factor: 0.04,
-    draw_bonus_factor: 0.03,
+    // Settled draws are pushed harder than decided games, and with a steeper
+    // bonus than play uses. Every move of a settled draw is worth the same, so
+    // finishing one sooner costs nothing, both sides pull the same way, and
+    // the draw gate keeps it out of contested positions; at 200 visits a
+    // weaker bonus barely moves the search at all. Play, which has to win,
+    // keeps the gentler bonus.
+    draw_bonus_factor: 0.075,
+    length_bonus_scale: 0.02,
     // One path at a time, so the search behind every recorded target is
     // exactly the sequential one its playout count stands for. Self-play runs
     // hundreds of games against one evaluator, and it is their number rather
@@ -637,6 +650,7 @@ impl Params {
     score_utility_factor: 0.1,
     finish_bonus_factor: 0.04,
     draw_bonus_factor: 0.03,
+    length_bonus_scale: 0.05,
     // A single game has nothing to share its forward passes with, so it fills
     // them with its own readouts.
     readouts: 8,
@@ -1200,12 +1214,6 @@ impl<N: Float + Sum + Copy> Search<N> {
     N::from(field.moves_count() as f64 / typical).unwrap() + moves_left
   }
 
-  /// The difference of game length, in typical games of the board, at which
-  /// the length bonus reaches half of its weight: about 11 moves on a 30x30
-  /// board. In those units the net's error in the moves left has about the same
-  /// size on every board, and so the scale is the same on every board too.
-  const LENGTH_BONUS_SCALE: f64 = 0.05;
-
   /// What choosing `child` adds to its utility for `parent`'s player in
   /// selection, beside the value: a preference for the lines that end the game
   /// sooner, or later.
@@ -1214,7 +1222,7 @@ impl<N: Float + Sum + Copy> Search<N> {
   /// moves played plus the moves the net expects to be left, averaged over
   /// their subtrees, see [`Node::length`]. The bonus squashes how much shorter
   /// the child's is than the parent's through an atan at
-  /// [`Self::LENGTH_BONUS_SCALE`], and weighs it by
+  /// [`Params::length_bonus_scale`], and weighs it by
   /// - the parent's win/loss value times its magnitude, times
   ///   [`Params::finish_bonus_factor`]: the side that is winning wants to
   ///   finish, the side that is losing to drag the game out, which in a
@@ -1257,7 +1265,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       return N::zero();
     }
     let two_over_pi = N::from(std::f64::consts::FRAC_2_PI).unwrap();
-    let shorter = (parent.length - child.length) / N::from(Self::LENGTH_BONUS_SCALE).unwrap();
+    let shorter = (parent.length - child.length) / N::from(self.params.length_bonus_scale).unwrap();
     weight * two_over_pi * shorter.atan()
   }
 
