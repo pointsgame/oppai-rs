@@ -601,6 +601,7 @@ fn train<R: Rng>(params: TrainParams, device: Device, rng: &mut R, should_stop: 
       batch.captured,
       batch.grounded,
       batch.future,
+      batch.moves_left,
       batch.q_values,
       batch.outcome_weights,
       learning_rate,
@@ -661,6 +662,7 @@ fn validate(learner: &Learner, validation: &Examples, batch_size: usize, zobrist
         batch.captured,
         batch.grounded,
         batch.future,
+        batch.moves_left,
         batch.q_values,
         batch.outcome_weights,
       )

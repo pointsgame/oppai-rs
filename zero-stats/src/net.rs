@@ -5,17 +5,18 @@
 
 use crate::common::{Game, Table, fmt, label, mean, median, percent, quantile};
 use anyhow::{Result, anyhow};
+use burn::tensor::{DeviceConfig, FloatDType};
 use ndarray::{Array1, Array2, Array4, s};
 use oppai_field::player::Player;
 use oppai_zero::{
   field_features::{
     CHANNELS, GLOBAL_FEATURES, GLOBAL_KOMI, GLOBAL_SHORTFALL, HISTORY_CHANNELS, field_features_to_vec, global_to_vec,
   },
+  game_length::typical_game_length,
   mcgs::{draw_phase, settled},
   model::Model,
   tactics::{CAPTURE_CHANNELS, LADDER_CHANNELS, TACTICAL_CHANNELS, Tactics},
 };
-use burn::tensor::{DeviceConfig, FloatDType};
 use oppai_zero_burn::model::{Model as BurnModel, ModelConfig, Predictor};
 use std::{ops::Range, path::PathBuf};
 
@@ -144,6 +145,9 @@ struct Position {
   grounded_now: [Vec<bool>; 2],
   grounded_end: [Vec<bool>; 2],
   ungrounded_now: [Vec<bool>; 2],
+  /// The moves played before the position and the moves left after it.
+  moves_played: usize,
+  moves_left: usize,
 }
 
 /// The inputs for the positions of one game.
@@ -228,7 +232,10 @@ fn batch(game: &Game, from: usize, stride: usize) -> Option<Batch> {
           .collect()
       };
       let grounded_now = [dots(&field, player, true), dots(&field, player.next(), true)];
-      let grounded_end = [dots(&final_field, player, true), dots(&final_field, player.next(), true)];
+      let grounded_end = [
+        dots(&final_field, player, true),
+        dots(&final_field, player.next(), true),
+      ];
       let ungrounded_now = [dots(&field, player, false), dots(&field, player.next(), false)];
       let captured_end = [captured(&final_field, player), captured(&final_field, player.next())];
       let red_outcome = result_x_2.signum() as f64;
@@ -250,6 +257,8 @@ fn batch(game: &Game, from: usize, stride: usize) -> Option<Batch> {
         grounded_now,
         grounded_end,
         ungrounded_now,
+        moves_played: i,
+        moves_left: length - i,
       });
     }
     if i < length {
@@ -281,6 +290,92 @@ struct Calibration {
   played: usize,
   top_played: usize,
   played_nll: Vec<f64>,
+}
+
+/// A prediction of the moves-left output against what happened, in moves.
+struct MovesLeft {
+  predicted: f64,
+  actual: f64,
+  /// [`typical_game_length`] of the board, the unit of the output.
+  typical: f64,
+  moves_played: usize,
+  quarter: usize,
+  drawn: bool,
+}
+
+/// The mean absolute error of predicting for every position the median of the
+/// moves left, as a fraction of a typical game, of the positions with about the
+/// same moves played, as a fraction of a typical game, in bins of `bin`: the
+/// best a predictor reading only the move number and the board size does, fit
+/// on the same positions. A `bin` of infinity gives a single constant.
+fn move_number_mae(rows: &[MovesLeft], bin: f64) -> Option<f64> {
+  let key = |row: &MovesLeft| {
+    if bin.is_finite() {
+      (row.moves_played as f64 / row.typical / bin) as usize
+    } else {
+      0
+    }
+  };
+  let mut bins: std::collections::HashMap<usize, Vec<f64>> = std::collections::HashMap::new();
+  for row in rows {
+    bins.entry(key(row)).or_default().push(row.actual / row.typical);
+  }
+  let medians: std::collections::HashMap<usize, f64> = bins
+    .into_iter()
+    .filter_map(|(k, v)| median(&v).map(|m| (k, m)))
+    .collect();
+  let errors: Vec<f64> = rows
+    .iter()
+    .map(|row| (medians[&key(row)] * row.typical - row.actual).abs())
+    .collect();
+  mean(&errors)
+}
+
+/// Spearman's rank correlation of the predicted and the actual moves left, as
+/// fractions of a typical game, averaged over groups of positions with about
+/// the same moves played, as a fraction of a typical game, in bins of `bin`,
+/// weighted by the size of the group: whether the output tells the positions
+/// that finish sooner from the rest beyond the move number.
+fn within_move_number_rank_correlation(rows: &[MovesLeft], bin: f64) -> Option<f64> {
+  let mut groups: std::collections::HashMap<usize, Vec<(f64, f64)>> = std::collections::HashMap::new();
+  for row in rows {
+    groups
+      .entry((row.moves_played as f64 / row.typical / bin) as usize)
+      .or_default()
+      .push((row.predicted / row.typical, row.actual / row.typical));
+  }
+  let ranks = |values: Vec<f64>| -> Vec<f64> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
+    let mut ranks = vec![0.0; values.len()];
+    let mut i = 0;
+    while i < order.len() {
+      let mut j = i;
+      while j < order.len() && values[order[j]] == values[order[i]] {
+        j += 1;
+      }
+      for &k in &order[i..j] {
+        ranks[k] = (i + j - 1) as f64 / 2.0;
+      }
+      i = j;
+    }
+    ranks
+  };
+  let (mut sum, mut weight) = (0.0, 0.0);
+  for pairs in groups.into_values().filter(|pairs| pairs.len() >= 5) {
+    let a = ranks(pairs.iter().map(|p| p.0).collect());
+    let b = ranks(pairs.iter().map(|p| p.1).collect());
+    let (ma, mb) = (mean(&a)?, mean(&b)?);
+    let cov: f64 = a.iter().zip(&b).map(|(x, y)| (x - ma) * (y - mb)).sum();
+    let va: f64 = a.iter().map(|x| (x - ma).powi(2)).sum();
+    let vb: f64 = b.iter().map(|y| (y - mb).powi(2)).sum();
+    if va > 0.0 && vb > 0.0 {
+      let n = pairs.len() as f64;
+      sum += n * cov / (va * vb).sqrt();
+      weight += n;
+    }
+  }
+  (weight > 0.0).then(|| sum / weight)
 }
 
 #[derive(Default)]
@@ -538,6 +633,20 @@ pub fn run(params: NetParams) -> Result<()> {
       "AUC",
     ],
   );
+  let mut moves_left_table = Table::new(
+    "Moves-left output, in moves: mean error, mean absolute error against predicting from the move number and the board size alone (the per-bin median, fit on these positions) and a constant fraction of a typical game, by quarter of the game and by outcome, and the rank correlation with the moves left among positions of about the same move number for the board size",
+    &[
+      "model",
+      "actual",
+      "bias",
+      "MAE",
+      "move number",
+      "constant",
+      "MAE by quarter",
+      "drawn / decided",
+      "rank corr. same move",
+    ],
+  );
 
   for path in &params.models {
     let model = BurnModel::load(&device, &config, path).map_err(|e| anyhow!("loading {}: {e:?}", path.display()))?;
@@ -555,6 +664,7 @@ pub fn run(params: NetParams) -> Result<()> {
     let mut ablations: Vec<Ablation> = params.blanks.iter().map(|_| Ablation::default()).collect();
     let mut captured_stats = [CapturedStats::default(), CapturedStats::default()];
     let mut grounded_stats = [CapturedStats::default(), CapturedStats::default()];
+    let mut moves_left = Vec::new();
 
     for batch in &batches {
       let (policies, values) = predict(batch.inputs.clone(), batch.global.clone())?;
@@ -562,7 +672,20 @@ pub fn run(params: NetParams) -> Result<()> {
       let ahead = predictor
         .predict_board_ahead(batch.inputs.clone(), batch.global.clone())
         .map_err(|e| anyhow!("prediction failed: {e:?}"))?;
+      let predicted_left = predictor
+        .predict_moves_left(batch.inputs.clone(), batch.global.clone())
+        .map_err(|e| anyhow!("prediction failed: {e:?}"))?;
+      let typical =
+        typical_game_length((batch.inputs.len_of(ndarray::Axis(2)) * batch.inputs.len_of(ndarray::Axis(3))) as f64);
       for (j, position) in batch.positions.iter().enumerate() {
+        moves_left.push(MovesLeft {
+          predicted: predicted_left[j] as f64 * typical,
+          actual: position.moves_left as f64,
+          typical,
+          moves_played: position.moves_played,
+          quarter: position.quarter,
+          drawn: batch.kind == Kind::Draw,
+        });
         for (channel, stats) in captured_stats.iter_mut().enumerate() {
           let p = ahead.slice(s![j, channel, .., ..]);
           for ((&p, &now), &end) in p
@@ -760,6 +883,42 @@ pub fn run(params: NetParams) -> Result<()> {
       ]);
     }
 
+    let errors = |filter: &dyn Fn(&MovesLeft) -> bool| -> Option<f64> {
+      mean(
+        &moves_left
+          .iter()
+          .filter(|row| filter(row))
+          .map(|row| (row.predicted - row.actual).abs())
+          .collect::<Vec<_>>(),
+      )
+    };
+    moves_left_table.row(vec![
+      name.clone(),
+      fmt(mean(&moves_left.iter().map(|row| row.actual).collect::<Vec<_>>()), 1),
+      fmt(
+        mean(
+          &moves_left
+            .iter()
+            .map(|row| row.predicted - row.actual)
+            .collect::<Vec<_>>(),
+        ),
+        1,
+      ),
+      fmt(errors(&|_| true), 1),
+      fmt(move_number_mae(&moves_left, 0.02), 1),
+      fmt(move_number_mae(&moves_left, f64::INFINITY), 1),
+      (0..4)
+        .map(|q| fmt(errors(&|row| row.quarter == q), 1))
+        .collect::<Vec<_>>()
+        .join(" "),
+      format!(
+        "{} / {}",
+        fmt(errors(&|row| row.drawn), 1),
+        fmt(errors(&|row| !row.drawn), 1)
+      ),
+      fmt(within_move_number_rank_correlation(&moves_left, 0.02), 3),
+    ]);
+
     for (blanks, ablation) in params.blanks.iter().zip(&ablations) {
       let n = ablation.positions.max(1) as f64;
       let captures = |(count, before, after): (usize, f64, f64)| {
@@ -797,6 +956,7 @@ pub fn run(params: NetParams) -> Result<()> {
   level_table.print();
   captured_table.print();
   grounded_table.print();
+  moves_left_table.print();
   if !params.blanks.is_empty() {
     ablation_table.print();
   }

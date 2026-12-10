@@ -481,6 +481,13 @@ pub struct ValuePredictions {
   pub score_error: Tensor<2>,
   /// Log-distribution of the terminal score over the score bins.
   pub score: Tensor<2>,
+  /// Predicted moves left until the end of the game, `[batch, 1]`, in
+  /// typical games on the board - [`typical_game_length`] of its area. Games
+  /// are about as long as the board is large, so in these units the target
+  /// has the same scale on every size, and so has its loss.
+  ///
+  /// [`typical_game_length`]: oppai_zero::game_length::typical_game_length
+  pub moves_left: Tensor<2>,
 }
 
 /// Value head output channels of `linear_valuehead`:
@@ -501,6 +508,9 @@ pub struct ValueHead {
   /// Predicts the squared error of the shortest-horizon TD score, i.e. how
   /// uncertain that score is - the score's counterpart of `linear_error`.
   linear_score_error: Linear,
+  /// Predicts the moves left until the end of the game, see
+  /// [`ValuePredictions::moves_left`]. Search does not read it yet.
+  linear_moves_left: Linear,
   // Score belief components
   linear_s2: Linear,
   linear_s2off: Linear,
@@ -567,6 +577,7 @@ impl ValueHead {
       linear_error: LinearConfig::new(config.v2_size, 1).init(device),
       linear_td_score: LinearConfig::new(config.v2_size, TD_VALUES).init(device),
       linear_score_error: LinearConfig::new(config.v2_size, 1).init(device),
+      linear_moves_left: LinearConfig::new(config.v2_size, 1).init(device),
 
       linear_s2: LinearConfig::new(VALUE_POOLED * config.v1_channels, config.sbv2_size).init(device),
       linear_s2off: LinearConfig::new(SCORE_BELIEF_OFFSETS, config.sbv2_size)
@@ -591,6 +602,7 @@ impl ValueHead {
     init_linear(&mut self.linear_error, 1.0, 1.0, bias_scale, 1.0, device);
     init_linear(&mut self.linear_td_score, 1.0, 1.0, bias_scale, 1.0, device);
     init_linear(&mut self.linear_score_error, 1.0, 1.0, bias_scale, 1.0, device);
+    init_linear(&mut self.linear_moves_left, 1.0, 1.0, bias_scale, 1.0, device);
 
     init_linear(&mut self.linear_s2, 1.0, gain, 1.0, gain, device);
     // `linear_s2off` has only a couple of input features, so it borrows `linear_s2`'s fan-in to
@@ -644,7 +656,9 @@ impl ValueHead {
     // Squared softplus keeps the predicted squared error positive, as for the
     // value error above.
     let out_score_error =
-      squared_softplus_with_gradient_floor(self.linear_score_error.forward(outv2), 0.05) * SCORE_ERROR_SCALE;
+      squared_softplus_with_gradient_floor(self.linear_score_error.forward(outv2.clone()), 0.05) * SCORE_ERROR_SCALE;
+    // Softplus keeps the moves left positive.
+    let out_moves_left = softplus(self.linear_moves_left.forward(outv2), 1.0);
 
     ValuePredictions {
       value: out_value,
@@ -652,6 +666,7 @@ impl ValueHead {
       td_score: out_td_score,
       score_error: out_score_error,
       score: self.score_belief(outpooled, komi),
+      moves_left: out_moves_left,
     }
   }
 
@@ -1388,7 +1403,7 @@ fn scale_gradients(model: &Model, grads: GradientsParams, scale: f32) -> Gradien
 
 /// Every term of the training loss, each already weighted and averaged over the
 /// batch, named as they are logged and in that order.
-pub struct Losses(pub [(&'static str, Tensor<1>); 18]);
+pub struct Losses(pub [(&'static str, Tensor<1>); 19]);
 
 impl Losses {
   /// The terms as numbers, reading them back from the device.
@@ -1449,6 +1464,29 @@ impl Predictor {
     )?)
   }
 
+  /// What the value head predicts for the moves left until the end of the
+  /// game, `[batch]`, as a fraction of a typical game on the board, see
+  /// [`ValuePredictions::moves_left`]. Search does not read it yet; it is
+  /// there to check what the head has learned.
+  pub fn predict_moves_left(&self, inputs: Array4<f32>, global: Array2<f32>) -> Result<Array1<f32>, ModelError> {
+    let (batch, channels, height, width) = inputs.dim();
+    let dtype = self.model.input_dtype();
+    let inputs = Tensor::<4>::from_data(
+      TensorData::new(into_data_vec(inputs), [batch, channels, height, width]),
+      &self.device,
+    )
+    .cast(dtype);
+    let global = Tensor::<2>::from_data(
+      TensorData::new(into_data_vec(global), [batch, GLOBAL_FEATURES]),
+      &self.device,
+    )
+    .cast(dtype);
+    let (_, value, _) = self.model.forward(inputs, global);
+    Ok(Array1::from_vec(
+      value.moves_left.cast(FloatDType::F32).into_data().try_into_vec()?,
+    ))
+  }
+
   /// The loss terms of a batch for the model as it is, with the convolutions
   /// computing in `compute_dtype` (see
   /// [`Model::with_compute_dtype`]).
@@ -1467,6 +1505,7 @@ impl Predictor {
     captured: Array4<f32>,
     grounded: Array4<f32>,
     future: Array4<f32>,
+    moves_left: Array1<f32>,
     q_values: Array4<f32>,
     outcome_weights: Array1<f32>,
   ) -> Losses {
@@ -1517,6 +1556,7 @@ impl Predictor {
       TensorData::new(into_data_vec(q_values), [batch, 3, height, width]),
       &self.device,
     );
+    let moves_left: Tensor<2> = Tensor::from_data(TensorData::new(into_data_vec(moves_left), [batch, 1]), &self.device);
     // 0 for the side positions, which have none of the targets only the end of
     // the game gives, see `Batch::outcome_weights`.
     let outcome_weights: Tensor<2> = Tensor::from_data(
@@ -1545,6 +1585,7 @@ impl Predictor {
       td_score: out_td_scores,
       score_error: out_score_error,
       score: out_scores,
+      moves_left: out_moves_left,
     } = out_value;
     let out_policies = log_softmax(
       out_policy_logits.clone().slice(s![.., 0..1, .., ..]).reshape([0, -1]),
@@ -1673,6 +1714,18 @@ impl Predictor {
       * 0.00002
       / batch;
 
+    // The moves left until the end of the game, in typical games. Huber with a
+    // threshold of half a typical game, so that the long games of a board -
+    // and the positions early in them - do not dominate the gradient, as for
+    // the TD scores. A side position has no game played out from it, and so
+    // no moves left to learn.
+    let moves_left_loss = (HuberLossConfig::new(0.5)
+      .init()
+      .forward_no_reduction(out_moves_left, moves_left)
+      * outcome_weights.clone())
+    .sum()
+      / batch;
+
     let policies_loss = -(out_policies * policies.clone()).sum() / batch;
     // Both optimistic policies learn the very same target as the policy above,
     // only from the positions that turned out better than the net expected. Such
@@ -1729,9 +1782,8 @@ impl Predictor {
     // like KataGo's ownership loss.
     let board_bce = |logits: Tensor<4>, targets: Tensor<4>| {
       let bce = logits.clone().clamp_min(0.0) - logits.clone() * targets + (-logits.abs()).exp().log1p();
-      ((bce * mask.clone()).sum_dim(2).sum_dim(3) / mask_sum_hw.clone()
-        * outcome_weights.clone().reshape([0, 1, 1, 1]))
-      .sum()
+      ((bce * mask.clone()).sum_dim(2).sum_dim(3) / mask_sum_hw.clone() * outcome_weights.clone().reshape([0, 1, 1, 1]))
+        .sum()
         / batch
     };
     let captured_loss = board_bce(out_captured_logits, captured) * 1.5;
@@ -1796,6 +1848,7 @@ impl Predictor {
       ("value error", value_error_loss),
       ("td score", td_scores_loss),
       ("score error", score_error_loss),
+      ("moves left", moves_left_loss),
       ("policy", policies_loss),
       ("opponent policy", opponent_policies_loss),
       ("soft policy", soft_policies_loss),
@@ -1830,6 +1883,7 @@ impl Learner {
     captured: Array4<f32>,
     grounded: Array4<f32>,
     future: Array4<f32>,
+    moves_left: Array1<f32>,
     q_values: Array4<f32>,
     outcome_weights: Array1<f32>,
   ) -> Losses {
@@ -1846,6 +1900,7 @@ impl Learner {
       captured,
       grounded,
       future,
+      moves_left,
       q_values,
       outcome_weights,
     )
@@ -1868,6 +1923,7 @@ impl OppaiTrainableModel<f32> for Learner {
     captured: Array4<f32>,
     grounded: Array4<f32>,
     future: Array4<f32>,
+    moves_left: Array1<f32>,
     q_values: Array4<f32>,
     outcome_weights: Array1<f32>,
     learning_rate: f64,
@@ -1884,6 +1940,7 @@ impl OppaiTrainableModel<f32> for Learner {
       captured,
       grounded,
       future,
+      moves_left,
       q_values,
       outcome_weights,
     );
@@ -2630,6 +2687,7 @@ mod tests {
         let captured = Array4::from_elem((1, 2, 4, 8), 1.0);
         let grounded = Array4::from_elem((1, 2, 4, 8), 0.5);
         let future = Array4::from_elem((1, FUTURE_POSITIONS, 4, 8), 0.5);
+        let moves_left = array![0.7];
         // One explored move with a recorded q value, q score and search
         // weight; every other cell keeps zero weight and stays out of the q
         // losses.
@@ -2653,6 +2711,7 @@ mod tests {
             captured,
             grounded,
             future,
+            moves_left,
             q_values,
             array![1.0],
             0.01,
@@ -2701,13 +2760,14 @@ mod tests {
       Array4::from_elem((1, 2, 4, 8), 0.0),
       Array4::from_elem((1, 2, 4, 8), 0.0),
       Array4::from_elem((1, FUTURE_POSITIONS, 4, 8), -1.0),
+      array![0.7],
       q_values,
       array![1.0],
     );
     let losses = |learner: &Learner| {
       let b = batch.clone();
       learner
-        .losses(b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12)
+        .losses(b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12, b.13)
         .values()
     };
 
@@ -2718,7 +2778,9 @@ mod tests {
     assert!(!valid.device.is_autodiff());
     let b = batch.clone();
     let valid_losses = valid
-      .losses(None, b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12)
+      .losses(
+        None, b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12, b.13,
+      )
       .values();
     for (&(name, training), &(_, validation)) in before.iter().zip(&valid_losses) {
       assert!(
@@ -2727,15 +2789,17 @@ mod tests {
       );
     }
     let names = before.iter().map(|&(name, _)| name).collect::<Vec<_>>();
-    assert_eq!(names.len(), 18);
-    assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), 18);
+    assert_eq!(names.len(), 19);
+    assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), 19);
     assert_eq!(&names[..2], &["value", "td value"]);
     assert!(before.iter().all(|&(_, loss)| loss.is_finite()));
 
     for _ in 0..4 {
       let b = batch.clone();
       learner = learner
-        .train(b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12, 0.01)
+        .train(
+          b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12, b.13, 0.01,
+        )
         .unwrap();
     }
     let total = |losses: &[(&str, f32)]| losses.iter().map(|&(_, loss)| loss).sum::<f32>();
@@ -2744,9 +2808,9 @@ mod tests {
 
   // A side position has no game played out from it, so the targets of the
   // game's end - the final score, the TD scores, the captured cells, the
-  // grounded dots, the future positions and the policy of the won games - are
-  // left out of its losses, whatever they hold, while the targets of its own
-  // search still count.
+  // grounded dots, the future positions, the moves left and the policy of the
+  // won games - are left out of its losses, whatever they hold, while the
+  // targets of its own search still count.
   #[cfg(feature = "flex")]
   #[test]
   fn side_positions_have_no_outcome_losses() {
@@ -2770,6 +2834,7 @@ mod tests {
           Array4::from_elem((1, 2, 4, 8), 1.0),
           Array4::from_elem((1, 2, 4, 8), 1.0),
           Array4::from_elem((1, FUTURE_POSITIONS, 4, 8), 1.0),
+          array![2.5],
           Array4::from_elem((1, 3, 4, 8), 0.0),
           array![outcome_weight],
         )
@@ -2784,6 +2849,7 @@ mod tests {
       "captured",
       "grounded",
       "future position",
+      "moves left",
     ];
     let played_out = losses(1.0);
     let side = losses(0.0);
@@ -2847,6 +2913,7 @@ mod tests {
         Array4::from_shape_fn((2, FUTURE_POSITIONS, 4, 8), |(b, _, y, x)| {
           [-1.0, 0.0, 1.0][(b + y + x) % 3]
         }),
+        array![0.4, 1.3],
         Array4::from_elem((2, 3, 4, 8), 0.0),
         array![1.0, 1.0],
       )

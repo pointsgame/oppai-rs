@@ -289,6 +289,43 @@ fn batch_grounded_is_the_final_grounded_dots() {
   }
 }
 
+// The moves left target is the moves from the row's position to the end of
+// the game, in typical games on the board.
+#[test]
+fn batch_moves_left_count_to_the_end() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+  let field = construct_field(
+    &mut rng,
+    "
+    .......
+    .A...B.
+    ...a...
+    .C.b.D.
+    ...c...
+    ...d.E.
+    ...e...
+    ",
+  );
+  let (width, height) = (field.width(), field.height());
+  let moves = field.moves_count();
+  let mut examples = Examples::default();
+  let visits = (0..moves)
+    .map(|_| Visits(Vec::new(), 1.0, 0.0, 0.0, 0.0, Vec::new()))
+    .collect();
+  examples.add(0, visits, &field, false, false, &mut rng);
+
+  let zobrist = Arc::new(Zobrist::new(length(width, height) * 3, &mut rng));
+  let rows = examples.len();
+  let batch = examples.batches::<f64>(zobrist, rows).next().unwrap();
+  assert_eq!(batch.moves_left.dim(), rows);
+  let typical = typical_game_length(f64::from(width * height));
+  for (row, example) in examples.examples.iter().enumerate() {
+    let expected = (moves - example.position) as f64 / typical;
+    assert!((batch.moves_left[row] - expected).abs() < 1e-12, "row {row}");
+    assert_eq!(batch.outcome_weights[row], 1.0);
+  }
+}
+
 // The longer TD horizons are fractions of a typical game, the shortest a fixed
 // number of turns, and they stay ordered longest first however small the
 // board.
@@ -629,6 +666,7 @@ fn side_positions_learn_from_their_own_search() {
   assert!(batch.captured.index_axis(Axis(0), row).iter().all(|&v| v == 0.0));
   assert!(batch.grounded.index_axis(Axis(0), row).iter().all(|&v| v == 0.0));
   assert!(batch.future.index_axis(Axis(0), row).iter().all(|&v| v == 0.0));
+  assert_eq!(batch.moves_left[row], 0.0);
   assert_eq!(batch.opponent_policies.index_axis(Axis(0), row).sum(), 0.0);
   assert!((batch.policies.index_axis(Axis(0), row).sum() - 1.0).abs() < 1e-12);
   assert!(

@@ -111,6 +111,7 @@ pub fn run(params: HoldoutParams) -> Result<()> {
           batch.captured,
           batch.grounded,
           batch.future,
+          batch.moves_left,
           batch.q_values,
           batch.outcome_weights,
         )

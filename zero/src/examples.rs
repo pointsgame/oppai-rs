@@ -99,6 +99,11 @@ pub struct Batch<N> {
   /// for a dot of the opponent, 0 for no dot. A future position past the end
   /// of the game is the game's final position.
   pub future: Array4<N>,
+  /// The moves left until the end of the game, in typical games on the board -
+  /// [`typical_game_length`] of its area - so that the target has the same
+  /// scale on every size. A side position has none: 0, under a zero
+  /// [`Self::outcome_weights`].
+  pub moves_left: Array1<N>,
   /// Per-move q targets, 3 channels: the value the search settled on for each
   /// explored child of the position, the score it settled on in points, then
   /// the search weight behind them. Cells the search never explored - and
@@ -106,8 +111,8 @@ pub struct Batch<N> {
   /// zero weight, which masks them out of the loss.
   pub q_values: Array4<N>,
   /// The weight of the targets only the end of the game gives - the final
-  /// score, the TD scores, the captured cells, the grounded dots and the
-  /// future positions: 1 for
+  /// score, the TD scores, the captured cells, the grounded dots, the future
+  /// positions and the moves left: 1 for
   /// a position of a game
   /// played out, 0 for a side position, which has none, see
   /// [`ExampleGame::played_out`].
@@ -547,6 +552,7 @@ impl Examples {
     let mut captured = Vec::<N>::with_capacity(range.len() * 2 * height as usize * width as usize);
     let mut grounded = Vec::<N>::with_capacity(range.len() * 2 * height as usize * width as usize);
     let mut future = Vec::<N>::with_capacity(range.len() * FUTURE_POSITIONS * height as usize * width as usize);
+    let mut moves_left = Vec::<N>::with_capacity(range.len());
     let mut q_values = Vec::<N>::with_capacity(range.len() * 3 * height as usize * width as usize);
     let mut outcome_weights = Vec::<N>::with_capacity(range.len());
     for example in self.examples.get(range.clone()).unwrap() {
@@ -623,6 +629,7 @@ impl Examples {
         captured.extend(iter::repeat_n(N::zero(), 2 * (width * height) as usize));
         grounded.extend(iter::repeat_n(N::zero(), 2 * (width * height) as usize));
         future.extend(iter::repeat_n(N::zero(), FUTURE_POSITIONS * (width * height) as usize));
+        moves_left.push(N::zero());
         outcome_weights.push(N::zero());
         continue;
       }
@@ -661,6 +668,8 @@ impl Examples {
       );
       captured_features_to_vec(&field, player, width, height, example.rotation, &mut captured);
       grounded_features_to_vec(&field, player, width, height, example.rotation, &mut grounded);
+      let typical = typical_game_length(f64::from(game.width * game.height));
+      moves_left.push(N::from((game.moves.len() - example.position) as f64 / typical).unwrap());
       outcome_weights.push(N::one());
     }
     Batch {
@@ -695,6 +704,7 @@ impl Examples {
       future: Array::from(future)
         .into_shape_with_order((range.len(), FUTURE_POSITIONS, height as usize, width as usize))
         .unwrap(),
+      moves_left: Array::from(moves_left),
       q_values: Array::from(q_values)
         .into_shape_with_order((range.len(), 3, height as usize, width as usize))
         .unwrap(),
