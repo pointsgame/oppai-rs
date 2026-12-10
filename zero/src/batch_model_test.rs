@@ -28,7 +28,7 @@ fn batches_across_games_and_pads_sizes() {
     Ok::<_, ()>((policies, values))
   };
 
-  let (handle, requests) = batch_model::<f64>(true);
+  let (handle, requests) = batch_model::<f64>(true, false);
 
   let game = |n: usize, h: usize, w: usize, optimism: f64| {
     let model = handle.clone();
@@ -85,7 +85,7 @@ fn finished_games_are_not_waited_for() {
     Ok::<_, ()>((policies, values))
   };
 
-  let (handle, messages) = batch_model::<f64>(true);
+  let (handle, messages) = batch_model::<f64>(true, false);
 
   let game = |predictions: usize| {
     let model = handle.clone();
@@ -117,7 +117,7 @@ fn finished_games_are_not_waited_for() {
 
 #[test]
 fn predict_fails_when_evaluator_is_gone() {
-  let (handle, requests) = batch_model::<f64>(true);
+  let (handle, requests) = batch_model::<f64>(true, false);
   drop(requests);
 
   let model = handle;
@@ -143,7 +143,7 @@ fn a_batch_dispatches_before_every_game_has_submitted() {
     ))
   };
 
-  let (handle, messages) = batch_model::<f64>(true);
+  let (handle, messages) = batch_model::<f64>(true, false);
   let game = || {
     let model = handle.clone();
     async move {
@@ -177,7 +177,7 @@ fn a_target_above_the_game_count_still_dispatches() {
     ))
   };
 
-  let (handle, messages) = batch_model::<f64>(true);
+  let (handle, messages) = batch_model::<f64>(true, false);
   let game = || {
     let model = handle.clone();
     async move {
@@ -251,7 +251,7 @@ fn passes_overlap_up_to_the_limit() {
 
   let model = GatedModel::default();
 
-  let (handle, messages) = batch_model::<f64>(true);
+  let (handle, messages) = batch_model::<f64>(true, false);
   let game = || {
     let model = handle.clone();
     async move {
@@ -314,7 +314,7 @@ fn a_clone_source_is_not_counted_as_a_game() {
     ))
   };
 
-  let (handle, messages) = batch_model::<f64>(true);
+  let (handle, messages) = batch_model::<f64>(true, false);
   // Two "threads", one game each.
   let sources = [handle.source(), handle.source()];
   drop(handle);
@@ -379,7 +379,7 @@ fn a_dispatch_of_different_sizes_is_cut_into_passes() {
     Ok::<_, ()>((policies, Array2::from_elem((batch, 2), 0.5)))
   };
 
-  let (handle, messages) = batch_model::<f64>(true);
+  let (handle, messages) = batch_model::<f64>(true, false);
   let game = |h: usize, w: usize| {
     let model = handle.clone();
     async move {

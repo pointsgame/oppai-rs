@@ -657,8 +657,7 @@ impl ValueHead {
     // value error above.
     let out_score_error =
       squared_softplus_with_gradient_floor(self.linear_score_error.forward(outv2.clone()), 0.05) * SCORE_ERROR_SCALE;
-    // Softplus keeps the moves left positive.
-    let out_moves_left = softplus(self.linear_moves_left.forward(outv2), 1.0);
+    let out_moves_left = self.moves_left(outv2);
 
     ValuePredictions {
       value: out_value,
@@ -703,16 +702,17 @@ impl ValueHead {
   /// short-term squared value error, the longest-horizon TD score (the head
   /// whose target converges to the final score), and the probability of a
   /// draw under the `[batch, 1]` komi in points - the score belief's bin of a
-  /// lead of exactly 0. The output projections run on slices of their
-  /// weights, so the TD value distributions and the shorter score horizons -
-  /// auxiliary training targets all - are never computed.
+  /// lead of exactly 0 - and the moves left, see
+  /// [`ValuePredictions::moves_left`]. The output projections run on slices of
+  /// their weights, so the TD value distributions and the shorter score
+  /// horizons - auxiliary training targets all - are never computed.
   pub fn forward_inference(
     &self,
     inputs: Tensor<4>,
     mask: Tensor<4>,
     mask_sum_hw: Tensor<4>,
     komi: Tensor<2>,
-  ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>) {
+  ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>) {
     let outv1 = conv_forward(&self.conv1, inputs);
     let outv1 = self.bias1.forward(outv1, mask.clone());
     let outv1 = mish(outv1);
@@ -732,6 +732,7 @@ impl ValueHead {
         .map(|bias| bias.val().slice(s![0..2])),
     );
     let out_value_error = self.value_error(outv2.clone());
+    let out_moves_left = self.moves_left(outv2.clone());
     // The TD score is a single small layer on features this path computes
     // anyway. The longest horizon comes first, see `td_lookaheads`.
     let out_td_score = linear(
@@ -750,7 +751,14 @@ impl ValueHead {
       .score_belief(outpooled, komi)
       .slice(s![.., center..center + 1])
       .exp();
-    (out_value, out_value_error, out_td_score, out_draw)
+    (out_value, out_value_error, out_td_score, out_draw, out_moves_left)
+  }
+
+  /// Predicted moves left, see [`ValuePredictions::moves_left`], from the
+  /// second value layer; shared by both forward paths like
+  /// [`Self::value_error`]. Softplus keeps it positive.
+  fn moves_left(&self, outv2: Tensor<2>) -> Tensor<2> {
+    softplus(self.linear_moves_left.forward(outv2), 1.0)
   }
 
   /// Predicted squared short-term value error, from the second value layer.
@@ -1073,14 +1081,15 @@ impl Model {
     &self,
     spatial: Tensor<4>,
     global: Tensor<2>,
-  ) -> (Tensor<4>, Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>) {
+  ) -> (Tensor<4>, Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>) {
     let komi = global.clone().slice(s![.., GLOBAL_KOMI..GLOBAL_KOMI + 1]);
     let (x, mask, mask_sum_hw) = self.trunk(spatial, global);
     let policy = self
       .policy_head
       .forward_inference(x.clone(), mask.clone(), mask_sum_hw.clone());
-    let (value, value_error, td_score, draw) = self.value_head.forward_inference(x, mask, mask_sum_hw, komi);
-    (policy, value, value_error, td_score, draw)
+    let (value, value_error, td_score, draw, moves_left) =
+      self.value_head.forward_inference(x, mask, mask_sum_hw, komi);
+    (policy, value, value_error, td_score, draw, moves_left)
   }
 
   /// The float type the network takes its inputs in.
@@ -1202,6 +1211,10 @@ fn into_data_vec<A: Clone, D: Dimension>(array: Array<A, D>) -> Vec<A> {
 impl OppaiModel<f32> for Predictor {
   type E = ModelError;
 
+  fn predicts_moves_left(&self) -> bool {
+    true
+  }
+
   async fn predict(
     &self,
     inputs: Array4<f32>,
@@ -1226,13 +1239,15 @@ impl OppaiModel<f32> for Predictor {
     .cast(dtype);
     let optimism = Tensor::<3>::from_data(TensorData::new(into_data_vec(optimism), [batch, 1, 1]), &self.device)
       .cast(FloatDType::F32);
-    let (policy_logits, value_logits, value_error, td_score, draw) = self.model.forward_inference(inputs, global);
-    let (policy_logits, value_logits, value_error, td_score, draw) = (
+    let (policy_logits, value_logits, value_error, td_score, draw, moves_left) =
+      self.model.forward_inference(inputs, global);
+    let (policy_logits, value_logits, value_error, td_score, draw, moves_left) = (
       policy_logits.cast(FloatDType::F32),
       value_logits.cast(FloatDType::F32),
       value_error.cast(FloatDType::F32),
       td_score.cast(FloatDType::F32),
       draw.cast(FloatDType::F32),
+      moves_left.cast(FloatDType::F32),
     );
     let policy_logits = interpolate_policy(policy_logits, optimism);
     let policies = softmax(policy_logits.reshape([0, -1]), 1);
@@ -1241,8 +1256,11 @@ impl OppaiModel<f32> for Predictor {
     // longest-horizon TD score, the head whose target converges to the final
     // score; the search averages it over each subtree into the per-move q
     // score targets. The probability of a draw tells the search which
-    // positions are settled draws.
-    let values = Tensor::cat(vec![softmax(value_logits, 1), value_error.sqrt(), td_score, draw], 1);
+    // positions are settled draws, and the moves left how soon a line ends.
+    let values = Tensor::cat(
+      vec![softmax(value_logits, 1), value_error.sqrt(), td_score, draw, moves_left],
+      1,
+    );
     // Both are read back in one transaction: a separate read for each would
     // wait on the device twice.
     let [policies, values]: [TensorData; 2] = Transaction::default()
@@ -1260,6 +1278,10 @@ impl OppaiModel<f32> for Predictor {
 
 impl OppaiModel<f32> for Learner {
   type E = ModelError;
+
+  fn predicts_moves_left(&self) -> bool {
+    true
+  }
 
   async fn predict(
     &self,
@@ -2248,7 +2270,7 @@ mod tests {
       .into_data()
       .try_to_vec::<f32>()
       .unwrap();
-    let (.., draw) = model.forward_inference(inputs, global);
+    let (.., draw, _) = model.forward_inference(inputs, global);
     let draw = draw.into_data().try_to_vec::<f32>().unwrap();
     assert_eq!(draw.len(), 3);
     for (draw, expected) in draw.iter().zip(&expected) {
@@ -2529,12 +2551,22 @@ mod tests {
         .unwrap();
         // Win and loss probabilities, the predicted short-term error as a
         // standard deviation, which the search turns into a playout weight,
-        // the predicted score in points, and the probability of a draw.
+        // the predicted score in points, the probability of a draw, and the
+        // moves left, which inference computes exactly as training does.
         assert_eq!(values.dim(), (1, VALUE_COLUMNS));
         assert!((values[(0, 0)] + values[(0, 1)] - 1.0).abs() < 1e-4);
         assert!(values[(0, 2)] >= 0.0 && values[(0, 2)].is_finite());
         assert!(values[(0, 3)].is_finite());
         assert!((0.0..=1.0).contains(&values[(0, 4)]));
+        assert!(predictor.predicts_moves_left());
+        let moves_left = predictor
+          .predict_moves_left(
+            Array4::from_elem((1, CHANNELS, 4, 8), 1.0),
+            array![[0.2, 1.0, 0.0, 0.3, 0.1]],
+          )
+          .unwrap();
+        assert!(values[(0, 5)] > 0.0);
+        assert!((values[(0, 5)] - moves_left[0]).abs() < 1e-4);
 
         // The same position three times, each row asking for its own optimism:
         // a batch is what the search actually submits, and every row of it has

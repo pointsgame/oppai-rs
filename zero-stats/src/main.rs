@@ -7,6 +7,7 @@ mod analyze;
 mod chains;
 mod common;
 mod dead;
+mod finishout;
 mod games;
 mod holdout;
 mod horizons;
@@ -52,6 +53,28 @@ fn cli() -> Command {
             .long("by-size")
             .help("Also split each file by board size")
             .action(ArgAction::SetTrue),
+        ),
+    )
+    .subcommand(
+      Command::new("finishout")
+        .about("Compares two sets of games played out from the same positions (play --start-games), paired by position")
+        .arg(
+          Arg::new("original")
+            .help("The games the starting positions were taken from")
+            .required(true)
+            .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+          Arg::new("a")
+            .help("The games played out by the first variant")
+            .required(true)
+            .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+          Arg::new("b")
+            .help("The games played out by the second variant")
+            .required(true)
+            .value_parser(value_parser!(PathBuf)),
         ),
     )
     .subcommand(
@@ -323,6 +346,11 @@ fn main() -> Result<()> {
       &paths(m, "files"),
       m.get_one::<usize>("count").copied(),
       m.get_flag("by-size"),
+    ),
+    Some(("finishout", m)) => finishout::run(
+      m.get_one::<PathBuf>("original").unwrap(),
+      m.get_one::<PathBuf>("a").unwrap(),
+      m.get_one::<PathBuf>("b").unwrap(),
     ),
     Some(("chains", m)) => chains::run(&paths(m, "files"), m.get_one::<usize>("count").copied()),
     Some(("horizons", m)) => horizons::run(horizons::HorizonsParams {

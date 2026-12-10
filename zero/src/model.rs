@@ -3,7 +3,7 @@ use ndarray::{Array, Array1, Array2, Array3, Array4, Axis};
 use num_traits::Float;
 
 /// The number of value columns [`Model::predict`] returns.
-pub const VALUE_COLUMNS: usize = 5;
+pub const VALUE_COLUMNS: usize = 6;
 
 #[allow(async_fn_in_trait)]
 pub trait Model<N: Float> {
@@ -19,6 +19,16 @@ pub trait Model<N: Float> {
     true
   }
 
+  /// Whether the sixth value column holds a real prediction of the moves left.
+  ///
+  /// No constant there is neutral: the search compares the game lengths it
+  /// implies along lines of different depth, so a model without that head
+  /// says so here, and the search leaves the lengths out. Off unless a model
+  /// opts in.
+  fn predicts_moves_left(&self) -> bool {
+    false
+  }
+
   /// Returns the policies and the values for a batch of positions. The values
   /// have [`VALUE_COLUMNS`] columns: the win and loss probabilities, the
   /// predicted short-term error (standard deviation) of the value - how
@@ -31,7 +41,10 @@ pub trait Model<N: Float> {
   /// the search's score estimates, and with them the per-move q score targets,
   /// which only a model that does estimate scores ever trains on, just stay
   /// at zero. The fifth at 0 is neutral too: the search then never takes a
-  /// position for a settled draw.
+  /// position for a settled draw. The sixth is the moves left until the end of
+  /// the game, in typical games of the board - see
+  /// [`crate::game_length::typical_game_length`] - and only read when
+  /// [`Model::predicts_moves_left`] says so.
   ///
   /// `optimism` carries one weight per position, in `[0, 1]`: how far that
   /// position's policy is moved from the trained one towards the optimistic
@@ -122,6 +135,13 @@ impl<N: Float, A: Model<N>, B: Model<N>> Model<N> for Either<A, B> {
     match self {
       Either::Left(a) => a.predicts_uncertainty(),
       Either::Right(b) => b.predicts_uncertainty(),
+    }
+  }
+
+  fn predicts_moves_left(&self) -> bool {
+    match self {
+      Either::Left(a) => a.predicts_moves_left(),
+      Either::Right(b) => b.predicts_moves_left(),
     }
   }
 

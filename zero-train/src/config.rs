@@ -30,6 +30,14 @@ pub struct PlayParams {
   pub pass_overhead: f64,
   pub in_flight_passes: usize,
   pub readouts: usize,
+  /// Games to take the starting positions from instead of playing openings:
+  /// each decided one is played out anew from its first position the eventual
+  /// winner's search valued at [`Self::start_value`] or more.
+  pub start_games: Option<PathBuf>,
+  pub start_value: f64,
+  /// Whether [`Self::start_games`] plays drawn games out too, from their first
+  /// level position past the opening.
+  pub start_draws: bool,
 }
 
 pub struct TrainParams {
@@ -421,6 +429,34 @@ pub fn cli_parse() -> (Config, Action) {
         .num_args(1)
         .value_parser(value_parser!(usize))
         .default_value("1"),
+    )
+    .arg(
+      Arg::new("start-games")
+        .long("start-games")
+        .help(
+          "Play out decided positions of these games instead of new games: each decided game is played out \
+           anew, once, from its first position the eventual winner's recorded search valued at --start-value \
+           or more. --count caps how many; sizes and komis come from the games",
+        )
+        .num_args(1)
+        .value_parser(value_parser!(PathBuf)),
+    )
+    .arg(
+      Arg::new("start-value")
+        .long("start-value")
+        .help("The eventual winner's search value a position of --start-games starts from")
+        .num_args(1)
+        .value_parser(value_parser!(f64))
+        .default_value("0.9"),
+    )
+    .arg(
+      Arg::new("start-draws")
+        .long("start-draws")
+        .help(
+          "Play drawn games of --start-games out too, from their first position with the board level that is \
+           far enough into the game for the search to take a draw for settled",
+        )
+        .action(clap::ArgAction::SetTrue),
     );
   let train = Command::new("train")
     .about("Train the neural network")
@@ -804,6 +840,9 @@ pub fn cli_parse() -> (Config, Action) {
       let pass_overhead = matches.get_one("pass-overhead").copied().unwrap();
       let in_flight_passes = matches.get_one("in-flight-passes").copied().unwrap();
       let readouts = matches.get_one("readouts").copied().unwrap();
+      let start_games = matches.get_one("start-games").cloned();
+      let start_value = matches.get_one("start-value").copied().unwrap();
+      let start_draws = matches.get_flag("start-draws");
       Action::Play(PlayParams {
         width,
         height,
@@ -819,6 +858,9 @@ pub fn cli_parse() -> (Config, Action) {
         pass_overhead,
         in_flight_passes,
         readouts,
+        start_games,
+        start_value,
+        start_draws,
       })
     }
     Some(("train", matches)) => {

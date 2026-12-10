@@ -26,7 +26,7 @@ use oppai_zero::{
   episode::{SidePosition, Visits, episode, fork, play_out},
   examples::{Examples, is_validation_game},
   field_features::{CHANNELS, GLOBAL_FEATURES},
-  mcgs::{Params, Search},
+  mcgs::{Params, Search, draw_phase},
   model::{Model, TrainableModel},
   pit,
   random_model::RandomModel,
@@ -184,6 +184,88 @@ fn sample_komi_x_2<R: Rng>(komis_x_2: &[i32], opening_moves: usize, rng: &mut R)
   allowed().nth(rng.random_range(0..allowed().count())).unwrap()
 }
 
+/// A position to play a game out from, see [`PlayParams::start_games`].
+#[derive(Clone)]
+struct Start {
+  field: Field,
+  /// The player to move.
+  player: Player,
+  /// Twice the komi, in favour of Red, as games record it.
+  komi_x_2: i32,
+}
+
+/// The starting positions of `--start-games`: of every decided game, the
+/// position its eventual winner's recorded search first valued at
+/// `start_value` or more, if any; and with `draws`, of every drawn game the
+/// first level position past the opening, where the search takes a draw for
+/// settled if the net does, see [`draw_phase`].
+fn read_starts<R: Rng>(path: &Path, start_value: f64, draws: bool, rng: &mut R) -> Result<Vec<Start>> {
+  let mut starts = Vec::new();
+  for node in read_games(path)? {
+    let node = node?;
+    let Some(game) = from_sgf::<Field, _>(&node, rng) else {
+      continue;
+    };
+    let komi_x_2 = node
+      .properties
+      .iter()
+      .find_map(|prop| match prop {
+        Prop::Unknown(name, values) if name == "KM" => values
+          .first()
+          .and_then(|value| value.parse::<f32>().ok())
+          .map(|value| (value * 2.0).round() as i32),
+        _ => None,
+      })
+      .unwrap_or(0);
+    let result_x_2 = game.score(Player::Red) * 2 + komi_x_2;
+    if result_x_2 == 0 {
+      if !draws {
+        continue;
+      }
+      let moves: Vec<_> = game.colored_moves().collect();
+      let mut field = Field::new(game.width(), game.height(), game.zobrist_arc());
+      for &(pos, player) in &moves {
+        if draw_phase(&field) >= 1.0 && field.score(Player::Red) * 2 + komi_x_2 == 0 {
+          starts.push(Start {
+            field,
+            player,
+            komi_x_2,
+          });
+          break;
+        }
+        assert!(field.put_point(pos, player));
+        field.update_grounded();
+      }
+      continue;
+    }
+    let winner = if result_x_2 > 0 { Player::Red } else { Player::Black };
+    let moves: Vec<_> = game.colored_moves().collect();
+    let visits = sgf_to_visits(&node, game.stride);
+    let Some(initial) = moves.len().checked_sub(visits.len()) else {
+      continue;
+    };
+    // The recorded value is the mover's.
+    let Some(start) = visits.iter().zip(&moves[initial..]).position(|(visits, &(_, player))| {
+      let value = if player == winner { visits.3 } else { -visits.3 };
+      value >= start_value
+    }) else {
+      continue;
+    };
+    let start = initial + start;
+    let mut field = Field::new(game.width(), game.height(), game.zobrist_arc());
+    for &(pos, player) in &moves[..start] {
+      assert!(field.put_point(pos, player));
+      field.update_grounded();
+    }
+    starts.push(Start {
+      field,
+      player: moves[start].1,
+      komi_x_2,
+    });
+  }
+  Ok(starts)
+}
+
 /// Plays games claimed from the shared `next_game` ticket, up to `parallel` of
 /// them concurrently, creating a fresh model per game with `new_model`.
 ///
@@ -204,6 +286,7 @@ async fn play_games<N, M, MF, R>(
   rng: &mut R,
   should_stop: &AtomicBool,
   file: &Mutex<File>,
+  starts: &[Start],
 ) -> Result<()>
 where
   N: Float + Sum + SampleUniform + Display + Debug,
@@ -227,18 +310,33 @@ where
     // games left would have to be decremented with `fetch_sub`, and that wraps: the
     // thread that took the last game would leave `usize::MAX` behind and every
     // later claim would succeed. Counting up cannot wrap into a valid ticket.
-    if next_game.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= params.count {
+    let ticket = next_game.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if ticket >= params.count {
       return None;
     }
-    Some(())
+    Some(ticket)
   })
-  .map(|()| {
+  .map(|ticket| {
     let mut rng = SmallRng::from_seed(rng.random());
     let model = new_model();
+    let start = starts.get(ticket).cloned();
     let (width, height) = sample_size(&params.width, &params.height, params.max_size_diff, &mut rng);
     let op = opening(width, height, &mut rng);
     let komi_x_2 = sample_komi_x_2(&params.komi_x_2, op.len(), &mut rng);
     async move {
+      let model_failure = |e| anyhow::anyhow!("model failure: {:?}", e);
+      if let Some(Start {
+        mut field,
+        player,
+        komi_x_2,
+      }) = start
+      {
+        let mover_komi_x_2 = if player == Player::Red { komi_x_2 } else { -komi_x_2 };
+        let (visits, side_positions) = play_out(&mut field, player, &model, mover_komi_x_2, params.readouts, &mut rng)
+          .await
+          .map_err(model_failure)?;
+        return Ok::<_, Error>((vec![(field, visits, side_positions)], komi_x_2));
+      }
       let mut player = Player::Red;
       let mut field = Field::new_from_rng(width, height, &mut rng);
       let opening_moves = op.len();
@@ -249,7 +347,6 @@ where
         player = player.next();
       }
 
-      let model_failure = |e| anyhow::anyhow!("model failure: {:?}", e);
       let (visits, side_positions) = episode(&mut field, player, &model, komi_x_2, params.readouts, &mut rng)
         .await
         .map_err(model_failure)?;
@@ -324,6 +421,23 @@ fn play<R: Rng>(params: PlayParams, device: Device, rng: &mut R, should_stop: Ar
   // threads become free, while the concurrency budget is split up front since it
   // only bounds how many games a thread juggles at once. More threads than either
   // total would leave the extra ones with nothing to do.
+  let starts = match &params.start_games {
+    Some(path) => {
+      let starts = read_starts(path, params.start_value, params.start_draws, rng)?;
+      log::info!("{} starting positions in {}", starts.len(), path.display());
+      starts
+    }
+    None => Vec::new(),
+  };
+  let params = PlayParams {
+    count: if params.start_games.is_some() {
+      params.count.min(starts.len())
+    } else {
+      params.count
+    },
+    ..params
+  };
+  let starts = &starts;
   let threads = params.threads.clamp(1, params.count.min(params.parallel_games).max(1));
   let next_game = AtomicUsize::new(0);
   let file = Mutex::new(File::options().append(true).create(true).open(&params.games)?);
@@ -343,7 +457,7 @@ fn play<R: Rng>(params: PlayParams, device: Device, rng: &mut R, should_stop: Ar
       // forward passes instead of each game evaluating its own tiny batch. Only
       // this thread ever touches the model, so the backend needs nothing of its
       // own to be safe under threads.
-      let (handle, requests) = batch_model::<f32>(predictor.predicts_uncertainty());
+      let (handle, requests) = batch_model::<f32>(predictor.predicts_uncertainty(), predictor.predicts_moves_left());
 
       std::thread::scope(|scope| -> Result<()> {
         let workers = (0..threads)
@@ -366,6 +480,7 @@ fn play<R: Rng>(params: PlayParams, device: Device, rng: &mut R, should_stop: Ar
                 &mut shard_rng,
                 should_stop,
                 file,
+                starts,
               ))
             })
           })
@@ -418,6 +533,7 @@ fn play<R: Rng>(params: PlayParams, device: Device, rng: &mut R, should_stop: Ar
                 &mut shard_rng,
                 should_stop,
                 file,
+                starts,
               ))
             })
           })
@@ -974,8 +1090,10 @@ fn pit<R: Rng>(params: PitParams, device: Device, rng: &mut R, should_stop: Arc<
     params.move_limit
   );
 
-  let (handle_old, requests_old) = batch_model::<f32>(model_old.predicts_uncertainty());
-  let (handle_new, requests_new) = batch_model::<f32>(model_new.predicts_uncertainty());
+  let (handle_old, requests_old) =
+    batch_model::<f32>(model_old.predicts_uncertainty(), model_old.predicts_moves_left());
+  let (handle_new, requests_new) =
+    batch_model::<f32>(model_new.predicts_uncertainty(), model_new.predicts_moves_left());
   let (results, results_receiver) = futures::channel::mpsc::unbounded();
 
   std::thread::scope(|scope| -> Result<ExitCode> {
@@ -1262,7 +1380,7 @@ fn recalc<R: Rng>(params: RecalcParams, device: Device, rng: &mut R, should_stop
   // a time is merged into one large forward pass instead of being evaluated on
   // its own, which would leave the device almost entirely idle. Only this
   // thread ever touches the model.
-  let (handle, requests) = batch_model::<f32>(predictor.predicts_uncertainty());
+  let (handle, requests) = batch_model::<f32>(predictor.predicts_uncertainty(), predictor.predicts_moves_left());
 
   std::thread::scope(|scope| -> Result<()> {
     let workers = (0..threads)

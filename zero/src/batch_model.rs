@@ -101,6 +101,9 @@ pub struct BatchModel<N: Float> {
   /// A handle cannot ask it, since the model behind the channel is not part of
   /// this type, so it is told at construction.
   predicts_uncertainty: bool,
+  /// What the evaluator's model answers to [`Model::predicts_moves_left`], for
+  /// the same reason.
+  predicts_moves_left: bool,
 }
 
 impl<N: Float> BatchModel<N> {
@@ -116,6 +119,7 @@ impl<N: Float> BatchModel<N> {
       messages: self.messages.clone(),
       counted: false,
       predicts_uncertainty: self.predicts_uncertainty,
+      predicts_moves_left: self.predicts_moves_left,
     }
   }
 }
@@ -127,6 +131,7 @@ impl<N: Float> Clone for BatchModel<N> {
       messages: self.messages.clone(),
       counted: true,
       predicts_uncertainty: self.predicts_uncertainty,
+      predicts_moves_left: self.predicts_moves_left,
     }
   }
 }
@@ -144,15 +149,20 @@ impl<N: Float> Drop for BatchModel<N> {
 /// each game its own clone and drop the original once all games are created,
 /// so that the evaluator terminates with the last game.
 ///
-/// `predicts_uncertainty` must be what the model given to [`run_evaluator`]
-/// reports for [`Model::predicts_uncertainty`]; the handles cannot see it.
-pub fn batch_model<N: Float>(predicts_uncertainty: bool) -> (BatchModel<N>, mpsc::UnboundedReceiver<Message<N>>) {
+/// `predicts_uncertainty` and `predicts_moves_left` must be what the model
+/// given to [`run_evaluator`] reports for [`Model::predicts_uncertainty`] and
+/// [`Model::predicts_moves_left`]; the handles cannot see it.
+pub fn batch_model<N: Float>(
+  predicts_uncertainty: bool,
+  predicts_moves_left: bool,
+) -> (BatchModel<N>, mpsc::UnboundedReceiver<Message<N>>) {
   let (messages, receiver) = mpsc::unbounded();
   (
     BatchModel {
       messages,
       counted: false,
       predicts_uncertainty,
+      predicts_moves_left,
     },
     receiver,
   )
@@ -163,6 +173,10 @@ impl<N: Float> Model<N> for BatchModel<N> {
 
   fn predicts_uncertainty(&self) -> bool {
     self.predicts_uncertainty
+  }
+
+  fn predicts_moves_left(&self) -> bool {
+    self.predicts_moves_left
   }
 
   async fn predict(

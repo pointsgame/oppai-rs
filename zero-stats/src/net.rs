@@ -1,6 +1,6 @@
 //! What networks predict for the positions of recorded games: how well the
 //! value, score and policy match what happened, the probability of a draw the
-//! draw term of the search reads, and, with inputs blanked, how much the
+//! draw gate of the search reads, and, with inputs blanked, how much the
 //! networks rely on each group of inputs.
 
 use crate::common::{Game, Table, fmt, label, mean, median, percent, quantile};
@@ -123,9 +123,10 @@ struct Position {
   /// The final score of the field from the view of the player to move, komi
   /// not included, as the score head predicts it.
   final_score: f64,
-  /// The board level, komi included: where the draw term applies.
+  /// The board level, komi included. The draw gate does not ask for it, but
+  /// where it opens off level is worth knowing.
   level: bool,
-  /// How far into the part of the game where the draw term applies, see
+  /// How far into the part of the game where the draw gate opens, see
   /// `draw_phase`.
   phase: f64,
   last: bool,
@@ -382,16 +383,17 @@ fn within_move_number_rank_correlation(rows: &[MovesLeft], bin: f64) -> Option<f
 struct DrawStats {
   /// P(draw) at the final position, per kind.
   last: [Vec<f64>; 4],
-  /// The weight of the draw term, `settled` times the phase, at level
-  /// positions, per kind; a half komi never leaves the
-  /// board level.
-  level: [Vec<f64>; 4],
-  /// The weight of the draw term at level positions of drawn games, per
-  /// quarter.
+  /// The draw gate, `settled` times the phase, at the positions of games
+  /// under a whole komi, per kind; a half komi shuts it.
+  gate: [Vec<f64>; 4],
+  /// Of the positions where the gate is open, those with the board off level,
+  /// per kind.
+  open_off_level: [usize; 4],
+  /// The draw gate at the positions of drawn games, per quarter.
   draw_quarters: [Vec<f64>; 4],
-  /// P(draw) at level positions of games under a whole komi, per quarter: of
+  /// P(draw) at the positions of games under a whole komi, per quarter: of
   /// drawn games and of decided ones.
-  level_quarters: [[Vec<f64>; 4]; 2],
+  quarters: [[Vec<f64>; 4]; 2],
 }
 
 #[derive(Default)]
@@ -569,19 +571,20 @@ pub fn run(params: NetParams) -> Result<()> {
     ],
   );
   let mut draw_table = Table::new(
-    "P(draw) at the final position (median), and the draw term's weight at level positions (share active / mean)",
+    "P(draw) at the final position (median), and the draw gate at the positions of games under a whole komi (share open / mean, and the share of the open ones with the board off level)",
     &[
       "model",
       "final: draws",
       "decided komi 0",
       "half komi",
-      "level: draws",
+      "gate: draws",
       "decided whole komi",
-      "draws by quarter (active)",
+      "off level: draws / decided",
+      "draws by quarter (open)",
     ],
   );
   let mut level_table = Table::new(
-    "P(draw) at level positions under a whole komi, by quarter of the game (p10 / median / p90), for the bounds of the draw term",
+    "P(draw) at the positions of games under a whole komi, by quarter of the game (p10 / median / p90), for the bounds of the draw gate",
     &["model", "games", "positions", "1st quarter", "2nd", "3rd", "4th"],
   );
   let mut ablation_table = Table::new(
@@ -634,7 +637,7 @@ pub fn run(params: NetParams) -> Result<()> {
     ],
   );
   let mut moves_left_table = Table::new(
-    "Moves-left output, in moves: mean error, mean absolute error against predicting from the move number and the board size alone (the per-bin median, fit on these positions) and a constant fraction of a typical game, by quarter of the game and by outcome, and the rank correlation with the moves left among positions of about the same move number for the board size",
+    "Moves-left output, in moves: mean error, mean absolute error against predicting from the move number and the board size alone (the per-bin median, fit on these positions) and a constant fraction of a typical game, by quarter of the game and by outcome, the rank correlation with the moves left among positions of about the same move number for the board size, and how much the prediction falls per move played between the positions of a game (1 keeps the predicted game length steady along a game, which the search's length bonus relies on)",
     &[
       "model",
       "actual",
@@ -645,6 +648,7 @@ pub fn run(params: NetParams) -> Result<()> {
       "MAE by quarter",
       "drawn / decided",
       "rank corr. same move",
+      "drop per move",
     ],
   );
 
@@ -665,6 +669,9 @@ pub fn run(params: NetParams) -> Result<()> {
     let mut captured_stats = [CapturedStats::default(), CapturedStats::default()];
     let mut grounded_stats = [CapturedStats::default(), CapturedStats::default()];
     let mut moves_left = Vec::new();
+    // The fall of the prediction and the moves played, between consecutive
+    // positions of a game.
+    let (mut fallen, mut played) = (0.0, 0);
 
     for batch in &batches {
       let (policies, values) = predict(batch.inputs.clone(), batch.global.clone())?;
@@ -677,6 +684,10 @@ pub fn run(params: NetParams) -> Result<()> {
         .map_err(|e| anyhow!("prediction failed: {e:?}"))?;
       let typical =
         typical_game_length((batch.inputs.len_of(ndarray::Axis(2)) * batch.inputs.len_of(ndarray::Axis(3))) as f64);
+      for (j, pair) in batch.positions.windows(2).enumerate() {
+        fallen += (predicted_left[j] - predicted_left[j + 1]) as f64 * typical;
+        played += pair[1].moves_played - pair[0].moves_played;
+      }
       for (j, position) in batch.positions.iter().enumerate() {
         moves_left.push(MovesLeft {
           predicted: predicted_left[j] as f64 * typical,
@@ -734,15 +745,16 @@ pub fn run(params: NetParams) -> Result<()> {
         if position.last {
           draws.last[k].push(draw);
         }
-        if position.level {
+        if batch.whole_komi {
           let weight = settled(draw) * position.phase;
-          draws.level[k].push(weight);
+          draws.gate[k].push(weight);
+          if weight > 0.0 && !position.level {
+            draws.open_off_level[k] += 1;
+          }
           if batch.kind == Kind::Draw {
             draws.draw_quarters[position.quarter].push(weight);
           }
-          if batch.whole_komi {
-            draws.level_quarters[usize::from(batch.kind != Kind::Draw)][position.quarter].push(draw);
-          }
+          draws.quarters[usize::from(batch.kind != Kind::Draw)][position.quarter].push(draw);
         }
       }
 
@@ -808,18 +820,29 @@ pub fn run(params: NetParams) -> Result<()> {
         fmt(mean(values), 2)
       )
     };
-    let decided_whole: Vec<f64> = draws.level[kind_index(Kind::DecidedKomi0)]
+    let decided_whole: Vec<f64> = draws.gate[kind_index(Kind::DecidedKomi0)]
       .iter()
-      .chain(&draws.level[kind_index(Kind::DecidedOtherWhole)])
+      .chain(&draws.gate[kind_index(Kind::DecidedOtherWhole)])
       .copied()
       .collect();
+    let open = |values: &[f64]| values.iter().filter(|&&s| s > 0.0).count();
+    let decided_off_level =
+      draws.open_off_level[kind_index(Kind::DecidedKomi0)] + draws.open_off_level[kind_index(Kind::DecidedOtherWhole)];
     draw_table.row(vec![
       name.clone(),
       fmt(median(&draws.last[kind_index(Kind::Draw)]), 3),
       fmt(median(&draws.last[kind_index(Kind::DecidedKomi0)]), 3),
       fmt(median(&draws.last[kind_index(Kind::HalfKomi)]), 3),
-      active(&draws.level[kind_index(Kind::Draw)]),
+      active(&draws.gate[kind_index(Kind::Draw)]),
       active(&decided_whole),
+      format!(
+        "{} / {}",
+        percent(
+          draws.open_off_level[kind_index(Kind::Draw)],
+          open(&draws.gate[kind_index(Kind::Draw)])
+        ),
+        percent(decided_off_level, open(&decided_whole))
+      ),
       draws
         .draw_quarters
         .iter()
@@ -828,7 +851,7 @@ pub fn run(params: NetParams) -> Result<()> {
         .join(" "),
     ]);
 
-    for (outcome, quarters) in ["drawn", "decided"].into_iter().zip(&draws.level_quarters) {
+    for (outcome, quarters) in ["drawn", "decided"].into_iter().zip(&draws.quarters) {
       let mut row = vec![
         name.clone(),
         outcome.to_string(),
@@ -917,6 +940,7 @@ pub fn run(params: NetParams) -> Result<()> {
         fmt(errors(&|row| !row.drawn), 1)
       ),
       fmt(within_move_number_rank_correlation(&moves_left, 0.02), 3),
+      fmt((played > 0).then(|| fallen / played as f64), 3),
     ]);
 
     for (blanks, ablation) in params.blanks.iter().zip(&ablations) {

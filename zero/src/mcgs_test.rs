@@ -16,15 +16,16 @@ use crate::model::{Model, VALUE_COLUMNS};
 /// tiny boards where pruning corners would change the trees they assert on.
 /// Every position goes to the net as it is, so the tests can tell what the net
 /// is asked.
-/// The auxiliary utility terms are turned off too, so the utilities stay pure
-/// win/loss values and the exact numbers the tests assert on hold.
+/// The auxiliary utility terms and the length bonus are turned off too, so the
+/// utilities stay pure win/loss values and the exact numbers the tests assert
+/// on hold.
 const PARAMS: Params = Params {
   forbid_bad: false,
   random_symmetry: false,
   root_symmetries: 1,
-  early_utility_factor: 0.0,
   score_utility_factor: 0.0,
-  draw_utility_factor: 0.0,
+  finish_bonus_factor: 0.0,
+  draw_bonus_factor: 0.0,
   ..Params::PLAY
 };
 
@@ -38,9 +39,13 @@ pub fn uniform_policies(inputs: &Array4<f64>) -> Array3<f64> {
   Array::from_elem((batch_size, height, width), policy)
 }
 
+/// The value columns `value` for every position of the batch, padded with
+/// zeros to [`VALUE_COLUMNS`].
 pub fn const_value(inputs: &Array4<f64>, value: Array1<f64>) -> Array2<f64> {
   let batch_size = inputs.len_of(Axis(0));
-  value.broadcast((batch_size, value.len())).unwrap().to_owned()
+  let mut values = Array2::zeros((batch_size, VALUE_COLUMNS));
+  values.slice_mut(s![.., ..value.len()]).assign(&value);
+  values
 }
 
 #[test]
@@ -2488,12 +2493,11 @@ fn q_scores_follow_the_net_estimate() {
   assert!(q_values.iter().all(|&(_, _, _, score)| score.abs() <= 2.5 + 1e-9));
 }
 
-/// The utility the search selects moves by carries the auxiliary early-finish
-/// and score terms on top of the win/loss value, while the reported value -
-/// what the training targets and position estimates read - stays the pure
-/// win/loss expectation.
+/// The utility the search selects moves by carries the score term on top of
+/// the win/loss value, while the reported value - what the training targets and
+/// position estimates read - stays the pure win/loss expectation.
 #[test]
-fn utility_carries_the_auxiliary_terms_the_value_does_not() {
+fn utility_carries_the_score_term_the_value_does_not() {
   let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
   let mut field = construct_field(
     &mut rng,
@@ -2504,7 +2508,6 @@ fn utility_carries_the_auxiliary_terms_the_value_does_not() {
     ",
   );
   let params = Params {
-    early_utility_factor: 0.3,
     score_utility_factor: 0.1,
     ..PARAMS
   };
@@ -2532,138 +2535,14 @@ fn utility_carries_the_auxiliary_terms_the_value_does_not() {
 
   let area = (field.width() * field.height()) as f64;
   let scale = area.sqrt() / 2.0;
-  // Red, to move and favoured, has its one dot ungrounded and no lead: a
-  // shortfall of one point.
-  assert_eq!(field.non_grounded_red, 1);
-  let finish_value = 1.0 - 2.0 * std::f64::consts::FRAC_2_PI * (1.0 / scale).atan();
   let score_value = (score / scale).atan() * std::f64::consts::FRAC_2_PI;
-  let utility = winloss + 0.3 * winloss * winloss.abs() * finish_value + 0.1 * score_value;
+  let utility = winloss + 0.1 * score_value;
 
   assert!((search.nodes[0].value - utility).abs() < 1e-12);
   assert!((search.nodes[0].raw_value - utility).abs() < 1e-12);
   assert_eq!(search.winloss(), winloss);
   assert_eq!(search.raw_winloss(), winloss);
 }
-
-/// Only the early-finish term, so the tests below read it in isolation.
-const EARLY_FINISH_PARAMS: Params = Params {
-  early_utility_factor: 0.15,
-  score_utility_factor: 0.0,
-  ..PARAMS
-};
-
-/// The side the win/loss value favours earns the most early-finish utility once
-/// its lead covers all of its ungrounded dots - where the game could end - and
-/// less the more of them are left to ground.
-#[test]
-fn early_finish_rewards_the_winner_for_grounding() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let grounded = construct_field(
-    &mut rng,
-    "
-    ..a..
-    .....
-    ...A.
-    .....
-    .....
-    ",
-  );
-  let ungrounded = construct_field(
-    &mut rng,
-    "
-    .....
-    ..a..
-    ...A.
-    .....
-    .....
-    ",
-  );
-  assert_eq!(grounded.non_grounded_red, 0);
-  assert_eq!(ungrounded.non_grounded_red, 1);
-  let search = Search::<f64>::new(EARLY_FINISH_PARAMS);
-
-  let winloss = 0.8;
-  let at_end = search.aux_utility(&grounded, Player::Red, 0, winloss, 0.0, 0.0);
-  assert!((at_end - 0.15 * winloss * winloss).abs() < 1e-12);
-  let short = search.aux_utility(&ungrounded, Player::Red, 0, winloss, 0.0, 0.0);
-  assert!(short < at_end);
-
-  // A lead that covers the ungrounded dots is as good as grounding them.
-  let covered = search.aux_utility(&ungrounded, Player::Red, 3, winloss, 0.0, 0.0);
-  assert!((covered - at_end).abs() < 1e-12);
-}
-
-/// The losing side reads the winner's shortfall, so it gains by keeping the
-/// winner's dots ungrounded - and the term is zero-sum: the winner's utility is
-/// exactly the negated loser's.
-#[test]
-fn early_finish_rewards_the_loser_for_keeping_the_winner_ungrounded() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let winner_grounded = construct_field(
-    &mut rng,
-    "
-    .....
-    .a...
-    ....A
-    .....
-    .....
-    ",
-  );
-  let winner_ungrounded = construct_field(
-    &mut rng,
-    "
-    .....
-    .a...
-    ..A..
-    .....
-    .....
-    ",
-  );
-  assert_eq!(winner_grounded.non_grounded_black, 0);
-  assert_eq!(winner_ungrounded.non_grounded_black, 1);
-  let search = Search::<f64>::new(EARLY_FINISH_PARAMS);
-
-  let winloss = -0.8;
-  let lost_at_end = search.aux_utility(&winner_grounded, Player::Red, 0, winloss, 0.0, 0.0);
-  let lost_short = search.aux_utility(&winner_ungrounded, Player::Red, 0, winloss, 0.0, 0.0);
-  assert!(lost_at_end < lost_short);
-
-  for field in [&winner_grounded, &winner_ungrounded] {
-    let loser = search.aux_utility(field, Player::Red, 0, winloss, 0.0, 0.0);
-    let winner = search.aux_utility(field, Player::Black, 0, -winloss, 0.0, 0.0);
-    assert!((loser + winner).abs() < 1e-12);
-  }
-}
-
-/// The early-finish term fades out of contested positions, where grounding is a
-/// real trade-off it should not bias, and vanishes at an even one, where the
-/// side it reads the shortfall of changes.
-#[test]
-fn early_finish_fades_out_of_contested_positions() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let field = construct_field(
-    &mut rng,
-    "
-    .....
-    .a...
-    ..A..
-    .....
-    .....
-    ",
-  );
-  let search = Search::<f64>::new(EARLY_FINISH_PARAMS);
-
-  assert_eq!(search.aux_utility(&field, Player::Red, 0, 0.0, 0.0, 0.0), 0.0);
-  let decided = search.aux_utility(&field, Player::Red, 0, 0.8, 0.0, 0.0);
-  let contested = search.aux_utility(&field, Player::Red, 0, 0.1, 0.0, 0.0);
-  assert!((contested / decided - (0.1f64 / 0.8).powi(2)).abs() < 1e-12);
-}
-
-/// Only the draw term, so the tests below read it in isolation.
-const DRAW_PARAMS: Params = Params {
-  draw_utility_factor: 0.05,
-  ..PARAMS
-};
 
 /// Red's dots are on the edge and grounded, one of Black's is not, and
 /// nothing is captured: a level board where Red is the closer to being done.
@@ -2686,174 +2565,6 @@ const RED_GROUNDED_EARLY: &str = "
     .....
     .....
     ";
-
-/// In a settled draw the side to move gains by having fewer ungrounded dots
-/// than the opponent, and the term is zero-sum: the opponent's utility is
-/// exactly the negated one.
-#[test]
-fn draw_term_rewards_grounding_in_a_settled_draw() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let red_grounded = construct_field(&mut rng, RED_GROUNDED);
-  let both_ungrounded = construct_field(
-    &mut rng,
-    "
-    .....
-    ..a..
-    ..A..
-    .....
-    .....
-    ",
-  );
-  assert_eq!((red_grounded.non_grounded_red, red_grounded.non_grounded_black), (0, 1));
-  assert_eq!(
-    (both_ungrounded.non_grounded_red, both_ungrounded.non_grounded_black),
-    (1, 1)
-  );
-  let search = Search::<f64>::new(DRAW_PARAMS);
-
-  let scale: f64 = 5.0 / 2.0;
-  let ahead = search.aux_utility(&red_grounded, Player::Red, 0, 0.0, 0.0, 0.9);
-  assert!((ahead - 0.05 * std::f64::consts::FRAC_2_PI * (1.0 / scale).atan()).abs() < 1e-12);
-  assert_eq!(search.aux_utility(&both_ungrounded, Player::Red, 0, 0.0, 0.0, 0.9), 0.0);
-
-  for field in [&red_grounded, &both_ungrounded] {
-    let red = search.aux_utility(field, Player::Red, 0, 0.0, 0.0, 0.9);
-    let black = search.aux_utility(field, Player::Black, 0, 0.0, 0.0, 0.9);
-    assert!((red + black).abs() < 1e-12);
-  }
-}
-
-/// The draw term stays out of positions the net does not expect to be drawn,
-/// grows with the probability of a draw up to its full weight, and needs the
-/// board level, komi included: under a half komi there is no draw at all, and a
-/// side a point behind is never steered into grounding.
-#[test]
-fn draw_term_needs_a_likely_draw_on_a_level_board() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let field = construct_field(&mut rng, RED_GROUNDED);
-  let search = Search::<f64>::new(DRAW_PARAMS);
-  let utility = |komi_x_2, draw| search.aux_utility(&field, Player::Red, komi_x_2, 0.0, 0.0, draw);
-
-  let full = utility(0, 0.9);
-  assert!(full > 0.0);
-  assert_eq!(utility(0, 1.0), full);
-  assert!((utility(0, 0.7) - full / 2.0).abs() < 1e-12);
-  assert_eq!(utility(0, 0.5), 0.0);
-  assert_eq!(utility(0, 0.2), 0.0);
-
-  assert_eq!(utility(1, 0.9), 0.0);
-  assert_eq!(utility(-2, 0.9), 0.0);
-}
-
-/// The draw term stays out of the opening, however likely the net finds a
-/// draw, and ramps in with the moves played: two moves are 0.32 of a typical
-/// game on a 5x5 board, a tenth of the way from where the term starts to where
-/// it applies in full.
-#[test]
-fn draw_term_ramps_in_with_the_game() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let late = construct_field(&mut rng, RED_GROUNDED);
-  let early = construct_field(&mut rng, RED_GROUNDED_EARLY);
-  assert_eq!((early.non_grounded_red, early.non_grounded_black), (0, 1));
-  assert_eq!(draw_phase(&late), 1.0);
-  assert!((draw_phase(&early) - 0.1).abs() < 1e-12);
-  let search = Search::<f64>::new(DRAW_PARAMS);
-
-  let full = search.aux_utility(&late, Player::Red, 0, 0.0, 0.0, 0.9);
-  let ramped = search.aux_utility(&early, Player::Red, 0, 0.0, 0.0, 0.9);
-  assert!(full > 0.0);
-  assert!((ramped - full / 10.0).abs() < 1e-12);
-
-  let opening = construct_field(
-    &mut rng,
-    "
-    .....
-    .....
-    ..a..
-    .....
-    .....
-    ",
-  );
-  assert_eq!(draw_phase(&opening), 0.0);
-}
-
-/// The search reads the probability of a draw from the net's fifth value
-/// column into the utility of the position.
-#[test]
-fn utility_carries_the_draw_term() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let mut field = construct_field(&mut rng, RED_GROUNDED);
-  let mut search = Search::<f64>::new(DRAW_PARAMS);
-
-  futures::executor::block_on(search.mcgs(
-    &mut field,
-    Player::Red,
-    &|inputs: Array4<f64>, _, _| {
-      let result: Result<_, ()> = Ok((
-        uniform_policies(&inputs),
-        const_value(&inputs, array![0.5, 0.5, 0.0, 0.0, 0.9]),
-      ));
-      result
-    },
-    0,
-    &mut rng,
-  ))
-  .unwrap();
-
-  let utility = search.aux_utility(&field, Player::Red, 0, 0.0, 0.0, 0.9);
-  assert!(utility > 0.0);
-  assert!((search.nodes[0].raw_value - utility).abs() < 1e-12);
-  assert_eq!(search.nodes[0].raw_draw, 0.9);
-  assert_eq!(search.raw_winloss(), 0.0);
-}
-
-/// A leaf the net evaluates reads the ungrounded dots of its own position, not
-/// the root's: the moves leading to it ground what they connect to the edge.
-#[test]
-fn leaves_read_their_own_ungrounded_dots() {
-  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-  let mut field = construct_field(
-    &mut rng,
-    "
-    .....
-    ..a..
-    .....
-    .....
-    .....
-    ",
-  );
-  let mut search = Search::<f64>::new(DRAW_PARAMS);
-  let model = |inputs: Array4<f64>, _, _| {
-    let result: Result<_, ()> = Ok((
-      uniform_policies(&inputs),
-      const_value(&inputs, array![0.5, 0.5, 0.0, 0.0, 0.9]),
-    ));
-    result
-  };
-  for _ in 0..4 {
-    futures::executor::block_on(search.mcgs(&mut field, Player::Red, &model, 0, &mut rng)).unwrap();
-  }
-
-  let mut utilities = Vec::new();
-  for edge in &search.nodes[search.root_idx].children {
-    let Some(&node_idx) = search.map.get(&edge.hash) else {
-      continue;
-    };
-    let mut child = field.clone();
-    assert!(child.put_point(edge.pos, Player::Red));
-    child.update_grounded();
-    let utility = search.aux_utility(&child, Player::Black, 0, 0.0, 0.0, 0.9);
-    assert!(
-      (search.nodes[node_idx].raw_value - utility).abs() < 1e-12,
-      "{} {}",
-      search.nodes[node_idx].raw_value,
-      utility
-    );
-    utilities.push(utility);
-  }
-  // Some of the moves ground the dot and some leave it ungrounded or add to it.
-  assert!(utilities.iter().any(|&u| u != utilities[0]));
-}
 
 /// What expanding a node took from the net: its win/loss value, its score, its
 /// weight and its priors by move.
@@ -3077,4 +2788,261 @@ fn random_symmetries_read_the_policy_back_into_the_field() {
     }
   }
   assert!(checked > 1);
+}
+
+/// Only the length bonus, so the tests below read it in isolation.
+const LENGTH_PARAMS: Params = Params {
+  finish_bonus_factor: 0.04,
+  draw_bonus_factor: 0.03,
+  ..PARAMS
+};
+
+/// A node as the length bonus reads it: its win/loss value, how settled a draw
+/// its position is and the length of the game it implies.
+fn length_node(winloss: f64, draw_gate: f64, length: f64) -> Node<f64> {
+  Node {
+    winloss,
+    raw_draw_gate: draw_gate,
+    length,
+    ..Node::new()
+  }
+}
+
+/// The side that is winning prefers the children that end the game sooner and
+/// the side that is losing the ones that drag it out, by the same amount; the
+/// preference fades quadratically out of contested positions and is gone at an
+/// even one.
+#[test]
+fn length_bonus_finishes_for_the_winner_and_drags_for_the_loser() {
+  let mut search = Search::<f64>::new(LENGTH_PARAMS);
+  search.lengths = true;
+  let (shorter, longer) = (length_node(0.0, 0.0, 0.95), length_node(0.0, 0.0, 1.05));
+  let bonus = |winloss: f64, child: &Node<f64>| search.length_bonus(&length_node(winloss, 0.0, 1.0), child);
+
+  let won = bonus(0.8, &shorter);
+  let expected = 0.04 * 0.8 * 0.8 * std::f64::consts::FRAC_2_PI * 1.0f64.atan();
+  assert!((won - expected).abs() < 1e-12);
+  assert!((bonus(0.8, &longer) + won).abs() < 1e-12);
+  assert!((bonus(-0.8, &shorter) + won).abs() < 1e-12);
+  assert!((bonus(-0.8, &longer) - won).abs() < 1e-12);
+
+  assert_eq!(bonus(0.0, &shorter), 0.0);
+  assert!((bonus(0.1, &shorter) / won - (0.1f64 / 0.8).powi(2)).abs() < 1e-12);
+  // A child that leaves the expected length alone is worth nothing either way.
+  assert_eq!(bonus(0.8, &length_node(0.0, 0.0, 1.0)), 0.0);
+}
+
+/// In a settled draw both sides prefer the children that end the game sooner:
+/// the bonus only steers selection, so it need not be zero-sum. It grows with
+/// how settled the draw is.
+#[test]
+fn length_bonus_finishes_settled_draws_for_both_sides() {
+  let mut search = Search::<f64>::new(LENGTH_PARAMS);
+  search.lengths = true;
+  let shorter = length_node(0.0, 0.0, 0.95);
+  let bonus = |draw_gate| search.length_bonus(&length_node(0.0, draw_gate, 1.0), &shorter);
+
+  let settled = bonus(1.0);
+  assert!((settled - 0.03 * std::f64::consts::FRAC_2_PI * 1.0f64.atan()).abs() < 1e-12);
+  assert!((bonus(0.5) - settled / 2.0).abs() < 1e-12);
+  assert_eq!(bonus(0.0), 0.0);
+
+  // The parent's opponent, choosing among the replies one move later, wants
+  // the shorter of them just the same.
+  let reply = search.length_bonus(&length_node(0.0, 1.0, 0.95), &length_node(0.0, 0.0, 0.9));
+  assert!(reply > 0.0);
+}
+
+/// How settled a draw is: ramping in with the probability of a draw and with
+/// the moves played, and 0 under a half komi, where a draw is impossible.
+#[test]
+fn draw_gate_ramps_in_with_the_draw_and_the_game() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let late = construct_field(&mut rng, RED_GROUNDED);
+  let early = construct_field(&mut rng, RED_GROUNDED_EARLY);
+  let gate = |field, komi_x_2, draw| Search::<f64>::draw_gate(field, komi_x_2, draw);
+
+  assert_eq!(gate(&late, 0, 0.9), 1.0);
+  assert_eq!(gate(&late, 0, 1.0), 1.0);
+  assert!((gate(&late, 0, 0.7) - 0.5).abs() < 1e-12);
+  assert_eq!(gate(&late, 0, 0.5), 0.0);
+  assert_eq!(gate(&late, 0, 0.2), 0.0);
+  assert!((gate(&early, 0, 0.9) - 0.1).abs() < 1e-12);
+
+  // Any whole komi allows a draw, from either side's perspective; a half komi
+  // never does, however likely the net finds one.
+  assert_eq!(gate(&late, 2, 0.9), 1.0);
+  assert_eq!(gate(&late, -2, 0.9), 1.0);
+  assert_eq!(gate(&late, 1, 0.9), 0.0);
+  assert_eq!(gate(&late, -1, 1.0), 0.0);
+
+  let opening = construct_field(
+    &mut rng,
+    "
+    .....
+    .....
+    ..a..
+    .....
+    .....
+    ",
+  );
+  assert_eq!(gate(&opening, 0, 0.9), 0.0);
+}
+
+/// A side a point behind whose recapture is certain is in a settled draw too:
+/// the gate does not ask for the board to be level, so the draw part of the
+/// length bonus makes it take the point back rather than put it off.
+#[test]
+fn draw_gate_opens_off_level_when_the_draw_is_certain() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  // Black has captured a red dot, Red is a point behind.
+  let field = construct_field(
+    &mut rng,
+    "
+    .A....
+    AaA...
+    .A....
+    ......
+    ......
+    ...a.a
+    ",
+  );
+  assert_eq!(field.score(Player::Red), -1);
+  assert!(draw_phase(&field) > 0.0);
+  let gate = Search::<f64>::draw_gate(&field, 0, 0.95);
+  assert_eq!(gate, draw_phase(&field));
+}
+
+/// The search reads the probability of a draw from the net's fifth value column
+/// into how settled a draw each node's position is, and leaves the utility
+/// alone.
+#[test]
+fn nodes_carry_how_settled_their_draw_is() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(&mut rng, RED_GROUNDED);
+  let mut search = Search::<f64>::new(LENGTH_PARAMS);
+
+  futures::executor::block_on(search.mcgs(
+    &mut field,
+    Player::Red,
+    &|inputs: Array4<f64>, _, _| {
+      let result: Result<_, ()> = Ok((
+        uniform_policies(&inputs),
+        const_value(&inputs, array![0.5, 0.5, 0.0, 0.0, 0.9]),
+      ));
+      result
+    },
+    0,
+    &mut rng,
+  ))
+  .unwrap();
+
+  assert_eq!(search.nodes[0].raw_draw, 0.9);
+  assert_eq!(search.nodes[0].raw_draw_gate, 1.0);
+  assert_eq!(search.nodes[0].raw_value, 0.0);
+}
+
+/// A net with the moves-left output, which it predicts with `moves_left` from
+/// the inputs; everything else is a win/loss value of 0.6 for the side to move.
+struct MovesLeftHead<F>(F);
+
+impl<F: Fn(&Array4<f64>, usize) -> f64> Model<f64> for MovesLeftHead<F> {
+  type E = ();
+
+  fn predicts_moves_left(&self) -> bool {
+    true
+  }
+
+  async fn predict(
+    &self,
+    inputs: Array4<f64>,
+    _: Array2<f64>,
+    _: Array1<f64>,
+  ) -> Result<(Array3<f64>, Array2<f64>), Self::E> {
+    let mut values = const_value(&inputs, array![0.8, 0.2, 0.1, 0.0, 0.0]);
+    for i in 0..inputs.len_of(Axis(0)) {
+      values[(i, VALUE_COLUMNS - 1)] = (self.0)(&inputs, i);
+    }
+    Ok((uniform_policies(&inputs), values))
+  }
+}
+
+/// The search reads the moves left only from a model that says it predicts
+/// them, and otherwise leaves the bonus off.
+#[test]
+fn length_bonus_needs_the_moves_left_output() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(&mut rng, RED_GROUNDED);
+  let mut search = Search::<f64>::new(LENGTH_PARAMS);
+  let plain = |inputs: Array4<f64>, _, _| {
+    let result: Result<_, ()> = Ok((
+      uniform_policies(&inputs),
+      const_value(&inputs, array![0.8, 0.2, 0.1, 0.0, 0.0, 0.3]),
+    ));
+    result
+  };
+  futures::executor::block_on(search.mcgs(&mut field, Player::Red, &plain, 0, &mut rng)).unwrap();
+  assert!(!search.lengths);
+  let child = length_node(0.0, 0.0, 0.5);
+  assert_eq!(search.length_bonus(&search.nodes[search.root_idx], &child), 0.0);
+
+  let mut search = Search::<f64>::new(LENGTH_PARAMS);
+  let model = MovesLeftHead(|_: &Array4<f64>, _| 0.3);
+  futures::executor::block_on(search.mcgs(&mut field, Player::Red, &model, 0, &mut rng)).unwrap();
+  assert!(search.lengths);
+  assert!(search.length_bonus(&search.nodes[search.root_idx], &child) > 0.0);
+}
+
+/// A node's length is the moves played plus the net's moves left, in typical
+/// games of the board, and its subtree's lengths average into it the way the
+/// scores do, but without a sign flip: the length of a game is the same for
+/// both players.
+#[test]
+fn lengths_back_up_without_a_sign_flip() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(&mut rng, RED_GROUNDED);
+  // Children averaged in by their weights as they are, so the average can be
+  // rebuilt from them.
+  let mut search = Search::<f64>::new(Params {
+    value_weight_exponent: 0.0,
+    noise_prune_utility_scale: 0.0,
+    ..LENGTH_PARAMS
+  });
+  // Moves left that fall with the dots on the board, so that the lengths of a
+  // node and its children differ.
+  let model = MovesLeftHead(|inputs: &Array4<f64>, i| 1.0 - 0.01 * board_mass(inputs, i));
+  for _ in 0..30 {
+    futures::executor::block_on(search.mcgs(&mut field, Player::Red, &model, 0, &mut rng)).unwrap();
+  }
+
+  let typical = crate::game_length::typical_game_length(25.0);
+  let root = &search.nodes[search.root_idx];
+  let moves_left = root.raw_length - field.moves_count() as f64 / typical;
+  assert!((0.0..1.0).contains(&moves_left));
+  let mut weighted = root.raw_length * root.weight;
+  for edge in root.children.iter().filter(|edge| edge.visits > 0) {
+    let child = &search.nodes[search.map[&edge.hash]];
+    weighted += child.length * child.weight_sum * edge.visits as f64 / child.visits as f64;
+  }
+  assert!((root.length - weighted / root.weight_sum).abs() < 1e-9);
+  assert!(root.length != root.raw_length);
+}
+
+/// Between moves worth the same, the one played is the one that ends the game
+/// sooner for the side that is winning.
+#[test]
+fn the_winner_plays_the_shorter_of_equal_moves() {
+  let mut search = Search::<f64>::new(LENGTH_PARAMS);
+  search.lengths = true;
+  search.nodes[0].winloss = 0.8;
+  search.nodes[0].length = 1.0;
+  add_root_child(&mut search, 10, 50, 50, -0.3, 0.1);
+  add_root_child(&mut search, 11, 50, 50, -0.3, 0.1);
+  search.nodes[0].visits = 101;
+  search.nodes[1].length = 1.05;
+  search.nodes[2].length = 0.95;
+  assert_eq!(search.best_move().map(|pos| pos.get()), Some(11));
+
+  search.nodes[0].winloss = -0.8;
+  assert_eq!(search.best_move().map(|pos| pos.get()), Some(10));
 }

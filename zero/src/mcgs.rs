@@ -1,6 +1,6 @@
 use crate::field_features::{
   CHANNELS, GLOBAL_FEATURES, HISTORY_CHANNELS, add_unrotated_policy, field_features_len, field_features_to_vec,
-  global_to_vec, rotation_sizes, shortfall_x_2,
+  global_to_vec, rotation_sizes,
 };
 use crate::game_length::typical_game_length;
 use crate::model::{Model, VALUE_COLUMNS};
@@ -24,17 +24,16 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::mem;
 use std::{iter, iter::Sum};
 
-/// The probability of a draw from which the draw term of the utility starts to
-/// apply, see [`Search::aux_utility`]. Above a half the net expects a draw more
+/// The probability of a draw from which the search starts to take a draw for
+/// settled, see [`Search::draw_gate`]. Above a half the net expects a draw more
 /// than anything else.
 pub const SETTLED_DRAW_MIN: f64 = 0.5;
 
-/// The probability of a draw from which the draw term of the utility applies
-/// in full.
+/// The probability of a draw from which the search takes a draw for fully
+/// settled.
 pub const SETTLED_DRAW_MAX: f64 = 0.9;
 
-/// How settled a draw is for the draw term of the utility, from 0 to 1, given
-/// the net's probability of one.
+/// How settled a draw is, from 0 to 1, given the net's probability of one.
 pub fn settled<N: Float>(draw: N) -> N {
   ((draw - N::from(SETTLED_DRAW_MIN).unwrap()) / N::from(SETTLED_DRAW_MAX - SETTLED_DRAW_MIN).unwrap())
     .max(N::zero())
@@ -42,22 +41,21 @@ pub fn settled<N: Float>(draw: N) -> N {
 }
 
 /// The part of a typical game, see [`typical_game_length`], before which the
-/// draw term of the utility does not apply: a level position that early is
-/// an open game, however likely the net finds a draw. Once a network is
-/// trained on games that are mostly drawn, it expects a draw from the first
-/// moves on, and the probability of one no longer tells an open position from
-/// a settled one.
-pub const DRAW_TERM_START: f64 = 0.3;
+/// search never takes a draw for settled, see [`Search::draw_gate`]: a
+/// balanced position that early is an open game, however likely the net finds
+/// a draw. Once a network is trained on games that are mostly drawn, it
+/// expects a draw from the first moves on, and the probability of one no
+/// longer tells an open position from a settled one.
+pub const SETTLED_DRAW_START: f64 = 0.3;
 
-/// The part of a typical game from which the draw term of the utility applies
-/// in full.
-pub const DRAW_TERM_FULL: f64 = 0.5;
+/// The part of a typical game from which a draw can be fully settled.
+pub const SETTLED_DRAW_FULL: f64 = 0.5;
 
-/// How far a game on `field` is into the part where the draw term of the
-/// utility applies, from 0 to 1, by the moves played.
+/// How far a game on `field` is into the part where a draw can be settled,
+/// from 0 to 1, by the moves played.
 pub fn draw_phase(field: &Field) -> f64 {
   let progress = field.moves_count() as f64 / typical_game_length(f64::from(field.width() * field.height()));
-  ((progress - DRAW_TERM_START) / (DRAW_TERM_FULL - DRAW_TERM_START)).clamp(0.0, 1.0)
+  ((progress - SETTLED_DRAW_START) / (SETTLED_DRAW_FULL - SETTLED_DRAW_START)).clamp(0.0, 1.0)
 }
 
 /// Pass-through hasher for the transposition table.
@@ -249,7 +247,7 @@ pub struct Node<N: Float> {
   /// plus the bucket's observed bias; see [`Search::update_node`].
   pub raw_value: N,
   /// Expected win/loss value in `[-1, 1]` from the perspective of the player to
-  /// move: the utility with the score and early-finish terms left out.
+  /// move: the utility with its auxiliary terms left out.
   /// Propagated recursively like `value` but with no bias correction. The
   /// search selects moves on `value`; this is what the training targets and the
   /// reported position estimate read, so they stay a pure win/loss expectation
@@ -269,9 +267,26 @@ pub struct Node<N: Float> {
   /// final score for a terminal one. The `raw_value` of the score.
   pub raw_score: N,
   /// The node's own probability of a draw: the net's for an ordinary state, 1
-  /// or 0 for a terminal one. Only enters the utility, see
-  /// [`Search::aux_utility`], and is not propagated.
+  /// or 0 for a terminal one. Only read into [`Self::raw_draw_gate`], and not
+  /// propagated.
   pub raw_draw: N,
+  /// How settled a draw the node's own position is, from 0 to 1: the weight
+  /// of the draw part of the length bonus, see [`Search::length_bonus`]. Read
+  /// from the position and [`Self::raw_draw`] when the node is evaluated, see
+  /// [`Search::draw_gate`], and not propagated.
+  pub raw_draw_gate: N,
+  /// Expected total length of the game, in typical games of the board - see
+  /// [`typical_game_length`] - and the same from either player's perspective:
+  /// the moves played to reach the position plus the moves left after it.
+  /// Propagated recursively like `score`, but with no sign flip and no bias
+  /// correction. Only the search's comparisons of it between a node and its
+  /// children read it, see [`Search::length_bonus`], and only when the model
+  /// predicts the moves left.
+  pub length: N,
+  /// The node's own length estimate: the moves played plus the net's moves
+  /// left for an ordinary state, the moves played for a terminal one. The
+  /// `raw_value` of the length.
+  pub raw_length: N,
   /// Q²(n): Expected squared utility, propagated recursively the same way as
   /// `value`: (U(n)² + sum(edge.visits * child.Q²)) / N(n). Squares are
   /// perspective-independent, so no sign flips are needed. Together with
@@ -321,6 +336,9 @@ impl<N: Float> Node<N> {
       score: N::zero(),
       raw_score: N::zero(),
       raw_draw: N::zero(),
+      raw_draw_gate: N::zero(),
+      length: N::zero(),
+      raw_length: N::zero(),
       value_sq: N::zero(),
       weight: N::zero(),
       weight_sq: N::zero(),
@@ -445,6 +463,8 @@ pub struct Evaluation<N: Float> {
   pub score: N,
   /// The net's probability of a draw, [`Node::raw_draw`].
   pub draw: N,
+  /// The game length the net's moves left give, [`Node::raw_length`].
+  pub length: N,
   /// The weight the evaluation counts with, [`Node::weight`].
   pub weight: N,
   /// The node's edges with their priors, everything else zeroed.
@@ -465,11 +485,10 @@ pub fn game_score<N: Float>(field: &Field, player: Player, komi_x_2: i32) -> N {
 ///
 /// The exploration coefficients multiply a utility, so in principle they scale
 /// with the range of one. The values here are taken from a search whose utility
-/// carries auxiliary score terms of total weight about 1.4, close to the 1.25 of
-/// [`Self::early_utility_factor`] plus [`Self::score_utility_factor`], so the
-/// ranges roughly match. Where the range enters a formula explicitly - the
-/// utility a virtual loss pulls towards, the largest-possible-variance prior of
-/// the LCB - it is derived from the factors; see [`Self::utility_radius`].
+/// carries auxiliary score terms of total weight about 1.4, so the ranges
+/// roughly match. Where the range enters a formula explicitly - the utility a
+/// virtual loss pulls towards, the largest-possible-variance prior of the LCB -
+/// it is derived from the factors; see [`Self::utility_radius`].
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Params {
   /// Whether to forbid apriori bad moves. Self-play wants to see them so the
@@ -524,30 +543,27 @@ pub struct Params {
   /// FPU reduction applied at the root, where the alternative to a reduction is
   /// exploring widely.
   pub root_fpu_reduction_max: f64,
-  /// Weight of the early-finish term of the utility: the win/loss value, times
-  /// its magnitude, scaled by how close the side it favours is to being able
-  /// to end the game. Among won lines the ones that ground the winner's dots
-  /// carry more of it, so a decided game gets finished rather than played out -
-  /// and it outweighs [`Self::score_utility_factor`], so ending the game sooner
-  /// is worth more than winning by more points. Kept well below the win/loss
-  /// value's own weight: a single move grounding a long chain shifts the term
-  /// by a good part of its range, and that should not be worth giving away
-  /// real winning chances. See [`Search::aux_utility`].
-  pub early_utility_factor: f64,
   /// Weight of the score term of the utility: the expected final score in
   /// points, squashed so the first few points of a lead matter most and a rout
   /// saturates. Gives decided games a gradient - the winner still has something
   /// to gain and the loser something to save - where the pure win/loss value
   /// has none. See [`Search::aux_utility`].
   pub score_utility_factor: f64,
-  /// Weight of the draw term of the utility: in a position the net expects to
-  /// end in a draw, with the board level, the side to move gains by having
-  /// fewer ungrounded dots than the opponent. A settled draw ends once neither
-  /// side has any, and with every move worth the same draw otherwise nothing
-  /// tells the search the moves that ground a chain from the ones that build
-  /// walls next to the edge. Kept small, as it is only there to break those
-  /// ties. See [`Search::aux_utility`].
-  pub draw_utility_factor: f64,
+  /// Weight of the finish part of the length bonus: how much the side the
+  /// win/loss value favours prefers, among the children of a node, the ones
+  /// whose lines the net expects to end the game sooner, and the other side
+  /// the ones that drag it out. Scaled by the win/loss value times its
+  /// magnitude, so it fades out of contested positions. Small next to the
+  /// differences of value between moves that matter: it only decides between
+  /// moves that are worth about the same. See [`Search::length_bonus`].
+  pub finish_bonus_factor: f64,
+  /// Weight of the draw part of the length bonus: in a settled draw, how much
+  /// both sides prefer the children whose lines the net
+  /// expects to end the game sooner. Every move of a settled draw is worth the
+  /// same, so without it nothing tells the search the moves that finish the
+  /// game from the ones that only fill the board. See
+  /// [`Search::length_bonus`].
+  pub draw_bonus_factor: f64,
   /// How many paths one [`Search::mcgs`] call selects and sends to the net
   /// together, each later one steered away from the earlier ones by a virtual
   /// loss. A virtual loss is a guess about a playout that hasn't come back, so
@@ -584,9 +600,9 @@ impl Params {
     // teach the policy that a move is worth less than the search spent on it
     // exactly where the search was told to spend more than it wanted to.
     noise_prune_utility_scale: 0.0,
-    early_utility_factor: 0.15,
     score_utility_factor: 0.1,
-    draw_utility_factor: 0.05,
+    finish_bonus_factor: 0.04,
+    draw_bonus_factor: 0.03,
     // One path at a time, so the search behind every recorded target is
     // exactly the sequential one its playout count stands for. Self-play runs
     // hundreds of games against one evaluator, and it is their number rather
@@ -618,9 +634,9 @@ impl Params {
     root_fpu_reduction_max: 0.1,
     value_weight_exponent: 0.25,
     noise_prune_utility_scale: 0.15,
-    early_utility_factor: 0.15,
     score_utility_factor: 0.1,
-    draw_utility_factor: 0.05,
+    finish_bonus_factor: 0.04,
+    draw_bonus_factor: 0.03,
     // A single game has nothing to share its forward passes with, so it fills
     // them with its own readouts.
     readouts: 8,
@@ -629,12 +645,13 @@ impl Params {
   /// Radius of the utility range. The win/loss value spans `[-1, 1]` and each
   /// auxiliary term of [`Search::aux_utility`] is a `[-1, 1]` squash scaled by
   /// its factor, so the factors add up to the widest utility a leaf can back
-  /// up. The formulas that need an explicit range - the loss a virtual loss
-  /// pulls towards, the largest-possible-variance prior of the LCB - read it
-  /// from here, so they stay in step with the factors instead of assuming a
-  /// pure win/loss range.
+  /// up; the length bonus, a `[-1, 1]` squash too, adds its factors to the
+  /// widest value selection compares. The formulas that need an explicit range
+  /// - the loss a virtual loss pulls towards, the largest-possible-variance
+  /// prior of the LCB - read it from here, so they stay in step with the
+  /// factors instead of assuming a pure win/loss range.
   pub fn utility_radius(&self) -> f64 {
-    1.0 + self.early_utility_factor + self.score_utility_factor + self.draw_utility_factor
+    1.0 + self.score_utility_factor + self.finish_bonus_factor + self.draw_bonus_factor
   }
 }
 
@@ -665,6 +682,10 @@ pub struct Search<N: Float> {
   pub evaluations: HashMap<Hash, Evaluation<N>>,
   /// Knobs that differ between self-play and play.
   pub params: Params,
+  /// Whether the nodes' lengths come from a model that predicts the moves
+  /// left, see [`Model::predicts_moves_left`]; set by every [`Self::mcgs`]
+  /// call. Without it the length bonus is off.
+  pub lengths: bool,
 }
 
 impl<N: Float> Search<N> {
@@ -678,6 +699,7 @@ impl<N: Float> Search<N> {
       stats_stale: false,
       root_priors_stale: false,
       evaluations: HashMap::default(),
+      lengths: false,
       params,
     };
 
@@ -901,6 +923,7 @@ impl<N: Float + Sum + Copy> Search<N> {
     let mut sum_values = N::zero();
     let mut sum_winlosses = N::zero();
     let mut sum_scores = N::zero();
+    let mut sum_lengths = N::zero();
     let mut sum_values_sq = N::zero();
     let mut sum_weights_sq = N::zero();
     for &(child_idx, weight, _, _) in children.iter() {
@@ -908,6 +931,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       sum_values = sum_values + weight * -child.value;
       sum_winlosses = sum_winlosses + weight * -child.winloss;
       sum_scores = sum_scores + weight * -child.score;
+      sum_lengths = sum_lengths + weight * child.length;
       sum_values_sq = sum_values_sq + weight * child.value_sq;
       // Taking only `weight / child.weight_sum` of the child's weight scales
       // every weight inside it by that factor, so the squares scale by its
@@ -958,6 +982,7 @@ impl<N: Float + Sum + Copy> Search<N> {
     node.value_sq = (node_utility * node_utility * node.weight + sum_values_sq) / node.weight_sum;
     node.winloss = (node.raw_winloss * node.weight + sum_winlosses) / node.weight_sum;
     node.score = (node.raw_score * node.weight + sum_scores) / node.weight_sum;
+    node.length = (node.raw_length * node.weight + sum_lengths) / node.weight_sum;
   }
 
   /// Recomputes every reachable node from its children, bottom up, refreshing the
@@ -1120,79 +1145,120 @@ impl<N: Float + Sum + Copy> Search<N> {
   /// beyond winning. Added on top of the win/loss value to form the utility the
   /// tree selects moves by, while the win/loss value itself is carried
   /// separately for the training targets. `field` holds the position being
-  /// evaluated with `player` to move and `komi_x_2` from `player`'s
-  /// perspective; `score` is its expected final score - the net's estimate for
-  /// an ordinary leaf, the exact score for a terminal one.
+  /// evaluated; `score` is its expected final score from the view of the
+  /// player to move - the net's estimate for an ordinary leaf, the exact score
+  /// for a terminal one.
   ///
-  /// The early-finish term rewards the side the win/loss value favours for
-  /// being close to able to end the game: it squashes that side's
-  /// shortfall (see [`shortfall_x_2`]) through an atan, from 1 at no shortfall - where every
-  /// terminal sits - towards -1 as it grows. A term on the number of moves
-  /// played would only tell lines apart once they reach a terminal, which in a
-  /// decided game with dozens of ungrounded dots on the board lies beyond the
-  /// search's horizon. The shortfall moves with every dot grounded or captured,
-  /// so a leaf a move or two deep already shows the winner which moves bring
-  /// the end closer, and the loser which keep it away - cutting the winner's
-  /// dots off the border, threatening them. The term is the win/loss value
-  /// times its magnitude times the squash: it fades quadratically out of
-  /// contested positions, where grounding is a real trade-off it should not
-  /// bias, and it is continuous through an even position, where the side it
-  /// reads the shortfall of changes. The squash scale is the score term's,
-  /// since the shortfall is measured in the same points as the score.
-  ///
-  /// The score term squashes the expected score through an atan, so that the
+  /// The only term is the score term, which squashes the expected score through an atan, so that the
   /// first few points of a lead matter most and a rout saturates. The squash
   /// scale of `sqrt(area) / 2` is a quarter of the scale a game that fills its
   /// whole board would want: dots games fill only a quarter to a third of the
   /// field, and only a part of the filled area is captured, so realistic
   /// scores run about a quarter as large.
-  ///
-  /// The draw term breaks the ties of a settled draw, where every move has the
-  /// same value and both of the terms above are about 0: it is the difference
-  /// of the two sides' ungrounded dots, each squashed through an atan of the
-  /// same scale, in favour of the side with fewer. The game ends level once
-  /// neither side has any, so each side gets closer to that end by grounding
-  /// its own, and the only way to resist the other's is to cut its dots off
-  /// the edge - real play rather than stalling. Rewarding the end of the game
-  /// itself would not do: the search is zero-sum, so whatever makes one side
-  /// want to end a draw makes the other want to drag it out. The term is
-  /// scaled by how settled the draw is, read from `draw`, the probability of
-  /// one, between [`SETTLED_DRAW_MIN`] and [`SETTLED_DRAW_MAX`], and by how far
-  /// the game is, see [`draw_phase`]: in a balanced position that is still
-  /// open, rewarding grounding would reward passive play and make draws only
-  /// more common. The probability keeps the term out of sharp level positions,
-  /// where a capture is coming; the phase keeps it out of the opening, which a
-  /// net trained on mostly drawn games expects to be drawn too. Both ramp in,
-  /// so the term grows smoothly along a game. And it applies only
-  /// with the board level, komi included, which a decided draw almost always
-  /// already is: a side behind on points is never steered into grounding,
-  /// however wrong the net is about the draw.
-  pub(crate) fn aux_utility(&self, field: &Field, player: Player, komi_x_2: i32, winloss: N, score: N, draw: N) -> N {
+  pub(crate) fn aux_utility(&self, field: &Field, score: N) -> N {
     let two_over_pi = N::from(std::f64::consts::FRAC_2_PI).unwrap();
     let area = N::from(field.width() * field.height()).unwrap();
     let scale = area.sqrt() / N::from(2).unwrap();
-    let leader_shortfall_x_2 = if winloss >= N::zero() {
-      shortfall_x_2(field, player, komi_x_2)
-    } else {
-      shortfall_x_2(field, player.next(), -komi_x_2)
-    };
-    let shortfall = N::from(leader_shortfall_x_2).unwrap() / N::from(2).unwrap();
-    let finish_value = N::one() - N::from(2).unwrap() * two_over_pi * (shortfall / scale).atan();
     let score_value = (score / scale).atan() * two_over_pi;
-    let draw_value = if field.score(player) * 2 + komi_x_2 == 0 {
-      let weight = settled(draw) * N::from(draw_phase(field)).unwrap();
-      let (own, opponent) = match player {
-        Player::Red => (field.non_grounded_red, field.non_grounded_black),
-        Player::Black => (field.non_grounded_black, field.non_grounded_red),
-      };
-      let squash = |dots| (N::from(dots).unwrap() / scale).atan();
-      weight * two_over_pi * (squash(opponent) - squash(own))
-    } else {
-      N::zero()
-    };
-    N::from(self.params.early_utility_factor).unwrap() * winloss * winloss.abs() * finish_value
-      + N::from(self.params.score_utility_factor).unwrap() * score_value
-      + N::from(self.params.draw_utility_factor).unwrap() * draw_value
+    N::from(self.params.score_utility_factor).unwrap() * score_value
+  }
+
+  /// How settled a draw the position `field` holds is, under twice the komi
+  /// `komi_x_2` and with `draw` the probability of one: from 0 to 1, how much
+  /// the search should treat it as a game that will end level whatever
+  /// happens.
+  ///
+  /// It is how settled the draw is, read from `draw` between
+  /// [`SETTLED_DRAW_MIN`] and [`SETTLED_DRAW_MAX`], times how far the game is,
+  /// see [`draw_phase`]: a balanced position that is still open is not
+  /// settled, and rushing it to an end would reward passive play and make
+  /// draws only more common. The probability keeps it out of sharp positions,
+  /// where a capture is coming that either side may still win; the phase keeps
+  /// it out of the opening, which a net trained on mostly drawn games expects
+  /// to be drawn too. Both ramp in, so it grows smoothly along a game.
+  ///
+  /// The board need not be level: a side a point behind whose recapture is
+  /// certain is in a settled draw too, and with every move worth the same draw
+  /// nothing but the draw part of the length bonus makes it take the point
+  /// back rather than put it off. A wrong probability of a draw can't make the
+  /// side behind give the game away either, since conceding a point it could
+  /// win back costs it far more value than the bonus is worth. Under a half
+  /// komi a draw is impossible, so the gate is shut whatever the net says;
+  /// such a game is decided, and the finish part of the bonus takes it.
+  pub(crate) fn draw_gate(field: &Field, komi_x_2: i32, draw: N) -> N {
+    if komi_x_2 % 2 != 0 {
+      return N::zero();
+    }
+    settled(draw) * N::from(draw_phase(field)).unwrap()
+  }
+
+  /// The length of the game a position implies, see [`Node::length`]: the
+  /// moves played on `field` plus `moves_left`, both in typical games of the
+  /// board. A terminal position has no moves left.
+  fn game_length(field: &Field, moves_left: N) -> N {
+    let typical = typical_game_length(f64::from(field.width() * field.height()));
+    N::from(field.moves_count() as f64 / typical).unwrap() + moves_left
+  }
+
+  /// The difference of game length, in typical games of the board, at which
+  /// the length bonus reaches half of its weight: about 11 moves on a 30x30
+  /// board. In those units the net's error in the moves left has about the same
+  /// size on every board, and so the scale is the same on every board too.
+  const LENGTH_BONUS_SCALE: f64 = 0.05;
+
+  /// What choosing `child` adds to its utility for `parent`'s player in
+  /// selection, beside the value: a preference for the lines that end the game
+  /// sooner, or later.
+  ///
+  /// Both nodes carry the length of the game their positions imply - the
+  /// moves played plus the moves the net expects to be left, averaged over
+  /// their subtrees, see [`Node::length`]. The bonus squashes how much shorter
+  /// the child's is than the parent's through an atan at
+  /// [`Self::LENGTH_BONUS_SCALE`], and weighs it by
+  /// - the parent's win/loss value times its magnitude, times
+  ///   [`Params::finish_bonus_factor`]: the side that is winning wants to
+  ///   finish, the side that is losing to drag the game out, which in a
+  ///   decided game means resisting - cutting the winner's chains off the
+  ///   edge - rather than stalling. It fades quadratically out of contested
+  ///   positions, where the length is a real trade-off it should not bias, and
+  ///   changes sign smoothly through an even one;
+  /// - plus how settled a draw the parent's position is, see
+  ///   [`Self::draw_gate`], times [`Params::draw_bonus_factor`]: in a settled
+  ///   draw both sides want to finish, since every move is worth the same draw
+  ///   and nothing else tells the moves that end the game from the ones that
+  ///   only fill the board.
+  ///
+  /// It only enters selection, the policy target pruning and the LCB of the
+  /// move to play - the decisions between children - and never the values the
+  /// tree backs up. That is what lets it reward finishing a draw for both
+  /// sides: in the backed-up utility a reward for one side is a penalty for the
+  /// other, so whatever made one side end a draw would make the other drag it
+  /// out. It also keeps it apart from the reuse of a tree and from
+  /// transpositions, since it is only ever computed from the two nodes'
+  /// current values.
+  ///
+  /// The length is the predicted total length rather than the moves left, so
+  /// that it stays the same along a line that does nothing to the end of the
+  /// game, however deep: a child sits one move deeper than its parent, and a
+  /// subtree searched deeper would otherwise look closer to the end. That
+  /// takes a net whose moves left fall by one with every move; a net whose
+  /// moves-left output is not trained yet predicts the same everywhere, which
+  /// makes the deeper subtrees look a few thousandths longer for every extra
+  /// move - noise next to the values. A model without the output turns the
+  /// bonus off, see [`Model::predicts_moves_left`].
+  pub(crate) fn length_bonus(&self, parent: &Node<N>, child: &Node<N>) -> N {
+    if !self.lengths {
+      return N::zero();
+    }
+    let winloss = parent.winloss;
+    let weight = N::from(self.params.finish_bonus_factor).unwrap() * winloss * winloss.abs()
+      + N::from(self.params.draw_bonus_factor).unwrap() * parent.raw_draw_gate;
+    if weight == N::zero() {
+      return N::zero();
+    }
+    let two_over_pi = N::from(std::f64::consts::FRAC_2_PI).unwrap();
+    let shorter = (parent.length - child.length) / N::from(Self::LENGTH_BONUS_SCALE).unwrap();
+    weight * two_over_pi * shorter.atan()
   }
 
   /// Typical utility standard deviation of a node; the observed stdev is
@@ -1322,8 +1388,9 @@ impl<N: Float + Sum + Copy> Search<N> {
     for ((idx, edge), &(child, child_weight)) in node.children.iter().enumerate().zip(resolved.iter()) {
       let mut q = match child {
         // Child value is from child's perspective.
-        // Parent wants to maximize own value, which is -child.value
-        Some(child) if child_weight > N::zero() => -child.value,
+        // Parent wants to maximize own value, which is -child.value, and
+        // prefers the lines that end the game sooner or later beside it.
+        Some(child) if child_weight > N::zero() => -child.value + self.length_bonus(node, child),
         // FPU: the parent's utility reduced by `c_fpu * sqrt(visited policy mass)`,
         // With little mass visited yet the parent's running average rests on few
         // playouts, so it is blended towards the raw net value with the weight
@@ -1459,6 +1526,8 @@ impl<N: Float + Sum + Copy> Search<N> {
     utility: N,
     score: N,
     draw: N,
+    draw_gate: N,
+    length: N,
     weight: N,
     children: Vec<Edge<N>>,
     bias_key: Option<BiasKey>,
@@ -1490,6 +1559,9 @@ impl<N: Float + Sum + Copy> Search<N> {
       leaf.score = score;
       leaf.raw_score = score;
       leaf.raw_draw = draw;
+      leaf.raw_draw_gate = draw_gate;
+      leaf.length = length;
+      leaf.raw_length = length;
       leaf.visits = 1;
       leaf.own_visits = 1;
       leaf.weight = weight;
@@ -1526,6 +1598,9 @@ impl<N: Float + Sum + Copy> Search<N> {
       leaf.raw_score = (leaf.raw_score * old_weight_sum + score * weight) / new_weight_sum;
       leaf.score = leaf.raw_score;
       leaf.raw_draw = (leaf.raw_draw * old_weight_sum + draw * weight) / new_weight_sum;
+      leaf.raw_draw_gate = (leaf.raw_draw_gate * old_weight_sum + draw_gate * weight) / new_weight_sum;
+      leaf.raw_length = (leaf.raw_length * old_weight_sum + length * weight) / new_weight_sum;
+      leaf.length = leaf.raw_length;
       leaf.value = (leaf.value * old_weight_sum + value * weight) / new_weight_sum;
       leaf.value_sq = (leaf.value_sq * old_weight_sum + value * value * weight) / new_weight_sum;
       leaf.visits += 1;
@@ -1657,8 +1732,8 @@ impl<N: Float + Sum + Copy> Search<N> {
   }
 
   /// Plays the moves of `path` on `field`, each one grounded as well: the
-  /// game-over check and the utility read the ungrounded dots of the position
-  /// the path leads to.
+  /// game-over check reads the ungrounded dots of the position the path leads
+  /// to.
   fn make_moves(nodes: &[Node<N>], field: &mut Field, path: &[(usize, usize)], mut player: Player) {
     for &(node_idx, edge_idx) in path {
       let pos = nodes[node_idx].children[edge_idx].pos;
@@ -1823,6 +1898,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       self.refresh_root_priors(field, player, model, komi_x_2, rng).await?;
     }
     let weigh = self.weigh_by_uncertainty(model);
+    self.lengths = model.predicts_moves_left();
     let readouts = self.params.readouts.max(1);
     // A path that stopped at a transposition is done without the net, so it is
     // backed up as soon as it is selected: the next readouts see its visit
@@ -1905,8 +1981,21 @@ impl<N: Float + Sum + Copy> Search<N> {
         let winloss = game_result(field, player, leaf_komi_x_2);
         let score = game_score(field, player, leaf_komi_x_2);
         let draw = if winloss == N::zero() { N::one() } else { N::zero() };
-        let utility = winloss + self.aux_utility(field, player, leaf_komi_x_2, winloss, score, draw);
-        self.add_result(path, winloss, utility, score, draw, weight, Vec::new(), None);
+        let utility = winloss + self.aux_utility(field, score);
+        let draw_gate = Self::draw_gate(field, leaf_komi_x_2, draw);
+        let length = Self::game_length(field, N::zero());
+        self.add_result(
+          path,
+          winloss,
+          utility,
+          score,
+          draw,
+          draw_gate,
+          length,
+          weight,
+          Vec::new(),
+          None,
+        );
         false
       } else if let Some(evaluation) = path
         .last()
@@ -1919,12 +2008,16 @@ impl<N: Float + Sum + Copy> Search<N> {
           winloss,
           score,
           draw,
+          length,
           weight,
           children,
         } = evaluation;
-        let utility = winloss + self.aux_utility(field, player, leaf_komi_x_2, winloss, score, draw);
+        let utility = winloss + self.aux_utility(field, score);
+        let draw_gate = Self::draw_gate(field, leaf_komi_x_2, draw);
         let bias_key = Self::bias_key(field);
-        self.add_result(path, winloss, utility, score, draw, weight, children, bias_key);
+        self.add_result(
+          path, winloss, utility, score, draw, draw_gate, length, weight, children, bias_key,
+        );
         false
       } else {
         // An empty path is the root itself being expanded: it goes under the
@@ -1982,7 +2075,7 @@ impl<N: Float + Sum + Copy> Search<N> {
         (player.next(), -komi_x_2)
       };
 
-      let (policy, [win, loss, error, score, draw]) =
+      let (policy, [win, loss, error, score, draw, moves_left]) =
         Self::read_prediction(&policies, &values, offset, rotations, field);
       offset += rotations.len();
       let winloss = win - loss;
@@ -1991,14 +2084,20 @@ impl<N: Float + Sum + Copy> Search<N> {
       // tree's scores - at 0: its utilities carry no score term and the
       // per-move q score targets stay zero, which only the trainable model,
       // one that does estimate scores, ever reads back.
-      let utility = winloss + self.aux_utility(field, player, leaf_komi_x_2, winloss, score, draw);
+      let utility = winloss + self.aux_utility(field, score);
+      let draw_gate = Self::draw_gate(field, leaf_komi_x_2, draw);
+      // A model without the moves-left output leaves the column at 0, and the
+      // lengths unread.
+      let length = Self::game_length(field, moves_left);
 
       let children = self.create_children(field, player, &policy.view(), rng);
       // Bucket the leaf by the local context of the move that created it. The
       // field currently has all of the path's moves played, so `field.moves`
       // ends with this node's move and the move before it.
       let bias_key = Self::bias_key(field);
-      self.add_result(path, winloss, utility, score, draw, weight, children, bias_key);
+      self.add_result(
+        path, winloss, utility, score, draw, draw_gate, length, weight, children, bias_key,
+      );
 
       for _ in 0..path.len() {
         field.undo();
@@ -2075,7 +2174,11 @@ impl<N: Float + Sum + Copy> Search<N> {
     let ess = weight_sum * weight_sum / weight_sq_sum;
     let variance = value_sq - child.value * child.value;
     let radius = N::from(Self::LCB_STDEVS).unwrap() * (variance / ess).sqrt();
-    Some((-child.value - radius, radius))
+    // The bound is on the utility selection compared, the length bonus
+    // included, so that between moves worth the same the one played is the one
+    // the search preferred.
+    let bonus = self.length_bonus(&self.nodes[self.root_idx], child);
+    Some((-child.value + bonus - radius, radius))
   }
 
   /// How stably a root child has been explored, used to pick the one that
@@ -2277,6 +2380,7 @@ impl<N: Float + Sum + Copy> Search<N> {
           winloss: node.raw_winloss,
           score: node.raw_score,
           draw: node.raw_draw,
+          length: node.raw_length,
           weight: node.weight,
           children,
         },
@@ -2305,6 +2409,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       // positions, not just their hashes. Keeping all of them would instead pile
       // up a game's worth of untaken evaluations, one search after another.
       evaluations: HashMap::default(),
+      lengths: self.lengths,
       params: self.params,
     };
 
@@ -2367,7 +2472,7 @@ impl<N: Float + Sum + Copy> Search<N> {
   /// exploration spent, a q value is not a preference, so all of the evidence
   /// behind it is wanted. The q reads the win/loss value rather than the
   /// utility the search selects moves by: the training loss treats it as a win
-  /// probability, which the score and early-finish terms are not part of.
+  /// probability, which the utility's auxiliary terms are not part of.
   ///
   /// The q is clamped into `[-1, 1]` against floating point drift of the
   /// averaging, since the training loss reads the target as a probability that
@@ -2457,10 +2562,11 @@ impl<N: Float + Sum + Copy> Search<N> {
     // actually allocated.
     let puct_coeff = self.explore_scaling(total_child_weight, root);
 
-    let best_q = self
-      .map
-      .get(&best_edge.hash)
-      .map_or(N::zero(), |&child_idx| -self.nodes[child_idx].value);
+    // The utilities are the ones selection compared, the length bonus included.
+    let best_q = self.map.get(&best_edge.hash).map_or(N::zero(), |&child_idx| {
+      let child = &self.nodes[child_idx];
+      -child.value + self.length_bonus(root, child)
+    });
 
     // Compute PUCT(c*) for the best child
     let best_puct = best_q + puct_coeff * best_edge.prior / (best_weight + N::one());
@@ -2476,10 +2582,10 @@ impl<N: Float + Sum + Copy> Search<N> {
           return child_weight;
         }
 
-        let child_q = self
-          .map
-          .get(&edge.hash)
-          .map_or(N::zero(), |&child_idx| -self.nodes[child_idx].value);
+        let child_q = self.map.get(&edge.hash).map_or(N::zero(), |&child_idx| {
+          let child = &self.nodes[child_idx];
+          -child.value + self.length_bonus(root, child)
+        });
 
         // Compute the weight PUCT would have naturally allocated to this child
         // by inverting the PUCT formula:
@@ -2610,7 +2716,7 @@ impl<N: Float + Sum + Copy> Search<N> {
   /// Get the win/loss value of the root node, in `[-1, 1]`. Deliberately not
   /// the utility the search selects moves by: the training targets and
   /// position estimates read this, and they want a win expectation untouched
-  /// by the score and early-finish terms.
+  /// by the utility's auxiliary terms.
   pub fn winloss(&self) -> N {
     self.nodes[self.root_idx].winloss
   }
