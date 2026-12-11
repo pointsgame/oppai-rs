@@ -3046,3 +3046,83 @@ fn the_winner_plays_the_shorter_of_equal_moves() {
   search.nodes[0].winloss = -0.8;
   assert_eq!(search.best_move().map(|pos| pos.get()), Some(10));
 }
+
+/// A node's probability of a draw averages its subtree's in by their weights,
+/// without a sign flip: a draw is the same result for both players.
+#[test]
+fn draws_back_up_without_a_sign_flip() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(&mut rng, RED_GROUNDED);
+  // Children averaged in by their weights as they are, so the average can be
+  // rebuilt from them.
+  let mut search = Search::<f64>::new(Params {
+    value_weight_exponent: 0.0,
+    noise_prune_utility_scale: 0.0,
+    ..PARAMS
+  });
+  // A probability of a draw that grows with the dots on the board, so that a
+  // node and its children differ.
+  let model = |inputs: Array4<f64>, _, _| {
+    let mut values = const_value(&inputs, array![0.4, 0.3, 0.1, 0.0, 0.0]);
+    for i in 0..inputs.len_of(Axis(0)) {
+      values[(i, 4)] = 0.01 * board_mass(&inputs, i);
+    }
+    let result: Result<_, ()> = Ok((uniform_policies(&inputs), values));
+    result
+  };
+  for _ in 0..30 {
+    futures::executor::block_on(search.mcgs(&mut field, Player::Red, &model, 0, &mut rng)).unwrap();
+  }
+
+  let root = &search.nodes[search.root_idx];
+  assert!(root.raw_draw > 0.0);
+  let mut weighted = root.raw_draw * root.weight;
+  for edge in root.children.iter().filter(|edge| edge.visits > 0) {
+    let child = &search.nodes[search.map[&edge.hash]];
+    weighted += child.draw * child.weight_sum * edge.visits as f64 / child.visits as f64;
+  }
+  assert!((root.draw - weighted / root.weight_sum).abs() < 1e-9);
+  assert!(root.draw != root.raw_draw);
+}
+
+/// The draw contempt takes the chooser's contempt times the child's
+/// probability of a draw off its utility: the root's player's at even depths,
+/// the opponent's at odd ones.
+#[test]
+fn draw_contempt_is_the_choosers() {
+  let search = Search::<f64>::new(Params {
+    draw_contempt: 0.2,
+    opponent_draw_contempt: 0.05,
+    ..PARAMS
+  });
+  assert_eq!(search.draw_contempt(0), 0.2);
+  assert_eq!(search.draw_contempt(1), 0.05);
+  assert_eq!(search.draw_contempt(2), 0.2);
+
+  let parent = Node::new();
+  let child = Node {
+    value: -0.1,
+    draw: 0.5,
+    ..Node::new()
+  };
+  assert!((search.selection_utility(&parent, &child, 0.2) - (0.1 - 0.2 * 0.5)).abs() < 1e-12);
+  assert_eq!(search.selection_utility(&parent, &child, 0.0), 0.1);
+}
+
+/// Between moves worth the same, a player with draw contempt plays the one
+/// less likely to end in a draw, and one with negative contempt the other.
+#[test]
+fn draw_contempt_plays_the_less_drawish_of_equal_moves() {
+  for (contempt, expected) in [(0.1, 11), (-0.1, 10)] {
+    let mut search = Search::<f64>::new(Params {
+      draw_contempt: contempt,
+      ..PARAMS
+    });
+    add_root_child(&mut search, 10, 50, 50, -0.3, 0.1);
+    add_root_child(&mut search, 11, 50, 50, -0.3, 0.1);
+    search.nodes[0].visits = 101;
+    search.nodes[1].draw = 0.6;
+    search.nodes[2].draw = 0.2;
+    assert_eq!(search.best_move().map(|pos| pos.get()), Some(expected));
+  }
+}

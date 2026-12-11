@@ -2,6 +2,7 @@ use crate::episode::{
   MCTS_FULL_VISITS, MCTS_VISITS, REDUCED_VISITS_WEIGHT, SideStart, fork, reduced_search, search_side_positions,
   side_move,
 };
+use crate::mcgs::Params;
 use crate::random_model::RandomModel;
 use oppai_field::{construct_field::construct_field, field::Field, player::Player};
 use rand::{RngExt, SeedableRng};
@@ -111,8 +112,17 @@ fn side_positions_record_their_search() {
       first_player: player,
       moves: vec![side],
     };
-    let side_positions =
-      futures::executor::block_on(search_side_positions::<f64, _, _>(vec![start], &model, 1, &mut rng)).unwrap();
+    let params = Params {
+      readouts: 1,
+      ..Params::SELF_PLAY
+    };
+    let side_positions = futures::executor::block_on(search_side_positions::<f64, _, _>(
+      vec![start],
+      &model,
+      params,
+      &mut rng,
+    ))
+    .unwrap();
     let first = &side_positions[0];
     assert_eq!((first.branch, first.player), (branch, player));
     assert_eq!(first.moves.len(), 2);

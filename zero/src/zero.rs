@@ -32,6 +32,8 @@ pub struct Zero<N: Float, M: Model<N>> {
   hash: Hash,
   /// Komi multiplied by 2 from Red's perspective.
   komi_x_2: i32,
+  /// The parameters every search starts with.
+  params: Params,
 }
 
 /// Komi multiplied by 2 from the perspective of `player`, given it from Red's
@@ -45,29 +47,40 @@ where
   M: Model<N>,
   N: Float + Sum + Display + Debug,
 {
-  /// `komi_x_2` is the komi multiplied by 2 from Red's perspective.
-  pub fn new(model: M, komi_x_2: i32) -> Self {
+  /// `komi_x_2` is the komi multiplied by 2 from Red's perspective, and
+  /// `draw_contempt` how much worse than an even game the searching player
+  /// counts a draw, see [`Params::draw_contempt`]. The opponent is taken to
+  /// count it as an even game.
+  pub fn new(model: M, komi_x_2: i32, draw_contempt: f64) -> Self {
+    // The tree is only kept while the same player is to move at the root, see
+    // `update`, so the root is always the searching player.
+    let params = Params {
+      draw_contempt,
+      opponent_draw_contempt: 0.0,
+      ..Params::PLAY
+    };
     Zero {
       model,
-      search: Search::new(Params::PLAY),
+      search: Search::new(params),
       // A fresh search holds an empty root, which corresponds to the empty
       // board: zero moves played, zero hash, Red to move.
       player: Player::Red,
       moves_count: 0,
       hash: 0,
       komi_x_2,
+      params,
     }
   }
 
   pub fn clear(&mut self) {
-    self.search = Search::new(Params::PLAY);
+    self.search = Search::new(self.params);
     self.player = Player::Red;
     self.moves_count = 0;
     self.hash = 0;
   }
 
   fn init(&mut self, field: &Field, player: Player) {
-    self.search = Search::new(Params::PLAY);
+    self.search = Search::new(self.params);
     self.player = player;
     self.moves_count = field.moves_count();
     self.hash = field.hash();

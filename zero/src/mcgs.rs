@@ -266,9 +266,14 @@ pub struct Node<N: Float> {
   /// The node's own score estimate: the net's for an ordinary state, the exact
   /// final score for a terminal one. The `raw_value` of the score.
   pub raw_score: N,
+  /// Probability of a draw, the same from either player's perspective.
+  /// Propagated recursively like `length`, with no sign flip and no bias
+  /// correction. Only selection reads it, for the draw contempt, see
+  /// [`Search::selection_utility`].
+  pub draw: N,
   /// The node's own probability of a draw: the net's for an ordinary state, 1
-  /// or 0 for a terminal one. Only read into [`Self::raw_draw_gate`], and not
-  /// propagated.
+  /// or 0 for a terminal one. The `raw_value` of `draw`, and what
+  /// [`Self::raw_draw_gate`] is read from.
   pub raw_draw: N,
   /// How settled a draw the node's own position is, from 0 to 1: the weight
   /// of the draw part of the length bonus, see [`Search::length_bonus`]. Read
@@ -335,6 +340,7 @@ impl<N: Float> Node<N> {
       raw_winloss: N::zero(),
       score: N::zero(),
       raw_score: N::zero(),
+      draw: N::zero(),
       raw_draw: N::zero(),
       raw_draw_gate: N::zero(),
       length: N::zero(),
@@ -570,6 +576,20 @@ pub struct Params {
   /// the same size on every board, and so the scale is the same on every board
   /// too. See [`Search::length_bonus`].
   pub length_bonus_scale: f64,
+  /// How much worse than an even game the player to move at the root counts a
+  /// draw: the probability of one, averaged over a child's subtree, see
+  /// [`Node::draw`], times this is taken off the child's utility whenever
+  /// that player chooses between children. 0 leaves a draw worth the same as
+  /// an even game; above 0 the player takes risks to avoid one, giving up to
+  /// this much win/loss value for every unit of draw probability it trades
+  /// away. See [`Search::selection_utility`].
+  pub draw_contempt: f64,
+  /// The same for the other player, the one to move at odd depths of the
+  /// tree. With both equal, as in self-play, both sides avoid draws alike and
+  /// the root may be moved to either side's turn with the tree kept; in play
+  /// it models how much the opponent cares, and a search that keeps its tree
+  /// must keep the root on its own side's turn.
+  pub opponent_draw_contempt: f64,
   /// How many paths one [`Search::mcgs`] call selects and sends to the net
   /// together, each later one steered away from the earlier ones by a virtual
   /// loss. A virtual loss is a guess about a playout that hasn't come back, so
@@ -616,6 +636,8 @@ impl Params {
     // keeps the gentler bonus.
     draw_bonus_factor: 0.075,
     length_bonus_scale: 0.02,
+    draw_contempt: 0.0,
+    opponent_draw_contempt: 0.0,
     // One path at a time, so the search behind every recorded target is
     // exactly the sequential one its playout count stands for. Self-play runs
     // hundreds of games against one evaluator, and it is their number rather
@@ -651,6 +673,8 @@ impl Params {
     finish_bonus_factor: 0.04,
     draw_bonus_factor: 0.03,
     length_bonus_scale: 0.05,
+    draw_contempt: 0.0,
+    opponent_draw_contempt: 0.0,
     // A single game has nothing to share its forward passes with, so it fills
     // them with its own readouts.
     readouts: 8,
@@ -660,12 +684,17 @@ impl Params {
   /// auxiliary term of [`Search::aux_utility`] is a `[-1, 1]` squash scaled by
   /// its factor, so the factors add up to the widest utility a leaf can back
   /// up; the length bonus, a `[-1, 1]` squash too, adds its factors to the
-  /// widest value selection compares. The formulas that need an explicit range
+  /// widest value selection compares, and so does the larger draw contempt,
+  /// times a probability of a draw of at most 1. The formulas that need an explicit range
   /// - the loss a virtual loss pulls towards, the largest-possible-variance
   /// prior of the LCB - read it from here, so they stay in step with the
   /// factors instead of assuming a pure win/loss range.
   pub fn utility_radius(&self) -> f64 {
-    1.0 + self.score_utility_factor + self.finish_bonus_factor + self.draw_bonus_factor
+    1.0
+      + self.score_utility_factor
+      + self.finish_bonus_factor
+      + self.draw_bonus_factor
+      + self.draw_contempt.abs().max(self.opponent_draw_contempt.abs())
   }
 }
 
@@ -938,6 +967,7 @@ impl<N: Float + Sum + Copy> Search<N> {
     let mut sum_winlosses = N::zero();
     let mut sum_scores = N::zero();
     let mut sum_lengths = N::zero();
+    let mut sum_draws = N::zero();
     let mut sum_values_sq = N::zero();
     let mut sum_weights_sq = N::zero();
     for &(child_idx, weight, _, _) in children.iter() {
@@ -946,6 +976,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       sum_winlosses = sum_winlosses + weight * -child.winloss;
       sum_scores = sum_scores + weight * -child.score;
       sum_lengths = sum_lengths + weight * child.length;
+      sum_draws = sum_draws + weight * child.draw;
       sum_values_sq = sum_values_sq + weight * child.value_sq;
       // Taking only `weight / child.weight_sum` of the child's weight scales
       // every weight inside it by that factor, so the squares scale by its
@@ -997,6 +1028,7 @@ impl<N: Float + Sum + Copy> Search<N> {
     node.winloss = (node.raw_winloss * node.weight + sum_winlosses) / node.weight_sum;
     node.score = (node.raw_score * node.weight + sum_scores) / node.weight_sum;
     node.length = (node.raw_length * node.weight + sum_lengths) / node.weight_sum;
+    node.draw = (node.raw_draw * node.weight + sum_draws) / node.weight_sum;
   }
 
   /// Recomputes every reachable node from its children, bottom up, refreshing the
@@ -1269,6 +1301,35 @@ impl<N: Float + Sum + Copy> Search<N> {
     weight * two_over_pi * shorter.atan()
   }
 
+  /// The draw contempt of the player who chooses at `depth` plies below the
+  /// root: [`Params::draw_contempt`] at the root and every other ply after it,
+  /// [`Params::opponent_draw_contempt`] in between.
+  pub(crate) fn draw_contempt(&self, depth: usize) -> N {
+    N::from(if depth.is_multiple_of(2) {
+      self.params.draw_contempt
+    } else {
+      self.params.opponent_draw_contempt
+    })
+    .unwrap()
+  }
+
+  /// What choosing `child` is worth to `parent`'s player, whose draw contempt
+  /// is `contempt`: the child's value from that player's side, plus the length
+  /// bonus, minus the contempt times the child's probability of a draw. What
+  /// selection, the policy target pruning and the LCB of the move to play
+  /// compare the children by.
+  ///
+  /// The contempt, like the length bonus, never enters the values the tree
+  /// backs up. A draw that both players count as worse than an even game
+  /// can't be part of a utility whose sign flips across every edge: what
+  /// lowers it for one side would raise it for the other. Kept out of it,
+  /// the value and the probability of a draw are both averages over the same
+  /// subtree with the same weights, so the value minus the contempt times the
+  /// probability is the subtree's average utility with the contempt in.
+  pub(crate) fn selection_utility(&self, parent: &Node<N>, child: &Node<N>, contempt: N) -> N {
+    -child.value - contempt * child.draw + self.length_bonus(parent, child)
+  }
+
   /// Typical utility standard deviation of a node; the observed stdev is
   /// measured relative to it.
   ///
@@ -1350,9 +1411,13 @@ impl<N: Float + Sum + Copy> Search<N> {
     node.children.iter().map(|edge| self.edge_child_weight(edge)).sum()
   }
 
-  fn select_edge(&self, node_idx: usize, is_root: bool) -> Option<usize> {
+  /// Picks the edge of the node `node_idx`, `depth` plies below the root, that
+  /// the next playout descends.
+  fn select_edge(&self, node_idx: usize, depth: usize) -> Option<usize> {
+    let is_root = depth == 0;
     let noise = is_root && self.dirichlet_noise;
     let node = &self.nodes[node_idx];
+    let contempt = self.draw_contempt(depth);
 
     // Resolve each child once, up front. The exploration coefficient needs the
     // total child weight before any child can be scored, so this has to be a
@@ -1397,18 +1462,22 @@ impl<N: Float + Sum + Copy> Search<N> {
       let mut q = match child {
         // Child value is from child's perspective.
         // Parent wants to maximize own value, which is -child.value, and
-        // prefers the lines that end the game sooner or later beside it.
-        Some(child) if child_weight > N::zero() => -child.value + self.length_bonus(node, child),
+        // prefers the lines that end the game sooner or later, and those
+        // that end it in a draw less often, beside it.
+        Some(child) if child_weight > N::zero() => self.selection_utility(node, child, contempt),
         // FPU: the parent's utility reduced by `c_fpu * sqrt(visited policy mass)`,
         // With little mass visited yet the parent's running average rests on few
         // playouts, so it is blended towards the raw net value with the weight
         // `min(1, mass²)`. An edge whose child carries no weight yet also lands
-        // here.
+        // here. The parent's draw contempt is taken off it as off the visited
+        // children, or in a drawn position every unvisited move would look
+        // better than all the visited ones.
         _ => {
           let mass: N = *prior_visited;
           let parent_weight = (mass * mass).min(N::one());
           let parent_value = node.raw_value + (node.value - node.raw_value) * parent_weight;
-          parent_value - c_fpu * mass.sqrt()
+          let parent_draw = node.raw_draw + (node.draw - node.raw_draw) * parent_weight;
+          parent_value - contempt * parent_draw - c_fpu * mass.sqrt()
         }
       };
 
@@ -1463,7 +1532,6 @@ impl<N: Float + Sum + Copy> Search<N> {
   /// node has to hold for the edge never to claim more visits than it.
   fn select_path(&mut self) -> (Vec<(usize, usize)>, PathEnd) {
     let mut idx = self.root_idx;
-    let mut is_root = true;
     let mut path = Vec::new();
     let mut end = if self.nodes[idx].visits > 0 {
       PathEnd::Evaluated
@@ -1471,8 +1539,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       PathEnd::New
     };
 
-    while let Some(edge_idx) = self.select_edge(idx, is_root) {
-      is_root = false;
+    while let Some(edge_idx) = self.select_edge(idx, path.len()) {
       let edge = &mut self.nodes[idx].children[edge_idx];
       edge.virtual_losses += 1;
       path.push((idx, edge_idx));
@@ -1566,6 +1633,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       leaf.raw_winloss = winloss;
       leaf.score = score;
       leaf.raw_score = score;
+      leaf.draw = draw;
       leaf.raw_draw = draw;
       leaf.raw_draw_gate = draw_gate;
       leaf.length = length;
@@ -1606,6 +1674,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       leaf.raw_score = (leaf.raw_score * old_weight_sum + score * weight) / new_weight_sum;
       leaf.score = leaf.raw_score;
       leaf.raw_draw = (leaf.raw_draw * old_weight_sum + draw * weight) / new_weight_sum;
+      leaf.draw = leaf.raw_draw;
       leaf.raw_draw_gate = (leaf.raw_draw_gate * old_weight_sum + draw_gate * weight) / new_weight_sum;
       leaf.raw_length = (leaf.raw_length * old_weight_sum + length * weight) / new_weight_sum;
       leaf.length = leaf.raw_length;
@@ -2182,11 +2251,12 @@ impl<N: Float + Sum + Copy> Search<N> {
     let ess = weight_sum * weight_sum / weight_sq_sum;
     let variance = value_sq - child.value * child.value;
     let radius = N::from(Self::LCB_STDEVS).unwrap() * (variance / ess).sqrt();
-    // The bound is on the utility selection compared, the length bonus
-    // included, so that between moves worth the same the one played is the one
-    // the search preferred.
-    let bonus = self.length_bonus(&self.nodes[self.root_idx], child);
-    Some((-child.value + bonus - radius, radius))
+    // The bound is on the utility selection compared, the length bonus and
+    // the draw contempt included, so that between moves worth the same the one
+    // played is the one the search preferred. The radius is the value's alone:
+    // the contempt term moves with it and is small next to it.
+    let utility = self.selection_utility(&self.nodes[self.root_idx], child, self.draw_contempt(0));
+    Some((utility - radius, radius))
   }
 
   /// How stably a root child has been explored, used to pick the one that
@@ -2570,10 +2640,11 @@ impl<N: Float + Sum + Copy> Search<N> {
     // actually allocated.
     let puct_coeff = self.explore_scaling(total_child_weight, root);
 
-    // The utilities are the ones selection compared, the length bonus included.
+    // The utilities are the ones selection compared, the length bonus and the
+    // draw contempt included.
+    let contempt = self.draw_contempt(0);
     let best_q = self.map.get(&best_edge.hash).map_or(N::zero(), |&child_idx| {
-      let child = &self.nodes[child_idx];
-      -child.value + self.length_bonus(root, child)
+      self.selection_utility(root, &self.nodes[child_idx], contempt)
     });
 
     // Compute PUCT(c*) for the best child
@@ -2591,8 +2662,7 @@ impl<N: Float + Sum + Copy> Search<N> {
         }
 
         let child_q = self.map.get(&edge.hash).map_or(N::zero(), |&child_idx| {
-          let child = &self.nodes[child_idx];
-          -child.value + self.length_bonus(root, child)
+          self.selection_utility(root, &self.nodes[child_idx], contempt)
         });
 
         // Compute the weight PUCT would have naturally allocated to this child

@@ -415,11 +415,11 @@ fn q_values<N: Float + Sum>(search: &Search<N>) -> Vec<(Pos, f64, f64, f64)> {
 }
 
 /// Searches the side positions queued in `queue`, and those that they lead to
-/// in turn, with full searches.
+/// in turn, with full searches under the search parameters `params`.
 pub(crate) async fn search_side_positions<N, M, R>(
   mut queue: Vec<SideStart>,
   model: &M,
-  readouts: usize,
+  params: Params,
   rng: &mut R,
 ) -> Result<Vec<SidePosition>, M::E>
 where
@@ -437,10 +437,7 @@ where
     }
     // Searched like a full search of the game, at the full budget: the row is
     // a training sample of weight 1.
-    let mut search = Search::new(Params {
-      readouts,
-      ..Params::SELF_PLAY
-    });
+    let mut search = Search::new(params);
     let mut raw_priors = vec![N::zero(); side.field.length()];
     start_full_search(
       &mut search,
@@ -504,10 +501,7 @@ where
     }
     // The next odd move is drawn from the raw policy of the position, which a
     // single step of a fresh search expands the root with.
-    let mut search = Search::new(Params {
-      readouts,
-      ..Params::SELF_PLAY
-    });
+    let mut search = Search::new(params);
     search.mcgs(&mut field, player, model, komi_x_2, rng).await?;
     let mut priors = vec![N::zero(); field.length()];
     search.root_priors(&mut priors);
@@ -567,14 +561,17 @@ where
 
 /// Plays a self-play game out from `field`, opening with a few moves of the raw
 /// policy, and returns the searches of its turns and the side positions
-/// searched off its main line. `readouts` overrides [`Params::SELF_PLAY`]'s
-/// readouts per search call, see [`Params::readouts`].
+/// searched off its main line. `params` are the parameters of every search,
+/// normally [`Params::SELF_PLAY`] with the readouts per search call set, see
+/// [`Params::readouts`]. A search keeps its tree from one turn to the next, so
+/// they must give both players the same draw contempt, see
+/// [`Params::opponent_draw_contempt`].
 pub async fn episode<N, M, R>(
   field: &mut Field,
   mut player: Player,
   model: &M,
   mut komi_x_2: i32,
-  readouts: usize,
+  params: Params,
   rng: &mut R,
 ) -> Result<(Vec<Visits>, Vec<SidePosition>), M::E>
 where
@@ -629,7 +626,7 @@ where
     }
   }
 
-  play_out(field, player, model, komi_x_2, readouts, rng).await
+  play_out(field, player, model, komi_x_2, params, rng).await
 }
 
 /// Plays a self-play game out from `field` with searches, see [`episode`].
@@ -638,7 +635,7 @@ pub async fn play_out<N, M, R>(
   mut player: Player,
   model: &M,
   mut komi_x_2: i32,
-  readouts: usize,
+  params: Params,
   rng: &mut R,
 ) -> Result<(Vec<Visits>, Vec<SidePosition>), M::E>
 where
@@ -649,10 +646,7 @@ where
   Exp1: Distribution<N>,
   Open01: Distribution<N>,
 {
-  let mut search = Search::new(Params {
-    readouts,
-    ..Params::SELF_PLAY
-  });
+  let mut search = Search::new(params);
   let mut visits = Vec::new();
 
   // Raw network policy priors of the root, captured before temperature and
@@ -747,7 +741,7 @@ where
     komi_x_2 = -komi_x_2;
   }
 
-  let side_positions = search_side_positions(side_starts, model, readouts, rng).await?;
+  let side_positions = search_side_positions(side_starts, model, params, rng).await?;
 
   Ok((visits, side_positions))
 }

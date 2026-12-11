@@ -30,6 +30,9 @@ pub struct PlayParams {
   pub pass_overhead: f64,
   pub in_flight_passes: usize,
   pub readouts: usize,
+  /// How much worse than an even game both players count a draw, see
+  /// `Params::draw_contempt`.
+  pub draw_contempt: f64,
   /// Games to take the starting positions from instead of playing openings:
   /// each decided one is played out anew from its first position the eventual
   /// winner's search valued at [`Self::start_value`] or more.
@@ -429,6 +432,19 @@ pub fn cli_parse() -> (Config, Action) {
         .num_args(1)
         .value_parser(value_parser!(usize))
         .default_value("1"),
+    )
+    .arg(
+      Arg::new("draw-contempt")
+        .long("draw-contempt")
+        .help(
+          "How much worse than an even game both players' searches count a draw: the probability of one times \
+           this is taken off a move's utility. Above 0 both sides take risks to avoid draws, giving up to this \
+           much win/loss value per unit of draw probability; 0 leaves a draw worth an even game",
+        )
+        .num_args(1)
+        .value_parser(value_parser!(f64))
+        .allow_negative_numbers(true)
+        .default_value("0"),
     )
     .arg(
       Arg::new("start-games")
@@ -840,6 +856,7 @@ pub fn cli_parse() -> (Config, Action) {
       let pass_overhead = matches.get_one("pass-overhead").copied().unwrap();
       let in_flight_passes = matches.get_one("in-flight-passes").copied().unwrap();
       let readouts = matches.get_one("readouts").copied().unwrap();
+      let draw_contempt = matches.get_one("draw-contempt").copied().unwrap();
       let start_games = matches.get_one("start-games").cloned();
       let start_value = matches.get_one("start-value").copied().unwrap();
       let start_draws = matches.get_flag("start-draws");
@@ -858,6 +875,7 @@ pub fn cli_parse() -> (Config, Action) {
         pass_overhead,
         in_flight_passes,
         readouts,
+        draw_contempt,
         start_games,
         start_value,
         start_draws,

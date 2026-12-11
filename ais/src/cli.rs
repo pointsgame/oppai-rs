@@ -30,7 +30,7 @@ pub fn groups() -> [ArgGroup; 3] {
   ]
 }
 
-pub fn args() -> [Arg; 18] {
+pub fn args() -> [Arg; 19] {
   [
     Arg::new("solver")
       .short('s')
@@ -172,6 +172,17 @@ pub fn args() -> [Arg; 18] {
       .value_parser(value_parser!(i32))
       .allow_negative_numbers(true)
       .default_value("0"),
+    Arg::new("draw-contempt")
+      .long("draw-contempt")
+      .help(
+        "How much worse than an even game the zero solver counts a draw for its own side: the probability of \
+         one times this is taken off a move's utility. Above 0 it takes risks to avoid draws, giving up to this \
+         much win/loss value per unit of draw probability; below 0 it plays for one",
+      )
+      .num_args(1)
+      .value_parser(value_parser!(f64))
+      .allow_negative_numbers(true)
+      .default_value("0"),
   ]
 }
 
@@ -206,5 +217,6 @@ pub fn parse_config(matches: &ArgMatches) -> Config {
     wide_minimax: wide_minimax_config,
     solver: matches.get_one("solver").copied().unwrap(),
     komi_x_2: matches.get_one("komi-x2").copied().unwrap(),
+    draw_contempt: matches.get_one("draw-contempt").copied().unwrap(),
   }
 }

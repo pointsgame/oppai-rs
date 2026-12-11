@@ -298,6 +298,14 @@ where
   Exp1: Distribution<N>,
   Open01: Distribution<N>,
 {
+  // Both players' searches alike, since a game's search keeps its tree from
+  // one turn to the next.
+  let search_params = Params {
+    readouts: params.readouts,
+    draw_contempt: params.draw_contempt,
+    opponent_draw_contempt: params.draw_contempt,
+    ..Params::SELF_PLAY
+  };
   let games = iter::from_fn(|| {
     if should_stop.load(std::sync::atomic::Ordering::Relaxed) {
       return None;
@@ -332,7 +340,7 @@ where
       }) = start
       {
         let mover_komi_x_2 = if player == Player::Red { komi_x_2 } else { -komi_x_2 };
-        let (visits, side_positions) = play_out(&mut field, player, &model, mover_komi_x_2, params.readouts, &mut rng)
+        let (visits, side_positions) = play_out(&mut field, player, &model, mover_komi_x_2, search_params, &mut rng)
           .await
           .map_err(model_failure)?;
         return Ok::<_, Error>((vec![(field, visits, side_positions)], komi_x_2));
@@ -347,7 +355,7 @@ where
         player = player.next();
       }
 
-      let (visits, side_positions) = episode(&mut field, player, &model, komi_x_2, params.readouts, &mut rng)
+      let (visits, side_positions) = episode(&mut field, player, &model, komi_x_2, search_params, &mut rng)
         .await
         .map_err(model_failure)?;
       let mut games = vec![(field, visits, side_positions)];
@@ -364,16 +372,10 @@ where
           break;
         }
         let mut field = fork.field;
-        let (visits, side_positions) = play_out(
-          &mut field,
-          fork.player,
-          &model,
-          fork.komi_x_2,
-          params.readouts,
-          &mut rng,
-        )
-        .await
-        .map_err(model_failure)?;
+        let (visits, side_positions) =
+          play_out(&mut field, fork.player, &model, fork.komi_x_2, search_params, &mut rng)
+            .await
+            .map_err(model_failure)?;
         games.push((field, visits, side_positions));
       }
 

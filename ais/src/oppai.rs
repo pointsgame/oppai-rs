@@ -43,6 +43,9 @@ pub struct Config {
   pub solver: Solver,
   /// Komi multiplied by 2 from Red's perspective, used by the zero solvers.
   pub komi_x_2: i32,
+  /// How much worse than an even game the zero solver counts a draw for its
+  /// own side, see `oppai_zero::mcgs::Params::draw_contempt`.
+  pub draw_contempt: f64,
 }
 
 impl Default for Config {
@@ -53,6 +56,7 @@ impl Default for Config {
       wide_minimax: Default::default(),
       solver: Solver::Uct,
       komi_x_2: 0,
+      draw_contempt: 0.0,
     }
   }
 }
@@ -249,6 +253,7 @@ impl<N: Float + Sum + Display + Debug + 'static, M: Model<N> + 'static> Oppai<N,
       Solver::Zero => Either::Right(Either::Right(Either::Left(Zero(InnerZero::new(
         model,
         config.komi_x_2,
+        config.draw_contempt,
       ))))),
       Solver::ZeroPolicy => Either::Right(Either::Right(Either::Right(ZeroPolicy::new(model, config.komi_x_2)))),
     };
