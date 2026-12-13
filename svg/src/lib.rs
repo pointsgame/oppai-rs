@@ -70,12 +70,6 @@ impl Default for Config {
 const DOT_ID: &str = "dot";
 const DOT_REF: &str = "#dot";
 
-const VERTICAL_LINE_ID: &str = "verticalLine";
-const VERTICAL_LINE_REF: &str = "#verticalLine";
-
-const HORIZONTAL_LINE_ID: &str = "horizontalLine";
-const HORIZONTAL_LINE_REF: &str = "#horizontalLine";
-
 const POINTER_ID: &str = "pointer";
 const POINTER_REF: &str = "#pointer";
 
@@ -109,27 +103,12 @@ pub fn field_to_svg(config: &Config, extended_field: &ExtendedField) -> Document
 
   let mut defs = Definitions::new();
   if !extended_field.field.is_empty() {
-    defs = defs
-      .add(
-        Circle::new()
-          .set("id", DOT_ID)
-          .set("r", point_radius)
-          .set("shape-rendering", "geometricPrecision"),
-      )
-      .add(
-        Rectangle::new()
-          .set("id", VERTICAL_LINE_ID)
-          .set("width", point_radius)
-          .set("height", step_y)
-          .set("fill-opacity", config.filling_alpha),
-      )
-      .add(
-        Rectangle::new()
-          .set("id", HORIZONTAL_LINE_ID)
-          .set("width", step_x)
-          .set("height", point_radius)
-          .set("fill-opacity", config.filling_alpha),
-      );
+    defs = defs.add(
+      Circle::new()
+        .set("id", DOT_ID)
+        .set("r", point_radius)
+        .set("shape-rendering", "geometricPrecision"),
+    );
   }
   if config.pointer && config.shared_pointer {
     defs = defs.add(
@@ -220,191 +199,55 @@ pub fn field_to_svg(config: &Config, extended_field: &ExtendedField) -> Document
     document = document.add(circle);
   }
 
-  // fill extended area to display connecting lines
+  // fill extended area to display connecting lines, a single path per player
 
   if config.extended_filling {
-    for &pos in &extended_field.field.moves {
-      let player = extended_field.field.cell(pos).get_player();
-      let color = color(player);
-      let (x, y) = pos_to_point(pos);
-      let captured = extended_field.captured[pos];
-      let is_owner = |pos: Pos| -> bool {
-        extended_field.field.cell(pos).is_players_point(player)
-          || extended_field.captured[pos] > 0 && (captured == 0 || extended_field.captured[pos] < captured)
-      };
-
-      // draw vertical lines
-
-      if extended_field
-        .field
-        .cell(extended_field.field.s(pos))
-        .is_players_point(player)
-      {
-        if !is_owner(extended_field.field.w(pos)) && !is_owner(extended_field.field.sw(pos)) {
-          let rectangle = Use::new()
-            .set("href", VERTICAL_LINE_REF)
-            .set("x", x - point_radius)
-            .set("y", y)
-            .set("fill", color);
-          document = document.add(rectangle);
-        }
-
-        if !is_owner(extended_field.field.e(pos)) && !is_owner(extended_field.field.se(pos)) {
-          let rectangle = Use::new()
-            .set("href", VERTICAL_LINE_REF)
-            .set("x", x)
-            .set("y", y)
-            .set("fill", color);
-          document = document.add(rectangle);
-        }
-      }
-
-      // draw horizontal lines
-
-      if extended_field
-        .field
-        .cell(extended_field.field.e(pos))
-        .is_players_point(player)
-      {
-        if !is_owner(extended_field.field.n(pos)) && !is_owner(extended_field.field.ne(pos)) {
-          let rectangle = Use::new()
-            .set("href", HORIZONTAL_LINE_REF)
-            .set("x", x)
-            .set("y", y - point_radius)
-            .set("fill", color);
-          document = document.add(rectangle);
-        }
-
-        if !is_owner(extended_field.field.s(pos)) && !is_owner(extended_field.field.se(pos)) {
-          let rectangle = Use::new()
-            .set("href", HORIZONTAL_LINE_REF)
-            .set("x", x)
-            .set("y", y)
-            .set("fill", color);
-          document = document.add(rectangle);
-        }
-      }
-
-      // draw \ diagonal lines
-
-      let diag_width = point_radius / 2f32.sqrt();
-
-      if extended_field
-        .field
-        .cell(extended_field.field.se(pos))
-        .is_players_point(player)
-      {
-        let (x2, y2) = pos_to_point(extended_field.field.se(pos));
-
-        if is_owner(extended_field.field.e(pos)) && !is_owner(extended_field.field.s(pos)) {
-          let data = Data::new()
-            .move_to((x, y))
-            .line_to((x - diag_width, y + diag_width))
-            .line_to((x2 - diag_width, y2 + diag_width))
-            .line_to((x2, y2))
-            .close();
-          let path = Path::new()
-            .set("fill", color)
-            .set("fill-opacity", config.filling_alpha)
-            .set("shape-rendering", "crispEdges")
-            .set("d", data);
-          document = document.add(path);
-        }
-
-        if is_owner(extended_field.field.s(pos)) && !is_owner(extended_field.field.e(pos)) {
-          let data = Data::new()
-            .move_to((x, y))
-            .line_to((x + diag_width, y - diag_width))
-            .line_to((x2 + diag_width, y2 - diag_width))
-            .line_to((x2, y2))
-            .close();
-          let path = Path::new()
-            .set("fill", color)
-            .set("fill-opacity", config.filling_alpha)
-            .set("shape-rendering", "crispEdges")
-            .set("d", data);
-          document = document.add(path);
-        }
-      }
-
-      // draw / diagonal lines
-
-      if extended_field
-        .field
-        .cell(extended_field.field.ne(pos))
-        .is_players_point(player)
-      {
-        let (x2, y2) = pos_to_point(extended_field.field.ne(pos));
-
-        if is_owner(extended_field.field.e(pos)) && !is_owner(extended_field.field.n(pos)) {
-          let data = Data::new()
-            .move_to((x, y))
-            .line_to((x - diag_width, y - diag_width))
-            .line_to((x2 - diag_width, y2 - diag_width))
-            .line_to((x2, y2))
-            .close();
-          let path = Path::new()
-            .set("fill", color)
-            .set("fill-opacity", config.filling_alpha)
-            .set("shape-rendering", "crispEdges")
-            .set("d", data);
-          document = document.add(path);
-        }
-
-        if is_owner(extended_field.field.n(pos)) && !is_owner(extended_field.field.e(pos)) {
-          let data = Data::new()
-            .move_to((x, y))
-            .line_to((x + diag_width, y + diag_width))
-            .line_to((x2 + diag_width, y2 + diag_width))
-            .line_to((x2, y2))
-            .close();
-          let path = Path::new()
-            .set("fill", color)
-            .set("fill-opacity", config.filling_alpha)
-            .set("shape-rendering", "crispEdges")
-            .set("d", data);
-          document = document.add(path);
-        }
-      }
-    }
-  }
-
-  // captures from the deepest nesting level, so that inner surroundings are
-  // under outer ones, with a single path per player and level: all chains
-  // have the same orientation, so with the nonzero fill rule overlapping areas
-  // are filled only once
-
-  let depths = extended_field.captures_depths();
-  for depth in (0..=depths.iter().copied().max().unwrap_or(0)).rev() {
     for player in [Player::Red, Player::Black] {
+      let strips = extended_field.extended_strips(player);
+      if strips.is_empty() {
+        continue;
+      }
+
+      let point = |(pos, (dx, dy)): (Pos, (f32, f32))| {
+        let (x, y) = pos_to_point(pos);
+        (x + dx * point_radius, y + dy * point_radius)
+      };
       let mut data = Data::new();
-      for ((chain, _, _), _) in extended_field
-        .captures
-        .iter()
-        .zip(&depths)
-        .filter(|&(&(ref chain, p, _), &d)| {
-          d == depth && p == player && (config.maximum_area_filling || chain.len() >= 4)
-        })
-      {
-        data = data.move_to(pos_to_point(chain[0]));
-        for &pos in chain.iter().skip(1) {
-          data = data.line_to(pos_to_point(pos));
+      for strip in strips {
+        data = data.move_to(point(strip[0]));
+        for &vertex in &strip[1..] {
+          data = data.line_to(point(vertex));
         }
         data = data.close();
-      }
-
-      if data.is_empty() {
-        continue;
       }
 
       let path = Path::new()
         .set("fill", color(player))
         .set("fill-opacity", config.filling_alpha)
-        .set("fill-rule", "nonzero")
         .set("shape-rendering", "crispEdges")
         .set("d", data);
       document = document.add(path);
     }
+  }
+
+  // captures, a single path per layer
+
+  for (player, chains) in extended_field.capture_layers(config.maximum_area_filling) {
+    let mut data = Data::new();
+    for chain in chains {
+      data = data.move_to(pos_to_point(chain[0]));
+      for &pos in chain.iter().skip(1) {
+        data = data.line_to(pos_to_point(pos));
+      }
+      data = data.close();
+    }
+
+    let path = Path::new()
+      .set("fill", color(player))
+      .set("fill-opacity", config.filling_alpha)
+      .set("shape-rendering", "crispEdges")
+      .set("d", data);
+    document = document.add(path);
   }
 
   // last point

@@ -3,7 +3,7 @@ use iced::alignment::Vertical;
 use iced::mouse::Cursor;
 use iced::widget::canvas::{self, Frame, Text};
 use iced::widget::text::Alignment;
-use iced::{Color, Pixels, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
+use iced::{Color, Pixels, Point, Rectangle, Renderer, Theme, Vector, mouse};
 use oppai_field::extended_field::ExtendedField;
 use oppai_field::field::Pos;
 use oppai_field::player::Player;
@@ -275,147 +275,19 @@ impl<E: Extra> canvas::Program<CanvasMessage> for CanvasField<E> {
         frame.fill(&points, color(&self.config, player));
       }
 
-      // fill extended area to display connecting lines
+      // fill extended area to display connecting lines, a single path per
+      // player
 
       if self.config.extended_filling {
-        for &pos in &self.extended_field.field.moves {
-          let player = self.extended_field.field.cell(pos).get_player();
-          let mut color = color(&self.config, player);
-          color.a = self.config.filling_alpha;
-          let p = pos_to_point(pos);
-          let captured = self.extended_field.captured[pos];
-          let is_owner = |pos: Pos| -> bool {
-            self.extended_field.field.cell(pos).is_players_point(player)
-              || self.extended_field.captured[pos] > 0
-                && (captured == 0 || self.extended_field.captured[pos] < captured)
-          };
-
-          // draw vertical lines
-
-          if self
-            .extended_field
-            .field
-            .cell(self.extended_field.field.s(pos))
-            .is_players_point(player)
-          {
-            if !is_owner(self.extended_field.field.w(pos)) && !is_owner(self.extended_field.field.sw(pos)) {
-              frame.fill_rectangle(p, Size::new(-point_radius, step_y), color);
-            }
-
-            if !is_owner(self.extended_field.field.e(pos)) && !is_owner(self.extended_field.field.se(pos)) {
-              frame.fill_rectangle(p, Size::new(point_radius, step_y), color);
-            }
-          }
-
-          // draw horizontal lines
-
-          if self
-            .extended_field
-            .field
-            .cell(self.extended_field.field.e(pos))
-            .is_players_point(player)
-          {
-            if !is_owner(self.extended_field.field.n(pos)) && !is_owner(self.extended_field.field.ne(pos)) {
-              frame.fill_rectangle(p, Size::new(step_x, -point_radius), color);
-            }
-
-            if !is_owner(self.extended_field.field.s(pos)) && !is_owner(self.extended_field.field.se(pos)) {
-              frame.fill_rectangle(p, Size::new(step_x, point_radius), color);
-            }
-          }
-
-          // draw \ diagonal lines
-
-          let diag_width = point_radius / 2f32.sqrt();
-
-          if self
-            .extended_field
-            .field
-            .cell(self.extended_field.field.se(pos))
-            .is_players_point(player)
-          {
-            let p2 = pos_to_point(self.extended_field.field.se(pos));
-
-            if is_owner(self.extended_field.field.e(pos)) && !is_owner(self.extended_field.field.s(pos)) {
-              let path = canvas::Path::new(|path| {
-                let vec = Vector::new(-diag_width, diag_width);
-                path.move_to(p);
-                path.line_to(p + vec);
-                path.line_to(p2 + vec);
-                path.line_to(p2);
-              });
-              frame.fill(&path, color);
-            }
-
-            if is_owner(self.extended_field.field.s(pos)) && !is_owner(self.extended_field.field.e(pos)) {
-              let path = canvas::Path::new(|path| {
-                let vec = Vector::new(diag_width, -diag_width);
-                path.move_to(p);
-                path.line_to(p + vec);
-                path.line_to(p2 + vec);
-                path.line_to(p2);
-              });
-              frame.fill(&path, color);
-            }
-          }
-
-          // draw / diagonal lines
-
-          if self
-            .extended_field
-            .field
-            .cell(self.extended_field.field.ne(pos))
-            .is_players_point(player)
-          {
-            let p2 = pos_to_point(self.extended_field.field.ne(pos));
-
-            if is_owner(self.extended_field.field.e(pos)) && !is_owner(self.extended_field.field.n(pos)) {
-              let path = canvas::Path::new(|path| {
-                let vec = Vector::new(-diag_width, -diag_width);
-                path.move_to(p);
-                path.line_to(p + vec);
-                path.line_to(p2 + vec);
-                path.line_to(p2);
-              });
-              frame.fill(&path, color);
-            }
-
-            if is_owner(self.extended_field.field.n(pos)) && !is_owner(self.extended_field.field.e(pos)) {
-              let path = canvas::Path::new(|path| {
-                let vec = Vector::new(diag_width, diag_width);
-                path.move_to(p);
-                path.line_to(p + vec);
-                path.line_to(p2 + vec);
-                path.line_to(p2);
-              });
-              frame.fill(&path, color);
-            }
-          }
-        }
-      }
-
-      // fill captures from the deepest nesting level, so that inner
-      // surroundings are under outer ones, with a single path per player and
-      // level: all chains have the same orientation, so with the nonzero fill
-      // rule overlapping areas are filled only once
-
-      let depths = self.extended_field.captures_depths();
-      for depth in (0..=depths.iter().copied().max().unwrap_or(0)).rev() {
         for player in [Player::Red, Player::Black] {
           let path = canvas::Path::new(|path| {
-            for ((chain, _, _), _) in
-              self
-                .extended_field
-                .captures
-                .iter()
-                .zip(&depths)
-                .filter(|&(&(ref chain, p, _), &d)| {
-                  d == depth && p == player && (self.config.maximum_area_filling || chain.len() >= 4)
-                })
-            {
-              path.move_to(pos_to_point(chain[0]));
-              for &pos in chain.iter().skip(1) {
-                path.line_to(pos_to_point(pos));
+            let point = |(pos, (dx, dy)): (Pos, (f32, f32))| {
+              pos_to_point(pos) + Vector::new(dx * point_radius, dy * point_radius)
+            };
+            for strip in self.extended_field.extended_strips(player) {
+              path.move_to(point(strip[0]));
+              for &vertex in &strip[1..] {
+                path.line_to(point(vertex));
               }
               path.close();
             }
@@ -424,14 +296,27 @@ impl<E: Extra> canvas::Program<CanvasMessage> for CanvasField<E> {
           let mut color = color(&self.config, player);
           color.a = self.config.filling_alpha;
 
-          frame.fill(
-            &path,
-            canvas::Fill {
-              style: canvas::Style::Solid(color),
-              rule: canvas::fill::Rule::NonZero,
-            },
-          );
+          frame.fill(&path, color);
         }
+      }
+
+      // fill captures, a single path per layer
+
+      for (player, chains) in self.extended_field.capture_layers(self.config.maximum_area_filling) {
+        let path = canvas::Path::new(|path| {
+          for chain in &chains {
+            path.move_to(pos_to_point(chain[0]));
+            for &pos in chain.iter().skip(1) {
+              path.line_to(pos_to_point(pos));
+            }
+            path.close();
+          }
+        });
+
+        let mut color = color(&self.config, player);
+        color.a = self.config.filling_alpha;
+
+        frame.fill(&path, color);
       }
 
       // mark last point
