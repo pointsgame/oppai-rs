@@ -193,16 +193,13 @@ impl ExtendedField {
       .collect()
   }
 
-  /// Strips of the extended filling, which make lines of adjacent points of
-  /// the player visible: quadrilaterals of the point radius width along the
-  /// sides of lines that don't border the player's area. Every vertex is a
-  /// position shifted by an offset measured in point radii. All strips have
-  /// the same orientation, so they can be filled as a single path with the
-  /// nonzero fill rule, filling overlaps only once.
-  pub fn extended_strips(&self, player: Player) -> Vec<[(Pos, (f32, f32)); 4]> {
+  /// Bars of the extended filling, which make lines of adjacent points of the
+  /// player visible: horizontal and vertical lines that don't border the
+  /// player's area on either side. Other lines are covered by the expanded
+  /// areas, see `expand`.
+  pub fn extended_bars(&self, player: Player) -> Vec<[Pos; 2]> {
     let field = &self.field;
-    let diag = std::f32::consts::FRAC_1_SQRT_2;
-    let mut strips = Vec::new();
+    let mut bars = Vec::new();
     for &pos in field
       .moves
       .iter()
@@ -212,57 +209,39 @@ impl ExtendedField {
       let is_point = |pos: Pos| field.cell(pos).is_players_point(player);
       let is_owner =
         |pos: Pos| is_point(pos) || self.captured[pos] > 0 && (captured == 0 || self.captured[pos] < captured);
-      let mut add = |to: Pos, offset: (f32, f32)| {
-        let dx = field.to_x(to) as f32 - field.to_x(pos) as f32;
-        let dy = field.to_y(to) as f32 - field.to_y(pos) as f32;
-        let (from, to) = if offset.0 * dy - offset.1 * dx > 0.0 {
-          (pos, to)
-        } else {
-          (to, pos)
-        };
-        strips.push([(from, (0.0, 0.0)), (from, offset), (to, offset), (to, (0.0, 0.0))]);
-      };
-
       let (n, s, w, e) = (field.n(pos), field.s(pos), field.w(pos), field.e(pos));
       let (ne, sw, se) = (field.ne(pos), field.sw(pos), field.se(pos));
 
-      if is_point(s) {
-        if !is_owner(w) && !is_owner(sw) {
-          add(s, (-1.0, 0.0));
-        }
-        if !is_owner(e) && !is_owner(se) {
-          add(s, (1.0, 0.0));
-        }
+      if is_point(e) && ![n, s, ne, se].into_iter().any(is_owner) {
+        bars.push([pos, e]);
       }
-
-      if is_point(e) {
-        if !is_owner(n) && !is_owner(ne) {
-          add(e, (0.0, -1.0));
-        }
-        if !is_owner(s) && !is_owner(se) {
-          add(e, (0.0, 1.0));
-        }
-      }
-
-      if is_point(se) {
-        if is_owner(e) && !is_owner(s) {
-          add(se, (-diag, diag));
-        }
-        if is_owner(s) && !is_owner(e) {
-          add(se, (diag, -diag));
-        }
-      }
-
-      if is_point(ne) {
-        if is_owner(e) && !is_owner(n) {
-          add(ne, (-diag, -diag));
-        }
-        if is_owner(n) && !is_owner(e) {
-          add(ne, (diag, diag));
-        }
+      if is_point(s) && ![w, e, sw, se].into_iter().any(is_owner) {
+        bars.push([pos, s]);
       }
     }
-    strips
+    bars
+  }
+
+  /// Expands a capture chain or a bar, so that the filling covers the points
+  /// on its border: every edge is moved outwards by the point radius divided
+  /// by the square root of two, with its ends on the circles of the points.
+  /// Every vertex is a position shifted by an offset measured in point radii.
+  /// The orientation is preserved.
+  pub fn expand(&self, chain: &[Pos]) -> Vec<(Pos, (f32, f32))> {
+    let mut result = Vec::with_capacity(chain.len() * 2);
+    for (i, &from) in chain.iter().enumerate() {
+      let to = chain[(i + 1) % chain.len()];
+      let dx = self.field.to_x(to) as f32 - self.field.to_x(from) as f32;
+      let dy = self.field.to_y(to) as f32 - self.field.to_y(from) as f32;
+      // Divided by the square root of two, so that ends are on the circles.
+      let scale = 1.0 / (2.0 * (dx * dx + dy * dy)).sqrt();
+      let (dx, dy) = (dx * scale, dy * scale);
+      // Chains are oriented so that this normal points outwards.
+      let (nx, ny) = (-dy, dx);
+      result.push((from, (nx + dx, ny + dy)));
+      result.push((to, (nx - dx, ny - dy)));
+    }
+    result
   }
 
   pub fn put_point(&mut self, pos: Pos) -> bool {

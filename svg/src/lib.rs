@@ -30,9 +30,10 @@ pub struct Config {
   pub point_radius: f32,
   /// The alpha value (transparency) used for captured areas.
   pub filling_alpha: f32,
-  /// Whither to fill slighter wider area which allows to mark sticks.
+  /// Whether to fill slightly wider area which covers points on borders and
+  /// allows to mark sticks.
   ///
-  /// It is ignored if `maximum_area_filling` is disabled.
+  /// Sticks are marked only if `maximum_area_filling` is enabled.
   pub extended_filling: bool,
   /// Whether to fill the maximum possible area.
   pub maximum_area_filling: bool,
@@ -199,45 +200,29 @@ pub fn field_to_svg(config: &Config, extended_field: &ExtendedField) -> Document
     document = document.add(circle);
   }
 
-  // fill extended area to display connecting lines, a single path per player
+  // captures expanded by the extended filling, a single path per layer, and
+  // bars of the extended filling, which make lines of points visible, a single
+  // path per player
 
-  if config.extended_filling {
-    for player in [Player::Red, Player::Black] {
-      let strips = extended_field.extended_strips(player);
-      if strips.is_empty() {
-        continue;
-      }
-
-      let point = |(pos, (dx, dy)): (Pos, (f32, f32))| {
-        let (x, y) = pos_to_point(pos);
-        (x + dx * point_radius, y + dy * point_radius)
-      };
-      let mut data = Data::new();
-      for strip in strips {
-        data = data.move_to(point(strip[0]));
-        for &vertex in &strip[1..] {
-          data = data.line_to(point(vertex));
-        }
-        data = data.close();
-      }
-
-      let path = Path::new()
-        .set("fill", color(player))
-        .set("fill-opacity", config.filling_alpha)
-        .set("shape-rendering", "crispEdges")
-        .set("d", data);
-      document = document.add(path);
+  let fill_chains = |document: Document, player: Player, chains: &[&[Pos]]| {
+    if chains.is_empty() {
+      return document;
     }
-  }
 
-  // captures, a single path per layer
-
-  for (player, chains) in extended_field.capture_layers(config.maximum_area_filling) {
+    let point = |(pos, (dx, dy)): (Pos, (f32, f32))| {
+      let (x, y) = pos_to_point(pos);
+      (x + dx * point_radius, y + dy * point_radius)
+    };
     let mut data = Data::new();
-    for chain in chains {
-      data = data.move_to(pos_to_point(chain[0]));
-      for &pos in chain.iter().skip(1) {
-        data = data.line_to(pos_to_point(pos));
+    for &chain in chains {
+      let vertices = if config.extended_filling {
+        extended_field.expand(chain)
+      } else {
+        chain.iter().map(|&pos| (pos, (0.0, 0.0))).collect()
+      };
+      data = data.move_to(point(vertices[0]));
+      for &vertex in &vertices[1..] {
+        data = data.line_to(point(vertex));
       }
       data = data.close();
     }
@@ -247,7 +232,22 @@ pub fn field_to_svg(config: &Config, extended_field: &ExtendedField) -> Document
       .set("fill-opacity", config.filling_alpha)
       .set("shape-rendering", "crispEdges")
       .set("d", data);
-    document = document.add(path);
+    document.add(path)
+  };
+
+  if config.extended_filling && config.maximum_area_filling {
+    for player in [Player::Red, Player::Black] {
+      let bars = extended_field.extended_bars(player);
+      document = fill_chains(
+        document,
+        player,
+        &bars.iter().map(|bar| bar.as_slice()).collect::<Vec<_>>(),
+      );
+    }
+  }
+
+  for (player, chains) in extended_field.capture_layers(config.maximum_area_filling) {
+    document = fill_chains(document, player, &chains);
   }
 
   // last point

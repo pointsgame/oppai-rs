@@ -275,39 +275,24 @@ impl<E: Extra> canvas::Program<CanvasMessage> for CanvasField<E> {
         frame.fill(&points, color(&self.config, player));
       }
 
-      // fill extended area to display connecting lines, a single path per
-      // player
+      // fill captures expanded by the extended filling, a single path per
+      // layer, and bars of the extended filling, which make lines of points
+      // visible, a single path per player
 
-      if self.config.extended_filling {
-        for player in [Player::Red, Player::Black] {
-          let path = canvas::Path::new(|path| {
-            let point = |(pos, (dx, dy)): (Pos, (f32, f32))| {
-              pos_to_point(pos) + Vector::new(dx * point_radius, dy * point_radius)
-            };
-            for strip in self.extended_field.extended_strips(player) {
-              path.move_to(point(strip[0]));
-              for &vertex in &strip[1..] {
-                path.line_to(point(vertex));
-              }
-              path.close();
-            }
-          });
-
-          let mut color = color(&self.config, player);
-          color.a = self.config.filling_alpha;
-
-          frame.fill(&path, color);
-        }
-      }
-
-      // fill captures, a single path per layer
-
-      for (player, chains) in self.extended_field.capture_layers(self.config.maximum_area_filling) {
+      let extended_filling = self.config.extended_filling;
+      let fill_chains = |frame: &mut Frame, player: Player, chains: &[&[Pos]]| {
+        let point =
+          |(pos, (dx, dy)): (Pos, (f32, f32))| pos_to_point(pos) + Vector::new(dx * point_radius, dy * point_radius);
         let path = canvas::Path::new(|path| {
-          for chain in &chains {
-            path.move_to(pos_to_point(chain[0]));
-            for &pos in chain.iter().skip(1) {
-              path.line_to(pos_to_point(pos));
+          for &chain in chains {
+            let vertices = if extended_filling {
+              self.extended_field.expand(chain)
+            } else {
+              chain.iter().map(|&pos| (pos, (0.0, 0.0))).collect()
+            };
+            path.move_to(point(vertices[0]));
+            for &vertex in &vertices[1..] {
+              path.line_to(point(vertex));
             }
             path.close();
           }
@@ -317,6 +302,21 @@ impl<E: Extra> canvas::Program<CanvasMessage> for CanvasField<E> {
         color.a = self.config.filling_alpha;
 
         frame.fill(&path, color);
+      };
+
+      if extended_filling && self.config.maximum_area_filling {
+        for player in [Player::Red, Player::Black] {
+          let bars = self.extended_field.extended_bars(player);
+          fill_chains(
+            frame,
+            player,
+            &bars.iter().map(|bar| bar.as_slice()).collect::<Vec<_>>(),
+          );
+        }
+      }
+
+      for (player, chains) in self.extended_field.capture_layers(self.config.maximum_area_filling) {
+        fill_chains(frame, player, &chains);
       }
 
       // mark last point

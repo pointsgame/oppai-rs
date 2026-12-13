@@ -18,10 +18,8 @@
 <use fill="black" href="#dot" x="82.5" y="46.5"/>
 <use fill="black" href="#dot" x="101.5" y="27.5"/>
 <use fill="black" href="#dot" x="82.5" y="27.5"/>
-<path d="M27.5,46.5 L23.842857,46.5 L23.842857,27.5 L27.5,27.5 z M27.5,27.5 L27.5,23.842857 L46.5,23.842857 L46.5,27.5 z M46.5,27.5 L50.157143,27.5 L50.157143,46.5 L46.5,46.5 z M46.5,46.5 L46.5,50.157143 L27.5,50.157143 L27.5,46.5 z" fill="red" fill-opacity="0.5" shape-rendering="crispEdges"/>
-<path d="M101.5,46.5 L101.5,50.157143 L82.5,50.157143 L82.5,46.5 z M101.5,27.5 L105.15714,27.5 L105.15714,46.5 L101.5,46.5 z M82.5,46.5 L78.84286,46.5 L78.84286,27.5 L82.5,27.5 z M82.5,27.5 L82.5,23.842857 L101.5,23.842857 L101.5,27.5 z" fill="black" fill-opacity="0.5" shape-rendering="crispEdges"/>
-<path d="M46.5,46.5 L46.5,27.5 L27.5,27.5 z M27.5,46.5 L46.5,46.5 L27.5,27.5 z" fill="red" fill-opacity="0.5" shape-rendering="crispEdges"/>
-<path d="M101.5,27.5 L82.5,46.5 L101.5,46.5 z M82.5,27.5 L82.5,46.5 L101.5,27.5 z" fill="black" fill-opacity="0.5" shape-rendering="crispEdges"/>
+<path d="M49.08599,43.91401 L49.08599,30.08599 L43.91401,24.91401 L30.08599,24.91401 L27.5,31.157143 L42.842857,46.5 z M30.08599,49.08599 L43.91401,49.08599 L46.5,42.842857 L31.157143,27.5 L24.91401,30.08599 L24.91401,43.91401 z" fill="red" fill-opacity="0.5" shape-rendering="crispEdges"/>
+<path d="M97.84286,27.5 L82.5,42.842857 L85.08599,49.08599 L98.91401,49.08599 L104.08599,43.91401 L104.08599,30.08599 z M79.91401,30.08599 L79.91401,43.91401 L86.15714,46.5 L101.5,31.157143 L98.91401,24.91401 L85.08599,24.91401 z" fill="black" fill-opacity="0.5" shape-rendering="crispEdges"/>
 <circle cx="82.5" cy="27.5" fill="none" r="5.485715" shape-rendering="geometricPrecision" stroke="black" stroke-width="2"/>
 <use href="#pointer" x="0" y="0"/>
 <use href="#pointer" x="18.285715" y="0"/>
