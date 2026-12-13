@@ -119,3 +119,25 @@ fn zagram352562() {
   assert_eq!(field.captured_count(Player::Red), 60);
   assert_eq!(field.captured_count(Player::Black), 3);
 }
+
+#[test]
+fn surround_with_triangle_in_same_turn() {
+  env_logger::try_init().ok();
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let field = construct_field(
+    &mut rng,
+    "
+    .ab
+    cAd
+    .fe
+    ",
+  )
+  .into();
+  let sgf = to_sgf_str(&field).unwrap();
+  assert_eq!(
+    sgf,
+    "(;GM[40]SZ[3:3]RU[russian];B[bb];W[ba];W[ca];W[ab];W[cb];W[cc];W[bc.bccbbaab])"
+  );
+  let field_from_sgf: Field = from_sgf_str(sgf.as_ref(), &mut rng).unwrap();
+  assert_eq!(field_from_sgf.moves, field.field().moves);
+}

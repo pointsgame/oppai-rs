@@ -1,7 +1,7 @@
 use rand::Rng;
 
 use crate::{
-  field::{Field, Hash, Pos},
+  field::{Field, Hash, Pos, is_point_inside_ring},
   player::Player,
   zobrist::Zobrist,
 };
@@ -110,10 +110,12 @@ impl ExtendedField {
         }
       };
 
-      let _ = !check(s, e) && (check(s, se) || check(e, se));
-      let _ = !check(e, n) && (check(e, ne) || check(n, ne));
-      let _ = !check(n, w) && (check(n, nw) || check(w, nw));
-      let _ = !check(w, s) && (check(w, sw) || check(s, sw));
+      // Triangles have the same orientation as surrounding chains, so that
+      // overlapping areas can be filled once with the nonzero fill rule.
+      let _ = !check(s, e) && (check(s, se) || check(se, e));
+      let _ = !check(e, n) && (check(e, ne) || check(ne, n));
+      let _ = !check(n, w) && (check(n, nw) || check(nw, w));
+      let _ = !check(w, s) && (check(w, sw) || check(sw, s));
 
       self.player = player.next();
 
@@ -121,6 +123,47 @@ impl ExtendedField {
     } else {
       false
     }
+  }
+
+  /// Nesting depth of every capture: the number of times players alternate
+  /// in surroundings around it. Captures of different players either don't
+  /// overlap or are nested, and the outer one is never older, so drawing them
+  /// from the deepest level keeps inner surroundings under outer ones, while
+  /// captures of the same player at one level can be filled together.
+  pub fn captures_depths(&self) -> Vec<u32> {
+    let doubled_area = |chain: &[Pos]| -> i64 {
+      let xy = |pos: Pos| (self.field.to_x(pos) as i64, self.field.to_y(pos) as i64);
+      let mut area = 0;
+      for (i, &pos) in chain.iter().enumerate() {
+        let (x1, y1) = xy(pos);
+        let (x2, y2) = xy(chain[(i + 1) % chain.len()]);
+        area += x1 * y2 - y1 * x2;
+      }
+      area.abs()
+    };
+
+    // A surrounding has a larger area than everything inside it, so
+    // containers are processed first.
+    let mut order = (0..self.captures.len()).collect::<Vec<_>>();
+    order.sort_by_cached_key(|&i| std::cmp::Reverse(doubled_area(&self.captures[i].0)));
+
+    let mut depths = vec![0; self.captures.len()];
+    for (k, &i) in order.iter().enumerate() {
+      let (chain, player, moves_count) = &self.captures[i];
+      depths[i] = order[..k]
+        .iter()
+        .filter(|&&j| {
+          let (outer, outer_player, outer_moves_count) = &self.captures[j];
+          outer_player != player
+            && outer.len() > 3
+            && outer_moves_count >= moves_count
+            && is_point_inside_ring(self.field.stride, chain[0], outer)
+        })
+        .map(|&j| depths[j] + 1)
+        .max()
+        .unwrap_or(0);
+    }
+    depths
   }
 
   pub fn put_point(&mut self, pos: Pos) -> bool {

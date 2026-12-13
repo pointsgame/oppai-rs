@@ -280,7 +280,7 @@ fn get_intersection_state(rel_x: i32, rel_y: i32) -> IntersectionState {
 }
 
 /// `ring` must be a closed chain of adjacent positions
-fn is_point_inside_ring(stride: u32, pos: Pos, ring: &[Pos]) -> bool {
+pub fn is_point_inside_ring(stride: u32, pos: Pos, ring: &[Pos]) -> bool {
   let (pos_x, pos_y) = to_xy(stride, pos);
   let (begin_x, begin_y) = to_xy(stride, ring[0]);
   // coordinates of ring points relative to pos are tracked incrementally

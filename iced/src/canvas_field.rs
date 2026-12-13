@@ -394,24 +394,44 @@ impl<E: Extra> canvas::Program<CanvasMessage> for CanvasField<E> {
         }
       }
 
-      // fill captures
+      // fill captures from the deepest nesting level, so that inner
+      // surroundings are under outer ones, with a single path per player and
+      // level: all chains have the same orientation, so with the nonzero fill
+      // rule overlapping areas are filled only once
 
-      for (chain, player, _) in &self.extended_field.captures {
-        if !self.config.maximum_area_filling && chain.len() < 4 {
-          continue;
+      let depths = self.extended_field.captures_depths();
+      for depth in (0..=depths.iter().copied().max().unwrap_or(0)).rev() {
+        for player in [Player::Red, Player::Black] {
+          let path = canvas::Path::new(|path| {
+            for ((chain, _, _), _) in
+              self
+                .extended_field
+                .captures
+                .iter()
+                .zip(&depths)
+                .filter(|&(&(ref chain, p, _), &d)| {
+                  d == depth && p == player && (self.config.maximum_area_filling || chain.len() >= 4)
+                })
+            {
+              path.move_to(pos_to_point(chain[0]));
+              for &pos in chain.iter().skip(1) {
+                path.line_to(pos_to_point(pos));
+              }
+              path.close();
+            }
+          });
+
+          let mut color = color(&self.config, player);
+          color.a = self.config.filling_alpha;
+
+          frame.fill(
+            &path,
+            canvas::Fill {
+              style: canvas::Style::Solid(color),
+              rule: canvas::fill::Rule::NonZero,
+            },
+          );
         }
-
-        let path = canvas::Path::new(|path| {
-          path.move_to(pos_to_point(chain[0]));
-          for &pos in chain.iter().skip(1) {
-            path.line_to(pos_to_point(pos));
-          }
-        });
-
-        let mut color = color(&self.config, *player);
-        color.a = self.config.filling_alpha;
-
-        frame.fill(&path, color);
       }
 
       // mark last point

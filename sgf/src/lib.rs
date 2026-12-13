@@ -152,39 +152,31 @@ pub fn to_sgf(field: &ExtendedField) -> Option<SgfNode<Prop>> {
     let x = field.field().to_x(pos) as u8;
     let y = field.field().to_y(pos) as u8;
     let player = field.field().cell(pos).get_player();
-    let mut chains = Vec::new();
     while i > 0 && field.captures[i - 1].2 > n + 1 {
       i -= 1;
     }
-    if i > 0
-      && field.captures[i - 1].0.len() > 3
-      && field.captures[i - 1].1 == player
-      && field.captures[i - 1].2 == n + 1
-    {
-      chains.push(
-        field.captures[i - 1]
-          .0
-          .iter()
-          .map(|&pos| (field.field().to_x(pos) as u8, field.field().to_y(pos) as u8))
-          .collect(),
-      )
-    }
+    // Surrounding chains of the player made at the given move number. Triangles
+    // connecting adjacent points are stored after chains of the same move, so
+    // they are skipped rather than stopping the search.
+    let chains_at = |moves_count: usize| {
+      field.captures[..i]
+        .iter()
+        .rev()
+        .skip_while(move |&&(_, _, c)| c > moves_count)
+        .take_while(move |&&(_, _, c)| c == moves_count)
+        .filter(|(chain, p, _)| chain.len() > 3 && *p == player)
+        .map(|(chain, _, _)| {
+          chain
+            .iter()
+            .map(|&pos| (field.field().to_x(pos) as u8, field.field().to_y(pos) as u8))
+            .collect::<Vec<_>>()
+        })
+    };
+    let mut chains = chains_at(n + 1).collect::<Vec<_>>();
+    // Surroundings caused by the opponent's move into the player's empty base
+    // are reported with the player's next move.
     if n > 0 && field.field().cell(field.field().moves[n - 1]).get_player() == player.next() {
-      for j in 0..2 {
-        if i > j
-          && field.captures[i - j - 1].0.len() > 3
-          && field.captures[i - j - 1].1 == player
-          && field.captures[i - j - 1].2 == n
-        {
-          chains.push(
-            field.captures[i - j - 1]
-              .0
-              .iter()
-              .map(|&pos| (field.field().to_x(pos) as u8, field.field().to_y(pos) as u8))
-              .collect(),
-          )
-        }
-      }
+      chains.extend(chains_at(n));
     }
     let m = Move::Move(x, y, chains);
     let m = format!("{}", m);

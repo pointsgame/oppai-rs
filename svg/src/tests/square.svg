@@ -28,10 +28,8 @@
 <use fill="black" href="#verticalLine" x="101.5" y="27.5"/>
 <use fill="black" href="#verticalLine" x="78.84286" y="27.5"/>
 <use fill="black" href="#horizontalLine" x="82.5" y="23.842857"/>
-<path d="M46.5,46.5 L46.5,27.5 L27.5,27.5" fill="red" fill-opacity="0.5" shape-rendering="crispEdges"/>
-<path d="M27.5,46.5 L46.5,46.5 L27.5,27.5" fill="red" fill-opacity="0.5" shape-rendering="crispEdges"/>
-<path d="M101.5,27.5 L101.5,46.5 L82.5,46.5" fill="black" fill-opacity="0.5" shape-rendering="crispEdges"/>
-<path d="M82.5,27.5 L82.5,46.5 L101.5,27.5" fill="black" fill-opacity="0.5" shape-rendering="crispEdges"/>
+<path d="M46.5,46.5 L46.5,27.5 L27.5,27.5 z M27.5,46.5 L46.5,46.5 L27.5,27.5 z" fill="red" fill-opacity="0.5" fill-rule="nonzero" shape-rendering="crispEdges"/>
+<path d="M101.5,27.5 L82.5,46.5 L101.5,46.5 z M82.5,27.5 L82.5,46.5 L101.5,27.5 z" fill="black" fill-opacity="0.5" fill-rule="nonzero" shape-rendering="crispEdges"/>
 <circle cx="82.5" cy="27.5" fill="none" r="5.485715" shape-rendering="geometricPrecision" stroke="black" stroke-width="2"/>
 <use href="#pointer" x="0" y="0"/>
 <use href="#pointer" x="18.285715" y="0"/>

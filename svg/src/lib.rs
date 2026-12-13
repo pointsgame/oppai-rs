@@ -369,24 +369,42 @@ pub fn field_to_svg(config: &Config, extended_field: &ExtendedField) -> Document
     }
   }
 
-  // captures
+  // captures from the deepest nesting level, so that inner surroundings are
+  // under outer ones, with a single path per player and level: all chains
+  // have the same orientation, so with the nonzero fill rule overlapping areas
+  // are filled only once
 
-  for (chain, player, _) in &extended_field.captures {
-    if !config.maximum_area_filling && chain.len() < 4 {
-      continue;
+  let depths = extended_field.captures_depths();
+  for depth in (0..=depths.iter().copied().max().unwrap_or(0)).rev() {
+    for player in [Player::Red, Player::Black] {
+      let mut data = Data::new();
+      for ((chain, _, _), _) in extended_field
+        .captures
+        .iter()
+        .zip(&depths)
+        .filter(|&(&(ref chain, p, _), &d)| {
+          d == depth && p == player && (config.maximum_area_filling || chain.len() >= 4)
+        })
+      {
+        data = data.move_to(pos_to_point(chain[0]));
+        for &pos in chain.iter().skip(1) {
+          data = data.line_to(pos_to_point(pos));
+        }
+        data = data.close();
+      }
+
+      if data.is_empty() {
+        continue;
+      }
+
+      let path = Path::new()
+        .set("fill", color(player))
+        .set("fill-opacity", config.filling_alpha)
+        .set("fill-rule", "nonzero")
+        .set("shape-rendering", "crispEdges")
+        .set("d", data);
+      document = document.add(path);
     }
-
-    let mut data = Data::new().move_to(pos_to_point(chain[0]));
-    for &pos in chain.iter().skip(1) {
-      data = data.line_to(pos_to_point(pos));
-    }
-
-    let path = Path::new()
-      .set("fill", color(*player))
-      .set("fill-opacity", config.filling_alpha)
-      .set("shape-rendering", "crispEdges")
-      .set("d", data);
-    document = document.add(path);
   }
 
   // last point
