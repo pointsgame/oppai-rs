@@ -452,8 +452,7 @@ impl Examples {
   /// from the perspective of `player`. Each horizon is an exponentially
   /// weighted blend of the future turns' search values with the remaining
   /// weight going to `final_value` (the game result in `player`'s
-  /// perspective). Games without recorded search values fall back to the
-  /// final result for every horizon.
+  /// perspective).
   pub(crate) fn td_values_to_vec<N: Float + Zero + One + Copy>(
     game: &ExampleGame,
     start: usize,
@@ -462,27 +461,22 @@ impl Examples {
     td_values: &mut Vec<N>,
   ) {
     let initial_moves = game.moves.len() - game.visits.len();
-    let has_values = game.visits.iter().any(|visits| visits.3 != 0.0);
     let area = (game.width * game.height) as f64;
     for lookahead in td_lookaheads(area) {
-      let value = if has_values {
-        let now_factor = 1.0 / (1.0 + lookahead);
-        let mut weight_left = 1.0;
-        let mut value = 0.0;
-        for (i, visits) in game.visits.iter().enumerate().skip(start) {
-          let weight = weight_left * now_factor;
-          let sign = if game.moves[initial_moves + i].1 == player {
-            1.0
-          } else {
-            -1.0
-          };
-          value += weight * visits.3 * sign;
-          weight_left -= weight;
-        }
-        value + weight_left * final_value
-      } else {
-        final_value
-      };
+      let now_factor = 1.0 / (1.0 + lookahead);
+      let mut weight_left = 1.0;
+      let mut value = 0.0;
+      for (i, visits) in game.visits.iter().enumerate().skip(start) {
+        let weight = weight_left * now_factor;
+        let sign = if game.moves[initial_moves + i].1 == player {
+          1.0
+        } else {
+          -1.0
+        };
+        value += weight * visits.3 * sign;
+        weight_left -= weight;
+      }
+      let value = value + weight_left * final_value;
       let win = (1.0 + value) / 2.0;
       td_values.push(N::from(win).unwrap());
       td_values.push(N::from(1.0 - win).unwrap());

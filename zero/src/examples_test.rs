@@ -453,19 +453,6 @@ fn batch_q_values_follow_the_search() {
   }
 }
 
-// Games without recorded search values (old data) fall back to the final
-// result for every horizon.
-#[test]
-fn td_values_fall_back_to_final_result() {
-  let game = game([0.0, 0.0]);
-  let mut td_values = Vec::<f64>::new();
-  Examples::td_values_to_vec(&game, 0, Player::Red, 1.0, &mut td_values);
-  for i in 0..TD_VALUES {
-    assert_eq!(td_values[2 * i], 1.0);
-    assert_eq!(td_values[2 * i + 1], 0.0);
-  }
-}
-
 // Every copy of a position is written once, under a random symmetry, instead of
 // once under each of them; the symmetries a rectangle cannot fit transposed are
 // never drawn for it.
