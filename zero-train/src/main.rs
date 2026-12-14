@@ -1255,8 +1255,16 @@ where
     placed = position;
 
     // A single search step expands the root with the network, filling in the
-    // raw child priors used to measure the surprise.
-    let mut search = Search::<N>::new(Params::SELF_PLAY);
+    // raw child priors used to measure the surprise. The root goes to the net
+    // under one random symmetry rather than the several self-play averages:
+    // the recalculation is bound by the forward passes, so that makes it as
+    // many times faster. The prior is noisier for it, but the surprise only
+    // weighs a position against the others of its game, which share whatever
+    // bias that brings.
+    let mut search = Search::<N>::new(Params {
+      root_symmetries: 1,
+      ..Params::SELF_PLAY
+    });
     search
       .mcgs(&mut position_field, player, model, komi_x_2, rng)
       .await
