@@ -48,7 +48,7 @@ BIN="${BIN:-"$GITROOTDIR"/target/release/oppai-zero-train}"
 # Positions of a games file, from the cache the loop keeps next to it when it is
 # up to date.
 positions() {
-	local file="$1" cache="${1%.sgf.gz}.positions" size
+	local file="$1" cache="${1%.sgf.zst}.positions" size
 	size=$(stat -c %s "$file")
 	if [[ -e "$cache" ]] && [[ "$(cut -d' ' -f1 "$cache")" == "$size" ]]; then
 		cut -d' ' -f2 "$cache"
@@ -64,9 +64,9 @@ fi
 
 # The old run's cycles, newest first, back until they hold the positions wanted.
 LAST=-1
-for f in "$OLD_GAMESDIR"/games_*.sgf.gz; do
+for f in "$OLD_GAMESDIR"/games_*.sgf.zst; do
 	n="${f##*/games_}"
-	n="${n%.sgf.gz}"
+	n="${n%.sgf.zst}"
 	[[ "$n" =~ ^[0-9]+$ ]] && ((n > LAST)) && LAST=$n
 done
 ((LAST >= 0)) || {
@@ -75,14 +75,14 @@ done
 }
 # The latest file may still be being played, and grow while it is counted and
 # copied: it is carried over from a snapshot, so that the plan and the copy
-# agree on its games. Every game is appended as a gzip member of its own, so a
+# agree on its games. Every game is appended as a zstd frame of its own, so a
 # snapshot taken in the middle of a write misses only the end of the last
 # game, and fails to read: it is taken again until it reads in full.
 SNAPSHOT_DIR=$(mktemp -d)
 trap 'rm -rf "$SNAPSHOT_DIR"' EXIT
-SNAPSHOT="$SNAPSHOT_DIR"/games_"$LAST".sgf.gz
+SNAPSHOT="$SNAPSHOT_DIR"/games_"$LAST".sgf.zst
 for ((try = 1; ; try++)); do
-	cp "$OLD_GAMESDIR"/games_"$LAST".sgf.gz "$SNAPSHOT"
+	cp "$OLD_GAMESDIR"/games_"$LAST".sgf.zst "$SNAPSHOT"
 	"$BIN" count --games "$SNAPSHOT" >/dev/null 2>&1 && break
 	((try < 10)) || {
 		echo "Cannot take a snapshot of games_$LAST that reads in full" >&2
@@ -94,7 +94,7 @@ FILES=()
 COUNTS=()
 TOTAL=0
 for ((i = LAST; i >= 0 && TOTAL < WANTED; i--)); do
-	f="$OLD_GAMESDIR"/games_"$i".sgf.gz
+	f="$OLD_GAMESDIR"/games_"$i".sgf.zst
 	((i < LAST)) || f="$SNAPSHOT"
 	[[ -e "$f" ]] || continue
 	count=$(positions "$f")
@@ -112,7 +112,7 @@ fi
 printf '%-6s %-12s %10s\n' cycle from positions
 for ((n = 0; n < ${#FILES[@]}; n++)); do
 	from="${FILES[n]##*/}"
-	printf '%-6s %-12s %10d\n' "$n" "${from%.sgf.gz}" "${COUNTS[n]}"
+	printf '%-6s %-12s %10d\n' "$n" "${from%.sgf.zst}" "${COUNTS[n]}"
 done
 echo "$TOTAL positions carried over, pretrained on $(awk -v t="$TOTAL" -v k="$PRETRAIN_PASSES" 'BEGIN { printf "%d", t * k }') positions"
 
@@ -120,8 +120,8 @@ echo "$TOTAL positions carried over, pretrained on $(awk -v t="$TOTAL" -v k="$PR
 
 mkdir -p "$NEW_GAMESDIR"
 for ((n = 0; n < ${#FILES[@]}; n++)); do
-	dst="$NEW_GAMESDIR"/games_"$n".sgf.gz
+	dst="$NEW_GAMESDIR"/games_"$n".sgf.zst
 	cp --reflink=auto "${FILES[n]}" "$dst"
-	echo "$(stat -c %s "$dst") ${COUNTS[n]}" >"${dst%.sgf.gz}.positions"
+	echo "$(stat -c %s "$dst") ${COUNTS[n]}" >"${dst%.sgf.zst}.positions"
 done
 echo "Copied into $NEW_GAMESDIR; start synchronous_loop.sh on $NEW_BASEDIR with the new network's MODEL_CONFIG"

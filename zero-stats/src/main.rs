@@ -41,7 +41,7 @@ fn cli() -> Command {
     .subcommand(
       Command::new("games")
         .about("Outcomes and lengths of games, how fast decided games end and what drawn games spend their moves on")
-        .arg(files("files", "Games files, gzip-compressed or not, one row each"))
+        .arg(files("files", "Games files, compressed or not, one row each"))
         .arg(
           Arg::new("count")
             .long("count")
@@ -81,7 +81,7 @@ fn cli() -> Command {
     .subcommand(
       Command::new("chains")
         .about("How live dots split into 8-connected chains over the course of games")
-        .arg(files("files", "Games files, gzip-compressed or not, pooled together"))
+        .arg(files("files", "Games files, compressed or not, pooled together"))
         .arg(
           Arg::new("count")
             .long("count")
@@ -93,7 +93,7 @@ fn cli() -> Command {
     .subcommand(
       Command::new("horizons")
         .about("How far ahead play stays connected to a position, by board size: for picking the horizons of targets")
-        .arg(files("files", "Games files, gzip-compressed or not, pooled together"))
+        .arg(files("files", "Games files, compressed or not, pooled together"))
         .arg(
           Arg::new("count")
             .long("count")

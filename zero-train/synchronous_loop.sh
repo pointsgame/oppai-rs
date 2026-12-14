@@ -6,7 +6,7 @@ set -euo pipefail
 	# Runs the entire self-play training process synchronously in a loop:
 	# self-play -> train -> optionally pit the new model against the previous one.
 	#
-	# Games are stored in BASEDIR/games as games_{N}.sgf.gz, where N is the number of
+	# Games are stored in BASEDIR/games as games_{N}.sgf.zst, where N is the number of
 	# the model that played them. Models and optimizer states are stored in
 	# BASEDIR/models as model_{N}.bpk / optimizer_{N}.bpk, together with
 	# model_swa_{N}.bpk holding the averaged weights. Self-play, surprise
@@ -195,7 +195,7 @@ set -euo pipefail
 	# Positions of a games file, counted once and cached next to it for as long
 	# as its size stays the same.
 	positions() {
-		local file="$1" cache="${1%.sgf.gz}.positions" size
+		local file="$1" cache="${1%.sgf.zst}.positions" size
 		[[ -e "$file" ]] || {
 			echo 0
 			return
@@ -262,7 +262,7 @@ set -euo pipefail
 		time "$BIN" --device "$DEVICE" "${HALF_ARGS[@]}" play "${CONFIG_ARGS[@]}" \
 			"$@" \
 			--width $WIDTHS --height $HEIGHTS \
-			--games "$GAMESDIR"/games_"$N".sgf.gz \
+			--games "$GAMESDIR"/games_"$N".sgf.zst \
 			--parallel-games "$PARALLEL_GAMES" \
 			--batch-games "$BATCH_GAMES" \
 			--readouts "$READOUTS" \
@@ -284,7 +284,7 @@ set -euo pipefail
 	# Cycles of games carried over from another run: a run of its own only has a
 	# second cycle once it has a model.
 	CARRIED=0
-	while [[ -e "$GAMESDIR"/games_"$CARRIED".sgf.gz ]]; do
+	while [[ -e "$GAMESDIR"/games_"$CARRIED".sgf.zst ]]; do
 		CARRIED=$((CARRIED + 1))
 	done
 	if ((N == 0 && CARRIED > 1)) && [[ ! -e "$MODELSDIR"/model_0.bpk ]]; then
@@ -304,8 +304,8 @@ set -euo pipefail
 		CARRIED_GAMES=()
 		CARRIED_POSITIONS=0
 		for ((i = 0; i < CARRIED; i++)); do
-			CARRIED_GAMES+=("$GAMESDIR"/games_"$i".sgf.gz)
-			CARRIED_POSITIONS=$((CARRIED_POSITIONS + $(positions "$GAMESDIR"/games_"$i".sgf.gz)))
+			CARRIED_GAMES+=("$GAMESDIR"/games_"$i".sgf.zst)
+			CARRIED_POSITIONS=$((CARRIED_POSITIONS + $(positions "$GAMESDIR"/games_"$i".sgf.zst)))
 		done
 		PRETRAIN_POSITIONS=$(awk -v p="$CARRIED_POSITIONS" -v k="$PRETRAIN_PASSES" 'BEGIN { printf "%d", p * k }')
 		# The optimizer state is saved last, so a step whose optimizer state is
@@ -383,7 +383,7 @@ set -euo pipefail
 			# The very first cycle plays random games, which are nearly free,
 			# until there are enough positions for a first training that does
 			# not just memorize them.
-			while (($(positions "$GAMESDIR"/games_"$N".sgf.gz) < MIN_POSITIONS)); do
+			while (($(positions "$GAMESDIR"/games_"$N".sgf.zst) < MIN_POSITIONS)); do
 				play --count "$NUM_GAMES_PER_CYCLE"
 			done
 
@@ -400,7 +400,7 @@ set -euo pipefail
 			# target, so a full extra cycle is played instead.
 			TO_PLAY="$NUM_GAMES_PER_CYCLE"
 			if ((REJECTED == 0)); then
-				TO_PLAY=$((NUM_GAMES_PER_CYCLE - $(games "$GAMESDIR"/games_"$N".sgf.gz)))
+				TO_PLAY=$((NUM_GAMES_PER_CYCLE - $(games "$GAMESDIR"/games_"$N".sgf.zst)))
 			fi
 			if ((TO_PLAY > 0)); then
 				play --model "$(played_model "$N")" --count "$TO_PLAY"
@@ -408,9 +408,9 @@ set -euo pipefail
 			# The fewer positions the games yield, the more of them it takes:
 			# play as many more as the positions per game so far say are
 			# missing, but at least enough to keep all the parallel games busy.
-			while (($(positions "$GAMESDIR"/games_"$N".sgf.gz) < MIN_NEW_POSITIONS)); do
-				NEW=$(positions "$GAMESDIR"/games_"$N".sgf.gz)
-				PLAYED=$(games "$GAMESDIR"/games_"$N".sgf.gz)
+			while (($(positions "$GAMESDIR"/games_"$N".sgf.zst) < MIN_NEW_POSITIONS)); do
+				NEW=$(positions "$GAMESDIR"/games_"$N".sgf.zst)
+				PLAYED=$(games "$GAMESDIR"/games_"$N".sgf.zst)
 				TO_PLAY=$PARALLEL_GAMES
 				if ((NEW > 0)); then
 					MISSING=$(((MIN_NEW_POSITIONS - NEW) * PLAYED / NEW + 1))
@@ -426,29 +426,29 @@ set -euo pipefail
 		# far. Always at least the current cycle's.
 		TOTAL=0
 		for ((i = N; i >= 0; i--)); do
-			TOTAL=$((TOTAL + $(positions "$GAMESDIR"/games_"$i".sgf.gz)))
+			TOTAL=$((TOTAL + $(positions "$GAMESDIR"/games_"$i".sgf.zst)))
 		done
 		WINDOW=$(window_positions "$TOTAL")
-		NEW=$(positions "$GAMESDIR"/games_"$N".sgf.gz)
+		NEW=$(positions "$GAMESDIR"/games_"$N".sgf.zst)
 		IN_WINDOW=$NEW
 		OLD_GAMES=()
 		for ((i = N - 1; i >= 0 && IN_WINDOW < WINDOW; i--)); do
-			[[ -e "$GAMESDIR"/games_"$i".sgf.gz ]] || continue
-			OLD_GAMES+=("$GAMESDIR"/games_"$i".sgf.gz)
-			IN_WINDOW=$((IN_WINDOW + $(positions "$GAMESDIR"/games_"$i".sgf.gz)))
+			[[ -e "$GAMESDIR"/games_"$i".sgf.zst ]] || continue
+			OLD_GAMES+=("$GAMESDIR"/games_"$i".sgf.zst)
+			IN_WINDOW=$((IN_WINDOW + $(positions "$GAMESDIR"/games_"$i".sgf.zst)))
 		done
 
 		# The games of the previous cycles were played by older models, so their
 		# policy surprise no longer reflects the network about to be trained on
 		# them; recalculate it with the current model first. The current cycle's
 		# games were just played by this model and are used as they are.
-		GAMES=("$GAMESDIR"/games_"$N".sgf.gz)
+		GAMES=("$GAMESDIR"/games_"$N".sgf.zst)
 		if ((${#OLD_GAMES[@]} > 0)); then
 			echo "Recalculate surprise"
 			# The recalculated games are only valid for this cycle's model, so the
 			# file is transient and recreated every cycle; the tool appends to it,
 			# hence the removal.
-			RECALC_GAMES="$BASEDIR"/games_recalc.sgf.gz
+			RECALC_GAMES="$BASEDIR"/games_recalc.sgf.zst
 			rm -f "$RECALC_GAMES"
 			time "$BIN" --device "$DEVICE" "${HALF_ARGS[@]}" recalc-surprise "${CONFIG_ARGS[@]}" \
 				--model "$(played_model "$N")" \
@@ -499,7 +499,7 @@ set -euo pipefail
 				--width $WIDTHS --height $HEIGHTS \
 				--model "$(played_model "$N")" \
 				--model-new "$MODELSDIR"/model_swa_"$((N + 1))".bpk \
-				--games "$GAMESDIR"/pit_"$((N + 1))".sgf.gz \
+				--games "$GAMESDIR"/pit_"$((N + 1))".sgf.zst \
 				--count "$PIT_GAMES" \
 				--win-rate-threshold "$WIN_RATE_THRESHOLD" \
 				--komi-x2 $KOMIS_X2 2>&1 | tee -a "$LOGSDIR"/pit.log || STATUS=$?

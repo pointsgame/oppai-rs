@@ -8,7 +8,6 @@ use burn::{
 use config::{
   Action, BenchParams, Config, CountParams, InitParams, PitParams, PlayParams, RecalcParams, TrainParams, cli_parse,
 };
-use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use futures::StreamExt;
 use ndarray::{Array1, Array2, Array4};
 use num_traits::Float;
@@ -62,11 +61,16 @@ fn init(params: InitParams, device: Device) -> Result<ExitCode> {
   Ok(ExitCode::SUCCESS)
 }
 
-/// Streams the lines of a file of concatenated gzip members, one game per line,
+/// The zstd level games are compressed with. Each game is compressed on its
+/// own with its size known up front, so zstd sizes its window to the game and
+/// even this level takes only a few MB and some tens of ms per game.
+const GAMES_ZSTD_LEVEL: i32 = 19;
+
+/// Streams the lines of a file of concatenated zstd frames, one game per line,
 /// decompressed but not yet parsed.
 fn read_game_lines<P: AsRef<Path>>(path: P) -> Result<impl Iterator<Item = Result<String>>> {
   let file = File::open(path)?;
-  let lines = BufReader::new(MultiGzDecoder::new(BufReader::new(file))).lines();
+  let lines = BufReader::new(zstd::Decoder::new(file)?).lines();
   Ok(lines.map(|line| line.map_err(Error::from)))
 }
 
@@ -83,7 +87,7 @@ fn parse_games(line: &str) -> Result<Vec<SgfNode<Prop>>> {
   )
 }
 
-/// Streams games from a file of concatenated gzip members, decompressing and
+/// Streams games from a file of concatenated zstd frames, decompressing and
 /// parsing one game (line) at a time.
 fn read_games<P: AsRef<Path>>(path: P) -> Result<impl Iterator<Item = Result<SgfNode<Prop>>>> {
   Ok(
@@ -94,15 +98,13 @@ fn read_games<P: AsRef<Path>>(path: P) -> Result<impl Iterator<Item = Result<Sgf
   )
 }
 
-/// Compresses a game into a gzip member of its own, so an interrupted process
-/// never corrupts previously written games and appending remains valid gzip.
+/// Compresses a game into a zstd frame of its own, so an interrupted process
+/// never corrupts previously written games and appending remains valid zstd.
 fn compress_sgf(sgf: &str) -> Result<Vec<u8>> {
-  let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-  writeln!(encoder, "{sgf}")?;
-  Ok(encoder.finish()?)
+  Ok(zstd::bulk::compress(format!("{sgf}\n").as_bytes(), GAMES_ZSTD_LEVEL)?)
 }
 
-/// Appends a game to `file` as a gzip member of its own.
+/// Appends a game to `file` as a zstd frame of its own.
 fn write_sgf(file: &mut File, sgf: &str) -> Result<()> {
   file.write_all(&compress_sgf(sgf)?)?;
   file.flush()?;
@@ -116,14 +118,14 @@ fn write_game(
   side_positions: &[SidePosition],
   komi_x_2: i32,
 ) -> Result<()> {
-  if let Some(member) = encode_game(field, visits, side_positions, komi_x_2)? {
-    file.write_all(&member)?;
+  if let Some(frame) = encode_game(field, visits, side_positions, komi_x_2)? {
+    file.write_all(&frame)?;
     file.flush()?;
   }
   Ok(())
 }
 
-/// A game serialized and compressed into the gzip member [`write_game`] appends,
+/// A game serialized and compressed into the zstd frame [`write_game`] appends,
 /// or `None` for a game with no moves to record.
 fn encode_game(
   field: &ExtendedField,
@@ -275,7 +277,7 @@ fn read_starts<R: Rng>(path: &Path, start_value: f64, draws: bool, rng: &mut R) 
 /// still playing. Every thread keeps taking games until none are left.
 ///
 /// The games file is shared with the other threads. Games are written as
-/// independent gzip members, so the lock only has to keep two of them from
+/// independent zstd frames, so the lock only has to keep two of them from
 /// interleaving.
 #[allow(clippy::too_many_arguments)]
 async fn play_games<N, M, MF, R>(
@@ -1317,24 +1319,24 @@ where
     let mut rng = SmallRng::from_seed(rng.random());
     let model = new_model();
     async move {
-      let mut members = Vec::new();
+      let mut frames = Vec::new();
       for node in parse_games(&line?)? {
         let (field, visits, side_positions, komi_x_2) = recalc_game(node, &model, &mut rng).await?;
-        members.extend(encode_game(&field, &visits, &side_positions, komi_x_2)?);
+        frames.extend(encode_game(&field, &visits, &side_positions, komi_x_2)?);
       }
-      Ok::<_, Error>(members)
+      Ok::<_, Error>(frames)
     }
   });
 
   let mut games = futures::stream::iter(games).buffer_unordered(parallel);
 
-  while let Some(members) = games.next().await {
-    let members = members?;
+  while let Some(frames) = games.next().await {
+    let frames = frames?;
     let mut file = file
       .lock()
       .map_err(|_| anyhow::anyhow!("the games file lock is poisoned"))?;
-    for member in members {
-      file.write_all(&member)?;
+    for frame in frames {
+      file.write_all(&frame)?;
     }
     file.flush()?;
   }

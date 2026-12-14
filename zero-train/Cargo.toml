@@ -19,7 +19,7 @@ log.workspace = true
 env_logger.workspace = true
 clap = { workspace = true, features = [ "cargo" ] }
 anyhow.workspace = true
-flate2.workspace = true
+zstd.workspace = true
 sgf-parse.workspace = true
 ctrlc = "3.5"
 oppai-field = { path = "../field" }

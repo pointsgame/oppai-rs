@@ -1,5 +1,3 @@
-use std::iter;
-
 use oppai_field::{
   field::{Pos, to_pos, to_x, to_y},
   player::Player,
@@ -24,6 +22,77 @@ fn parse_coordinates(stride: u32, s: &str) -> Pos {
   to_pos(stride, x, y)
 }
 
+/// Significant digits kept for weights and surprises. They scale the policy
+/// target and the sample weights, where a relative error of at most 0.5% is
+/// far below the noise of the searches they come from.
+const SIGNIFICANT_DIGITS: i32 = 3;
+
+/// Decimals kept for values in `[-1, 1]`, which are stored as `atanh`, see
+/// [`format_value`].
+const VALUE_DECIMALS: usize = 3;
+
+/// Decimals kept for scores, in points.
+const SCORE_DECIMALS: usize = 1;
+
+/// The `atanh` a value of exactly ±1 is stored as. `tanh` of it is 1 to within
+/// 4e-9.
+const VALUE_ATANH_LIMIT: f64 = 10.0;
+
+/// A decimal with trailing zeros and the zero before the point dropped, which
+/// both parse back the same: `0.250` as `.25`, `-0.5` as `-.5`, `2.0` as `2`.
+fn trim_decimal(mut s: String) -> String {
+  if s.contains('.') {
+    s.truncate(s.trim_end_matches('0').trim_end_matches('.').len());
+  }
+  if s.starts_with("0.") {
+    s.remove(0);
+  } else if s.starts_with("-0.") {
+    s.remove(1);
+  }
+  match s.as_str() {
+    "" | "-" | "-0" => "0".into(),
+    _ => s,
+  }
+}
+
+/// `x` with `decimals` decimals at most.
+fn format_fixed(x: f64, decimals: usize) -> String {
+  trim_decimal(format!("{x:.decimals$}"))
+}
+
+/// `x` rounded to [`SIGNIFICANT_DIGITS`] significant digits, without an
+/// exponent: whole numbers of up to that many digits stay exact.
+fn format_significant(x: f64) -> String {
+  if x == 0.0 || !x.is_finite() {
+    return x.to_string();
+  }
+  let decimals = SIGNIFICANT_DIGITS - 1 - x.abs().log10().floor() as i32;
+  if decimals > 0 {
+    format_fixed(x, decimals as usize)
+  } else {
+    let unit = 10f64.powi(-decimals);
+    format!("{:.0}", (x / unit).round() * unit)
+  }
+}
+
+/// A value in `[-1, 1]` stored as its `atanh` with [`VALUE_DECIMALS`]
+/// decimals. `atanh(v)` is half the logit of the win probability `(1 + v) / 2`,
+/// so the rounding is the same in logit terms everywhere - at most 0.001 -
+/// where fixed decimals of `v` itself would lose the values near ±1 that a lot
+/// of the q values of decided positions are, and which the cross-entropy and
+/// the value surprise are sensitive to.
+fn format_value(value: f64) -> String {
+  format_fixed(
+    value.atanh().clamp(-VALUE_ATANH_LIMIT, VALUE_ATANH_LIMIT),
+    VALUE_DECIMALS,
+  )
+}
+
+/// A value stored by [`format_value`].
+fn parse_value(s: &str) -> f64 {
+  s.parse::<f64>().unwrap().tanh()
+}
+
 /// The properties recording a search: `ZR` with the training weight, the
 /// surprise, the values and the search weights, and `ZQ` with the per-move q
 /// values when there are any.
@@ -31,25 +100,38 @@ fn visits_properties(visits: &Visits, stride: u32) -> Vec<Prop> {
   let Visits(weights, target_weight, surprise, value, raw_value, q_values) = visits;
   let mut properties = vec![Prop::Unknown(
     "ZR".into(),
-    iter::once(target_weight.to_string())
-      .chain([surprise, value, raw_value].map(|value| value.to_string()))
-      .chain(
-        weights
-          .iter()
-          .map(|&(pos, weight)| format!("{}{}", coordinates(stride, pos), weight)),
-      )
-      .collect(),
+    [
+      format_significant(*target_weight),
+      format_significant(*surprise),
+      format_value(*value),
+      format_value(*raw_value),
+    ]
+    .into_iter()
+    .chain(
+      weights
+        .iter()
+        .map(|&(pos, weight)| format!("{}{}", coordinates(stride, pos), format_significant(weight))),
+    )
+    .collect(),
   )];
 
   // The per-move q values go into a property of their own rather than the ZR
-  // entries, so data recorded without them keeps parsing and the absence
-  // stays distinguishable from a search with no explored children.
+  // entries, so the absence stays distinguishable from a search with no
+  // explored children.
   if !q_values.is_empty() {
     properties.push(Prop::Unknown(
       "ZQ".into(),
       q_values
         .iter()
-        .map(|&(pos, weight, q, score)| format!("{}{}:{}:{}", coordinates(stride, pos), weight, q, score))
+        .map(|&(pos, weight, q, score)| {
+          format!(
+            "{}{}:{}:{}",
+            coordinates(stride, pos),
+            format_significant(weight),
+            format_value(q),
+            format_fixed(score, SCORE_DECIMALS),
+          )
+        })
         .collect(),
     ));
   }
@@ -63,58 +145,29 @@ fn node_visits(node: &SgfNode<Prop>, stride: u32) -> Option<Visits> {
     Some(Prop::Unknown(_, visits)) => visits,
     _ => return None,
   };
-  // The training weight of the row. Data recorded when this was a boolean
-  // full-search flag loads as weight 1 or 0, which is exactly what those
-  // searches weighed.
-  let target_weight = match visits[0].as_str() {
-    "true" => 1.0,
-    "false" => 0.0,
-    weight => weight.parse().unwrap(),
-  };
-  // The policy surprise, search value and raw network value are stored
-  // after the training weight. Older self-play data predates some or all
-  // of them, so parse greedily and fall back to 0 - weight entries always
-  // start with a coordinate letter and so never parse as a float.
-  let mut numbers = [0.0f64; 3];
-  let mut rest = &visits[1..];
-  for number in &mut numbers {
-    if let Some(Ok(value)) = rest.first().map(|s| s.parse::<f64>()) {
-      *number = value;
-      rest = &rest[1..];
-    } else {
-      break;
-    }
-  }
-  let [surprise, value, raw_value] = numbers;
-  // Data recorded before per-move q values were stored has no ZQ property
-  // and loads with an empty list, which the training loss masks out.
+  let target_weight = visits[0].parse().unwrap();
+  let surprise = visits[1].parse().unwrap();
+  let value = parse_value(&visits[2]);
+  let raw_value = parse_value(&visits[3]);
   let q_values = match node.get_property("ZQ") {
     Some(Prop::Unknown(_, entries)) => entries
       .iter()
-      .filter_map(|s| {
-        let (weight, rest) = s[2..].split_once(':')?;
-        // Entries recorded before the per-move score was stored have no
-        // second separator. They are dropped rather than given a made-up
-        // score: the loss has a single weight for both targets, so a zero
-        // score would be trained towards as if the search had settled on
-        // it.
-        let (q, score) = rest.split_once(':')?;
-        Some((
+      .map(|s| {
+        let mut parts = s[2..].split(':');
+        let mut next = || parts.next().unwrap();
+        (
           parse_coordinates(stride, s),
-          weight.parse().unwrap(),
-          q.parse().unwrap(),
-          score.parse().unwrap(),
-        ))
+          next().parse().unwrap(),
+          parse_value(next()),
+          next().parse().unwrap(),
+        )
       })
       .collect(),
     _ => Vec::new(),
   };
   Some(Visits(
-    rest
+    visits[4..]
       .iter()
-      // Search weights are fractional. Data predating uncertainty weighting
-      // stores integer visit counts, which parse as the weights they are -
-      // one per playout.
       .map(|s| (parse_coordinates(stride, s), s[2..].parse().unwrap()))
       .collect(),
     target_weight,
@@ -259,9 +312,18 @@ mod tests {
   use rand_xoshiro::Xoshiro256PlusPlus;
   use sgf_parse::unknown_game::Prop;
 
-  use super::{sgf_to_side_positions, sgf_to_visits, side_positions_to_sgf, visits_to_sgf};
+  use super::{
+    SCORE_DECIMALS, format_fixed, format_significant, format_value, parse_value, sgf_to_side_positions, sgf_to_visits,
+    side_positions_to_sgf, visits_to_sgf,
+  };
 
   const SEED: u64 = 7;
+
+  /// A value on the grid [`format_value`] stores, so that it loads back
+  /// exactly.
+  fn value(atanh: f64) -> f64 {
+    atanh.tanh()
+  }
 
   #[test]
   fn save_load_visits() {
@@ -285,11 +347,11 @@ mod tests {
       ],
       1.0,
       0.625,
-      0.25,
-      -0.125,
+      value(0.25),
+      value(-0.125),
       vec![
-        (field.field().to_pos(0, 0), 1.5, 0.5, 3.5),
-        (field.field().to_pos(2, 0), 24.0, -0.75, -1.5),
+        (field.field().to_pos(0, 0), 1.5, value(0.5), 3.5),
+        (field.field().to_pos(2, 0), 24.0, value(-4.75), -1.5),
       ],
     )];
     let mut node = to_sgf(&field).unwrap();
@@ -298,11 +360,10 @@ mod tests {
     assert_eq!(sgf_visits, visits);
   }
 
-  /// Data recorded when the q entries carried only the value has no per-move
-  /// score to load. Such entries are dropped rather than given a made-up score,
-  /// since one weight covers both targets.
+  /// Whole weights serialize without a decimal point, and a search without q
+  /// values writes no `ZQ` property at all.
   #[test]
-  fn load_q_values_recorded_without_scores() {
+  fn save_load_visits_with_whole_weights() {
     env_logger::try_init().ok();
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
     let field: ExtendedField = construct_field(
@@ -316,57 +377,6 @@ mod tests {
     )
     .into();
     let stride = field.field().stride;
-    let visits = vec![Visits(
-      vec![(field.field().to_pos(0, 0), 1.5)],
-      1.0,
-      0.625,
-      0.25,
-      -0.125,
-      vec![(field.field().to_pos(0, 0), 1.5, 0.5, 3.5)],
-    )];
-    let mut node = to_sgf(&field).unwrap();
-    visits_to_sgf(&mut node, &visits, stride, field.field().moves_count());
-    let mut sgf_node = &mut node;
-    loop {
-      for property in &mut sgf_node.properties {
-        if let Prop::Unknown(name, values) = property
-          && name == "ZQ"
-        {
-          // The old encoding: coordinates, weight and q value, no score.
-          *values = vec!["aa1.5:0.5".to_string()];
-        }
-      }
-      match sgf_node.children.first_mut() {
-        Some(child) => sgf_node = child,
-        None => break,
-      }
-    }
-    let mut old = visits;
-    old[0].5.clear();
-    assert_eq!(sgf_to_visits(&node, stride), old);
-  }
-
-  /// Self-play data recorded before uncertainty weighting stores integer visit
-  /// counts where the weights now go. Those are weights with every playout
-  /// weighing one, so they must still load - and normalize to the same policy
-  /// target they always did.
-  #[test]
-  fn load_visits_recorded_as_integers() {
-    env_logger::try_init().ok();
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-    let field: ExtendedField = construct_field(
-      &mut rng,
-      "
-      ....
-      .aB.
-      .Dc.
-      ....
-      ",
-    )
-    .into();
-    let stride = field.field().stride;
-    // Legacy data also predates the per-move q values, so they stay empty -
-    // and an empty list must not write the property at all.
     let integer = vec![Visits(
       vec![
         (field.field().to_pos(0, 0), 1.0),
@@ -375,14 +385,12 @@ mod tests {
       ],
       1.0,
       0.625,
-      0.25,
-      -0.125,
+      value(0.25),
+      value(-0.125),
       Vec::new(),
     )];
     let mut node = to_sgf(&field).unwrap();
     visits_to_sgf(&mut node, &integer, stride, field.field().moves_count());
-    // Whole weights serialize without a decimal point, exactly as the old
-    // integer format did, so this is byte-for-byte the legacy encoding.
     let property = node
       .main_variation()
       .flat_map(|node| node.get_property("ZR"))
@@ -391,55 +399,76 @@ mod tests {
     let Prop::Unknown(_, values) = property else {
       panic!("expected an unknown ZR property");
     };
-    assert_eq!(&values[4..], &["aa1", "ab2", "ca3"]);
+    assert_eq!(values, &["1", ".625", ".25", "-.125", "aa1", "ab2", "ca3"]);
     assert!(node.main_variation().all(|node| node.get_property("ZQ").is_none()));
     assert_eq!(sgf_to_visits(&node, stride), integer);
   }
 
-  /// Data recorded when the training weight was a boolean full-search flag
-  /// stores `true`/`false` where the weight now goes. A full search weighed 1
-  /// and a cheap one 0, so that is what the flags load as.
   #[test]
-  fn load_visits_recorded_with_full_flag() {
-    env_logger::try_init().ok();
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
-    let field: ExtendedField = construct_field(
-      &mut rng,
-      "
-      ....
-      .aB.
-      .Dc.
-      ....
-      ",
-    )
-    .into();
-    let stride = field.field().stride;
-    let visits = vec![Visits(
-      vec![(field.field().to_pos(0, 0), 1.5)],
-      1.0,
-      0.625,
-      0.25,
-      -0.125,
-      Vec::new(),
-    )];
-    let mut node = to_sgf(&field).unwrap();
-    visits_to_sgf(&mut node, &visits, stride, field.field().moves_count());
-    let mut sgf_node = &mut node;
-    loop {
-      for property in &mut sgf_node.properties {
-        if let Prop::Unknown(name, values) = property
-          && name == "ZR"
-        {
-          // The old encoding: a boolean flag where the weight now goes.
-          values[0] = "true".to_string();
-        }
-      }
-      match sgf_node.children.first_mut() {
-        Some(child) => sgf_node = child,
-        None => break,
-      }
+  fn significant_digits() {
+    for (x, s) in [
+      (0.0, "0"),
+      (1.0, "1"),
+      (24.0, "24"),
+      (797.3308715820313, "797"),
+      (1234.5, "1230"),
+      (99960.0, "100000"),
+      (0.24903550744056702, ".249"),
+      (9.996, "10"),
+      (2.25, "2.25"),
+      (0.000123456, ".000123"),
+      (-0.625, "-.625"),
+    ] {
+      assert_eq!(format_significant(x), s, "{x}");
     }
-    assert_eq!(sgf_to_visits(&node, stride), visits);
+  }
+
+  #[test]
+  fn fixed_decimals() {
+    for (x, s) in [
+      (3.460986614227295, "3.5"),
+      (-2.7421875, "-2.7"),
+      (-0.04, "0"),
+      (0.06, ".1"),
+      (-0.5, "-.5"),
+      (12.0, "12"),
+    ] {
+      assert_eq!(format_fixed(x, SCORE_DECIMALS), s, "{x}");
+    }
+  }
+
+  /// Values are stored as `atanh` with 3 decimals, so their logit - twice
+  /// that - is within 0.001 of the original however close to ±1 the value is.
+  #[test]
+  fn values_keep_their_logit() {
+    for v in [
+      0.0,
+      0.3,
+      -0.8386,
+      0.977817952632904,
+      -0.9978,
+      0.99978,
+      0.999978,
+      -0.99999994,
+    ] {
+      let s = format_value(v);
+      let loaded = parse_value(&s);
+      assert!(
+        (2.0 * loaded.atanh() - 2.0 * f64::atanh(v)).abs() <= 0.001 + 1e-9,
+        "{v} stored as {s} loads as {loaded}"
+      );
+    }
+    assert_eq!(format_value(0.977817952632904), "2.245");
+    assert_eq!(format_value(-0.3), "-.31");
+  }
+
+  /// Exact ±1 has no finite `atanh` and is stored as a large one instead.
+  #[test]
+  fn values_of_one() {
+    assert_eq!(format_value(1.0), "10");
+    assert_eq!(format_value(-1.0), "-10");
+    assert!(1.0 - parse_value(&format_value(1.0)) < 1e-8);
+    assert!(parse_value(&format_value(-1.0)) + 1.0 < 1e-8);
   }
 
   /// Side positions are variations off the main line: they load back as they
@@ -466,9 +495,10 @@ mod tests {
     let moves = f.colored_moves().collect::<Vec<_>>();
     let visits = moves
       .iter()
-      .map(|&(pos, _)| Visits(vec![(pos, 2.0)], 1.0, 0.5, 0.25, -0.125, Vec::new()))
+      .map(|&(pos, _)| Visits(vec![(pos, 2.0)], 1.0, 0.5, value(0.25), value(-0.125), Vec::new()))
       .collect::<Vec<_>>();
-    let search = |pos, value| {
+    let search = |pos, v: f64| {
+      let value = value(v);
       Visits(
         vec![(pos, 3.0), (f.to_pos(3, 3), 1.0)],
         1.0,

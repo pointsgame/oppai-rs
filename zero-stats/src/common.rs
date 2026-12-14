@@ -1,7 +1,6 @@
 //! Reading games files and printing the tables of the reports.
 
 use anyhow::{Context, Result};
-use flate2::read::MultiGzDecoder;
 use oppai_field::{
   any_field::AnyField,
   extended_field::ExtendedField,
@@ -90,19 +89,19 @@ fn to_game(node: &SgfNode<Prop>, rng: &mut SmallRng) -> Option<Game> {
   })
 }
 
-/// Reads up to `limit` games of a games file: concatenated gzip members, one
-/// game per line. Files that are not compressed are read as they are.
-/// Calls `f` with every game of a games file, gzip-compressed or not, until
-/// it returns `false`.
+/// Calls `f` with every game of a games file, one game per line, until it
+/// returns `false`. Games files are concatenated zstd frames; plain SGF files
+/// are read as well, told apart by the zstd magic bytes.
 pub fn for_each_game(path: &Path, mut f: impl FnMut(SgfNode<Prop>) -> bool) -> Result<()> {
   let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-  let gzip = path.extension().is_some_and(|e| e == "gz") || {
-    let mut magic = [0u8; 2];
+  let mut magic = [0u8; 4];
+  let magic = {
     use std::io::Read;
-    File::open(path)?.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b]
+    let read = File::open(path)?.read(&mut magic)?;
+    &magic[..read]
   };
-  let reader: Box<dyn BufRead> = if gzip {
-    Box::new(BufReader::new(MultiGzDecoder::new(BufReader::new(file))))
+  let reader: Box<dyn BufRead> = if magic == [0x28, 0xb5, 0x2f, 0xfd] {
+    Box::new(BufReader::new(zstd::Decoder::new(file)?))
   } else {
     Box::new(BufReader::new(file))
   };
@@ -138,12 +137,12 @@ pub fn read_games(path: &Path, limit: Option<usize>) -> Result<Vec<Game>> {
 }
 
 /// The name of a file for a table row: the file name without its extension,
-/// and without `.gz` before that.
+/// and without `.zst` before that.
 pub fn label(path: &Path) -> String {
   let name = path
     .file_name()
     .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-  let name = name.strip_suffix(".gz").unwrap_or(&name);
+  let name = name.strip_suffix(".zst").unwrap_or(&name);
   name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_string()
 }
 

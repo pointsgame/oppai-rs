@@ -113,19 +113,16 @@ pub(crate) fn reduced_search(values: &[f64]) -> (u32, f64) {
 /// * `.0` - search weight of each explored child of the root (the policy
 ///   target). Uncertainty weighting makes playouts count unequally, so this is
 ///   the total weight the search accumulated behind each move rather than the
-///   number of playouts. Data recorded before weighting was introduced stores
-///   plain visit counts, which is the same thing with every playout weighing
-///   one and normalizes to the same target.
+///   number of playouts.
 ///
 /// * `.1` - the training weight of the row: 1 for a full search, ramped down
 ///   towards [`REDUCED_VISITS_WEIGHT`] once the game is all but decided, and 0
 ///   for a cheap search. A positive weight is what makes the row a training
-///   sample; data recorded when this was a boolean full-search flag loads as
-///   weight 1 or 0.
+///   sample.
 /// * `.2` - policy surprise: the KL divergence from the raw root policy prior
 ///   to the policy training target, used for policy surprise weighting. For
 ///   cheap searches it decides whether the row earns training weight despite
-///   the shallow search; `0` in data recorded before it was stored.
+///   the shallow search.
 /// * `.3` - the search's value estimate of the position (root Q), in `[-1, 1]`
 ///   from the perspective of the player to move. Used for value surprise
 ///   weighting.
@@ -136,8 +133,7 @@ pub(crate) fn reduced_search(values: &[f64]) -> (u32, f64) {
 ///   value the search settled on for that reply, in `[-1, 1]` from the
 ///   perspective of the player to move, the score it settled on in points from
 ///   the same perspective, and the search weight behind them. The per-move q
-///   training targets. Empty in data recorded before they were stored, which
-///   the loss masks out by the zero weight.
+///   training targets.
 #[derive(Clone, PartialEq, Default, Debug)]
 pub struct Visits(
   pub Vec<(Pos, f64)>,
