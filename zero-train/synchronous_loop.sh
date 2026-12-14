@@ -76,7 +76,7 @@ set -euo pipefail
 	PARALLEL_GAMES=192                                           # How many games to play concurrently, merging their positions into shared forward passes; about 20 MB of memory each
 	BATCH_GAMES=32                                               # How many games' positions are enough to dispatch a forward pass during self-play
 	READOUTS=1                                                   # Paths a self-play search selects at once; more than 1 adds virtual losses that weaken the search, but fills the passes with fewer games
-	RECALC_PARALLEL_GAMES=32                                     # How many games to recalculate the surprise of concurrently
+	RECALC_PARALLEL_GAMES=128                                    # How many games to recalculate the surprise of concurrently
 	THREADS=                                                     # How many OS threads play games and recalculate surprise; empty for the default of one per physical core
 	HALF=1                                                       # 1 to evaluate the network in half precision in self-play, surprise recalculation and pitting, many times faster on GPUs
 	MIXED_PRECISION=1                                            # 1 to compute the convolutions of training in brain floating point, keeping the weights and everything else in single precision; many times faster on GPUs and uses less memory

@@ -19,12 +19,18 @@ set -euo pipefail
 # positions - and more, and training that much on too few positions repeats
 # them often enough to memorize them. The plan printed tells how much the
 # pretraining will train on what is carried over.
+#
+# By default as many positions are carried over as WINDOW_MULTIPLE times the
+# window the old run trains on now: the window holds the games the old network
+# is still trained on, and a fresh network with more weights needs more
+# distinct positions than that not to memorize them.
 
 usage() {
-	echo "Usage: $0 [-n] OLD_BASEDIR NEW_BASEDIR POSITIONS"
+	echo "Usage: $0 [-n] OLD_BASEDIR NEW_BASEDIR [POSITIONS]"
 	echo "Copies the games of OLD_BASEDIR's most recent cycles, back until they hold POSITIONS positions, as the first cycles of NEW_BASEDIR"
+	echo "POSITIONS defaults to WINDOW_MULTIPLE (2 unless set in the environment) times the window OLD_BASEDIR's run trains on now"
 	echo "-n only prints the plan"
-	echo "PRETRAIN_PASSES can be overridden from the environment, and should be when the loop's differs"
+	echo "PRETRAIN_PASSES, MIN_POSITIONS, WINDOW_EXPAND, WINDOW_EXPONENT and WINDOW_SCALE can be overridden from the environment, and should be when the loop's differ"
 	exit 1
 }
 
@@ -33,14 +39,30 @@ if [[ "${1:-}" == -n ]]; then
 	DRY_RUN=1
 	shift
 fi
-(($# == 3)) || usage
+(($# == 2 || $# == 3)) || usage
 OLD_GAMESDIR="$(realpath "$1")"/games
 NEW_BASEDIR="$2"
 NEW_GAMESDIR="$NEW_BASEDIR"/games
-WANTED="$3"
+WANTED="${3:-}"
+
+WINDOW_MULTIPLE="${WINDOW_MULTIPLE:-2}"
 
 # As in synchronous_loop.sh.
 PRETRAIN_PASSES="${PRETRAIN_PASSES:-3}"
+MIN_POSITIONS="${MIN_POSITIONS:-100000}"
+WINDOW_EXPAND="${WINDOW_EXPAND:-0.4}"
+WINDOW_EXPONENT="${WINDOW_EXPONENT:-0.65}"
+WINDOW_SCALE="${WINDOW_SCALE:-50000}"
+
+# As in synchronous_loop.sh: how many positions the window trained on spans
+# once this many positions have been played.
+window_positions() {
+	awk -v n="$1" -v m="$MIN_POSITIONS" -v e="$WINDOW_EXPAND" -v p="$WINDOW_EXPONENT" -v s="$WINDOW_SCALE" 'BEGIN {
+		if (n <= m) { printf "%d", m; exit }
+		x = n - m + s
+		printf "%d", m + e * (x ^ p - s ^ p) / (p * s ^ (p - 1))
+	}'
+}
 
 GITROOTDIR="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 BIN="${BIN:-"$GITROOTDIR"/target/release/oppai-zero-train}"
@@ -90,6 +112,18 @@ for ((try = 1; ; try++)); do
 	}
 	sleep 1
 done
+if [[ -z "$WANTED" ]]; then
+	PLAYED=0
+	for ((i = LAST; i >= 0; i--)); do
+		f="$OLD_GAMESDIR"/games_"$i".sgf.zst
+		((i < LAST)) || f="$SNAPSHOT"
+		[[ -e "$f" ]] || continue
+		PLAYED=$((PLAYED + $(positions "$f")))
+	done
+	WINDOW=$(window_positions "$PLAYED")
+	WANTED=$(awk -v w="$WINDOW" -v k="$WINDOW_MULTIPLE" 'BEGIN { printf "%d", w * k }')
+	echo "The old run has played $PLAYED positions and trains on a window of $WINDOW; carrying over $WINDOW_MULTIPLE times that, $WANTED"
+fi
 FILES=()
 COUNTS=()
 TOTAL=0
