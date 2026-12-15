@@ -1,3 +1,4 @@
+use crate::initial::InitialPosition;
 use rand::{Rng, RngExt};
 use rand_distr::{Distribution, weighted::WeightedIndex};
 
@@ -150,20 +151,68 @@ pub fn triple_cross<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u
   result
 }
 
-/// The smallest field side the quadruple cross is played on. Placements exist
-/// on smaller fields too, but there the crosses end up only a few king steps
-/// apart, so they make a single cluster instead of four separate fights.
-pub const QUADRUPLE_CROSS_MIN_SIDE: u32 = 18;
+/// How the distance between two crosses of a quadruple cross is measured. It
+/// decides the distance rules and the smallest field the quadruple cross is
+/// played on, see [`quadruple_cross`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Distance {
+  /// Chebyshev distance `max(|dx|, |dy|)`, i.e. the number of king steps.
+  KingSteps,
+  /// Manhattan distance `|dx| + |dy|`, as in the tournament rules for 39x32.
+  Manhattan,
+}
 
-/// Whether the quadruple cross can be played on a field of the given size.
+impl Distance {
+  /// The smallest field side the quadruple cross is played on. Placements
+  /// exist on smaller fields too, but there the closest crosses can be just 4
+  /// king steps apart, so they make a single cluster instead of four separate
+  /// fights. On this side and above they are at least 5 apart, as on 39x32
+  /// with the tournament rules:
+  ///
+  /// - With king steps the closest crosses are `ceil(0.225 * L)` apart, which
+  ///   is 5 from 18x18 on.
+  /// - With Manhattan distance diagonal neighbours can be half as many king
+  ///   steps apart as the separation `ceil(0.28 * L)`, which is 9 from 29x29
+  ///   on.
+  pub const fn min_side(self) -> u32 {
+    match self {
+      Distance::KingSteps => 18,
+      Distance::Manhattan => 29,
+    }
+  }
+
+  fn between(self, a: (i64, i64), b: (i64, i64)) -> i64 {
+    let dx = (a.0 - b.0).abs();
+    let dy = (a.1 - b.1).abs();
+    match self {
+      Distance::KingSteps => dx.max(dy),
+      Distance::Manhattan => dx + dy,
+    }
+  }
+
+  /// The squared factors of the separation and of the lower and the upper
+  /// spread bounds as `(numerator, denominator)`.
+  fn bounds(self) -> [(i64, i64); 3] {
+    match self {
+      // `0.225^2`, `0.36^2`, `0.54^2`.
+      Distance::KingSteps => [(81, 1600), (81, 625), (729, 2500)],
+      // `0.28^2`, `0.58^2`, `0.78^2`.
+      Distance::Manhattan => [(196, 2500), (841, 2500), (1521, 2500)],
+    }
+  }
+}
+
+/// Whether the quadruple cross with the given distance can be played on a field
+/// of the given size: the shorter side is at least [`Distance::min_side`] and
+/// the longer one is at most twice the shorter one.
 ///
 /// The longer side is limited to twice the shorter one: valid placements are
 /// verified to exist for all such sizes, while on more elongated fields they
 /// might not, and then the sampling would never finish.
-pub fn quadruple_cross_fits(width: u32, height: u32) -> bool {
+pub fn quadruple_cross_fits(width: u32, height: u32, distance: Distance) -> bool {
   let min = width.min(height);
   let max = width.max(height);
-  min >= QUADRUPLE_CROSS_MIN_SIDE && max <= 2 * min
+  min >= distance.min_side() && max <= 2 * min
 }
 
 /// Makes one attempt to place a quadruple cross, see [`quadruple_cross`] for
@@ -172,7 +221,12 @@ pub fn quadruple_cross_fits(width: u32, height: u32) -> bool {
 /// The rules are checked with integer arithmetic: every inequality is
 /// multiplied by a common denominator so that no rounding is involved and the
 /// mirrored placements are accepted or rejected exactly alike.
-pub(crate) fn try_quadruple_cross<R: Rng>(width: u32, height: u32, rng: &mut R) -> Option<Vec<(u32, u32)>> {
+pub(crate) fn try_quadruple_cross<R: Rng>(
+  width: u32,
+  height: u32,
+  distance: Distance,
+  rng: &mut R,
+) -> Option<Vec<(u32, u32)>> {
   // Top left points of the crosses. Each cross spans two lines in both
   // directions, so the edge margin rule leaves
   // `[side / 4, side - 2 - side / 4]`.
@@ -199,23 +253,25 @@ pub(crate) fn try_quadruple_cross<R: Rng>(width: u32, height: u32, rng: &mut R) 
   }
 
   // Distance rules compare `distance^2` with `k^2 * width * height`, multiplied
-  // by the denominator of `k^2`: `0.225^2 = 81 / 1600`, `0.36^2 = 81 / 625`,
-  // `0.54^2 = 729 / 2500`.
+  // by the denominator of `k^2`.
+  let [
+    (separation_n, separation_d),
+    (min_spread_n, min_spread_d),
+    (max_spread_n, max_spread_d),
+  ] = distance.bounds();
   let area = w * h;
   let mut max_distance_2 = 0;
   for i in 0..4 {
     for j in i + 1..4 {
-      let distance = (crosses[i].0 - crosses[j].0)
-        .abs()
-        .max((crosses[i].1 - crosses[j].1).abs());
+      let distance = distance.between(crosses[i], crosses[j]);
       let distance_2 = distance * distance;
-      if 1600 * distance_2 < 81 * area {
+      if separation_d * distance_2 < separation_n * area {
         return None;
       }
       max_distance_2 = max_distance_2.max(distance_2);
     }
   }
-  if 625 * max_distance_2 < 81 * area || 2500 * max_distance_2 > 729 * area {
+  if min_spread_d * max_distance_2 < min_spread_n * area || max_spread_d * max_distance_2 > max_spread_n * area {
     return None;
   }
 
@@ -240,10 +296,11 @@ pub(crate) fn try_quadruple_cross<R: Rng>(width: u32, height: u32, rng: &mut R) 
 ///
 /// Coordinates are counted from 0, so a point has `0 <= x < width` and
 /// `0 <= y < height`. The position of a cross is its center, which lies
-/// between the points. The distance between two crosses is the Chebyshev
-/// distance `max(|dx|, |dy|)` between their centers, i.e. the number of king
-/// steps. `L = sqrt(width * height)` is the field's scale. All placements
-/// satisfying the rules below are equally likely:
+/// between the points. The distance between two crosses is measured between
+/// their centers as set by `distance`: the number of king steps
+/// `max(|dx|, |dy|)` or the Manhattan distance `|dx| + |dy|`.
+/// `L = sqrt(width * height)` is the field's scale. All placements satisfying
+/// the rules below are equally likely:
 ///
 /// 1. Direction. Each cross takes one of its two directions with equal
 ///    probability, independently of the other crosses.
@@ -255,13 +312,15 @@ pub(crate) fn try_quadruple_cross<R: Rng>(width: u32, height: u32, rng: &mut R) 
 ///    center `((width - 1) / 2, (height - 1) / 2)` by at most `0.08 * width`
 ///    horizontally and `0.08 * height` vertically.
 /// 4. Separation. The distance between any two crosses is at least
-///    `0.225 * L`.
+///    `0.225 * L` in king steps or `0.28 * L` in Manhattan distance.
 /// 5. Spread. The largest distance between two crosses lies within
-///    `[0.36 * L, 0.54 * L]`.
+///    `[0.36 * L, 0.54 * L]` in king steps or `[0.58 * L, 0.78 * L]` in
+///    Manhattan distance.
 ///
 /// On 39x32 that's an edge margin of 9 columns and 8 rows, a center tolerance
-/// of 3.12 horizontally and 2.56 vertically, a separation of 8 and a spread of
-/// 13 to 19.
+/// of 3.12 horizontally and 2.56 vertically, and a separation of 8 and a spread
+/// of 13 to 19 king steps, or a separation of 10 and a spread of 21 to 27 in
+/// Manhattan distance.
 ///
 /// The rules generalize the tournament rules for the 39x32 field. Those used
 /// absolute numbers fitted to that size, which leave no valid placements on
@@ -272,39 +331,46 @@ pub(crate) fn try_quadruple_cross<R: Rng>(width: u32, height: u32, rng: &mut R) 
 ///   on every size. Rounding it down keeps the allowed area from shrinking when
 ///   the field grows, which with rounding up leaves some sizes (13x13, 14x14,
 ///   17x17) without valid placements.
-/// - The other distances scale with `L`.
-/// - Distances are Chebyshev rather than Manhattan or Euclidean. Points connect
-///   diagonally, so both connecting two crosses and walling them off from each
-///   other take as many moves as their Chebyshev distance. With Chebyshev
-///   distance the closest crosses are equally far apart in moves in any
-///   direction, while the other metrics let diagonal neighbours come closer
-///   in moves than orthogonal ones:
-///   - Manhattan distance by up to a factor of 2: with a Manhattan separation
-///     of 10, diagonal crosses could be just 5 king steps apart, while
-///     orthogonal ones had to be 10 apart.
-///   - Euclidean distance by up to a factor of `sqrt(2)`: with a Euclidean
-///     separation fitted to 39x32 (8.5), the closest crosses are 9 king steps
-///     apart orthogonally but 7 diagonally.
-///
-///   The cost is that the two closest crosses are rarely diagonal neighbours:
-///   they are roughly diagonal in about 0-15% of the placements, depending on
-///   the field size, against 15-45% with Euclidean distance. The overall
-///   layouts are almost the same: on 39x32 the directions between all pairs of
-///   crosses are distributed nearly identically with both metrics. Neither
-///   player is favored either way.
+/// - The other distances scale with `L`. In Manhattan distance they are the
+///   tournament numbers.
 /// - The center box is symmetric around the field center: the vertical range
-///   in the original rules was shifted by one line.
+///   in the original rules was shifted by one line. Together with the edge
+///   margin of 8 rows instead of 9 it's the only difference from the
+///   tournament rules on 39x32 with Manhattan distance.
+///
+/// King steps are the better distance, Manhattan distance only reproduces the
+/// tournament conditions. Points connect diagonally, so both connecting two
+/// crosses and walling them off from each other take as many moves as their
+/// distance in king steps. With king steps the closest crosses are equally far
+/// apart in moves in any direction, while other metrics let diagonal
+/// neighbours come closer in moves than orthogonal ones:
+///
+/// - Manhattan distance by up to a factor of 2: with a Manhattan separation of
+///   10, diagonal crosses can be just 5 king steps apart, while orthogonal ones
+///   have to be 10 apart. No Manhattan separation avoids that: keeping the
+///   diagonal neighbours 8 king steps apart on 39x32 takes a separation of 16,
+///   which leaves only 90 placements against almost 5 million with king steps.
+/// - Euclidean distance by up to a factor of `sqrt(2)`: with a Euclidean
+///   separation fitted to 39x32 (8.5), the closest crosses are 9 king steps
+///   apart orthogonally but 7 diagonally.
+///
+/// The cost is that with king steps the two closest crosses are rarely diagonal
+/// neighbours: they are roughly diagonal in about 0-15% of the placements,
+/// depending on the field size, against 15-45% with Euclidean distance. The
+/// overall layouts are almost the same: on 39x32 the directions between all
+/// pairs of crosses are distributed nearly identically with both metrics.
+/// Neither player is favored either way.
 ///
 /// The placement is sampled by drawing the crosses uniformly within the edge
 /// margin until all the rules hold, which keeps all valid placements equally
-/// likely. On fields up to 64x64, 0.08-2% of the draws are accepted, the
-/// fewest on elongated fields.
+/// likely. On fields up to 64x64, 0.08-2% of the draws are accepted with king
+/// steps, the fewest on elongated fields, and 0.4-2% with Manhattan distance.
 ///
 /// Must only be called when [`quadruple_cross_fits`] holds.
-pub fn quadruple_cross<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
-  debug_assert!(quadruple_cross_fits(width, height));
+pub fn quadruple_cross<R: Rng>(width: u32, height: u32, distance: Distance, rng: &mut R) -> Vec<(u32, u32)> {
+  debug_assert!(quadruple_cross_fits(width, height, distance));
   loop {
-    if let Some(result) = try_quadruple_cross(width, height, rng) {
+    if let Some(result) = try_quadruple_cross(width, height, distance, rng) {
       return result;
     }
   }
@@ -314,17 +380,17 @@ pub fn quadruple_cross<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32
 /// between the players starting with the first one, and every opening has an
 /// even number of moves, so the first player moves next.
 ///
-/// The opening is a `cross`, a `triple_cross` or a `quadruple_cross`
-/// with weights 8 : 1 : 4. The quadruple cross is only played on fields where
-/// [`quadruple_cross_fits`] holds; elsewhere the weights are 8 : 1.
+/// The opening is picked with the weights below among the ones that fit the
+/// field, see [`InitialPosition::fits`].
 pub fn opening<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
-  let quadruple_weight = if quadruple_cross_fits(width, height) { 4 } else { 0 };
-  let weigths = WeightedIndex::new([8, 1, quadruple_weight]).unwrap();
+  const WEIGHTS: [(InitialPosition, u32); 4] = [
+    (InitialPosition::Cross, 8),
+    (InitialPosition::TripleCross, 1),
+    (InitialPosition::QuadrupleCross, 3),
+    (InitialPosition::QuadrupleCrossManhattan, 1),
+  ];
 
-  match weigths.sample(rng) {
-    0 => cross(width, height, rng),
-    1 => triple_cross(width, height, rng),
-    2 => quadruple_cross(width, height, rng),
-    _ => unreachable!(),
-  }
+  let weights = WEIGHTS.map(|(position, weight)| if position.fits(width, height) { weight } else { 0 });
+  let index = WeightedIndex::new(weights).unwrap().sample(rng);
+  WEIGHTS[index].0.moves(width, height, rng)
 }

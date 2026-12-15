@@ -1,4 +1,4 @@
-use crate::opening::{cross, quadruple_cross, quadruple_cross_fits, triple_cross};
+use crate::opening::{Distance, cross, quadruple_cross, quadruple_cross_fits, triple_cross};
 use oppai_field::field::{Pos, to_pos};
 use oppai_field::player::Player;
 use rand::Rng;
@@ -10,12 +10,17 @@ pub enum InitialPosition {
   Cross,
   TripleCross,
   QuadrupleCross,
+  QuadrupleCrossManhattan,
 }
 
 impl InitialPosition {
   /// Whether the position can be placed on a field of the given size.
   pub fn fits(self, width: u32, height: u32) -> bool {
-    self != InitialPosition::QuadrupleCross || quadruple_cross_fits(width, height)
+    match self {
+      InitialPosition::QuadrupleCross => quadruple_cross_fits(width, height, Distance::KingSteps),
+      InitialPosition::QuadrupleCrossManhattan => quadruple_cross_fits(width, height, Distance::Manhattan),
+      InitialPosition::Empty | InitialPosition::Cross | InitialPosition::TripleCross => true,
+    }
   }
 
   /// Picks random moves of the position as `(x, y)` coordinates. Moves
@@ -28,7 +33,8 @@ impl InitialPosition {
       InitialPosition::Empty => Vec::new(),
       InitialPosition::Cross => cross(width, height, rng),
       InitialPosition::TripleCross => triple_cross(width, height, rng),
-      InitialPosition::QuadrupleCross => quadruple_cross(width, height, rng),
+      InitialPosition::QuadrupleCross => quadruple_cross(width, height, Distance::KingSteps, rng),
+      InitialPosition::QuadrupleCrossManhattan => quadruple_cross(width, height, Distance::Manhattan, rng),
     }
   }
 

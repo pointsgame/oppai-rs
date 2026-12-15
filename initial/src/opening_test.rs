@@ -1,5 +1,5 @@
 use crate::opening::{
-  QUADRUPLE_CROSS_MIN_SIDE, cross, opening, quadruple_cross, quadruple_cross_fits, triple_cross, try_quadruple_cross,
+  Distance, cross, opening, quadruple_cross, quadruple_cross_fits, triple_cross, try_quadruple_cross,
 };
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -61,10 +61,28 @@ fn deviation() {
   }
 }
 
+const DISTANCES: [Distance; 2] = [Distance::KingSteps, Distance::Manhattan];
+
+fn king_steps_quadruple_cross(width: u32, height: u32, rng: &mut Xoshiro256PlusPlus) -> Vec<(u32, u32)> {
+  quadruple_cross(width, height, Distance::KingSteps, rng)
+}
+
+fn manhattan_quadruple_cross(width: u32, height: u32, rng: &mut Xoshiro256PlusPlus) -> Vec<(u32, u32)> {
+  quadruple_cross(width, height, Distance::Manhattan, rng)
+}
+
 #[test]
 fn quadruple_cross_symmetrical() {
-  for (width, height) in [(18, 18), (19, 18), (39, 32), (30, 40)] {
-    let cells = occupied(width, height, quadruple_cross);
+  for (width, height, pattern) in [
+    (18, 18, king_steps_quadruple_cross as Pattern),
+    (19, 18, king_steps_quadruple_cross as Pattern),
+    (39, 32, king_steps_quadruple_cross as Pattern),
+    (30, 40, king_steps_quadruple_cross as Pattern),
+    (29, 29, manhattan_quadruple_cross as Pattern),
+    (30, 29, manhattan_quadruple_cross as Pattern),
+    (39, 32, manhattan_quadruple_cross as Pattern),
+  ] {
+    let cells = occupied(width, height, pattern);
     for &(x, y) in &cells {
       assert!(
         cells.contains(&(width - 1 - x, y)),
@@ -80,15 +98,15 @@ fn quadruple_cross_symmetrical() {
 
 #[test]
 fn quadruple_cross_size_limits() {
-  assert!(!quadruple_cross_fits(
-    QUADRUPLE_CROSS_MIN_SIDE - 1,
-    QUADRUPLE_CROSS_MIN_SIDE - 1
-  ));
-  assert!(!quadruple_cross_fits(QUADRUPLE_CROSS_MIN_SIDE - 1, 30));
-  assert!(quadruple_cross_fits(QUADRUPLE_CROSS_MIN_SIDE, QUADRUPLE_CROSS_MIN_SIDE));
-  assert!(quadruple_cross_fits(18, 36));
-  assert!(!quadruple_cross_fits(18, 37));
-  assert!(quadruple_cross_fits(39, 32));
+  for distance in DISTANCES {
+    let min = distance.min_side();
+    assert!(!quadruple_cross_fits(min - 1, min - 1, distance), "{distance:?}");
+    assert!(!quadruple_cross_fits(min - 1, min + 10, distance), "{distance:?}");
+    assert!(quadruple_cross_fits(min, min, distance), "{distance:?}");
+    assert!(quadruple_cross_fits(min, 2 * min, distance), "{distance:?}");
+    assert!(!quadruple_cross_fits(min, 2 * min + 1, distance), "{distance:?}");
+    assert!(quadruple_cross_fits(39, 32, distance), "{distance:?}");
+  }
 
   let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
   for _ in 0..10_000 {
@@ -99,7 +117,7 @@ fn quadruple_cross_size_limits() {
 /// Checks the rules from the `quadruple_cross` documentation directly, in
 /// floating point and on cross centers, independently of the integer
 /// arithmetic used for sampling.
-fn check_quadruple_cross(width: u32, height: u32, moves: &[(u32, u32)]) {
+fn check_quadruple_cross(width: u32, height: u32, distance: Distance, moves: &[(u32, u32)]) {
   assert_eq!(moves.len(), 16);
   assert_eq!(moves.iter().collect::<HashSet<_>>().len(), 16);
 
@@ -142,18 +160,31 @@ fn check_quadruple_cross(width: u32, height: u32, moves: &[(u32, u32)]) {
   );
 
   // Separation and spread.
+  let (separation, min_spread, max_spread) = match distance {
+    Distance::KingSteps => (0.225, 0.36, 0.54),
+    Distance::Manhattan => (0.28, 0.58, 0.78),
+  };
   let mut max_distance: f64 = 0.0;
   for i in 0..4 {
     for j in i + 1..4 {
-      let distance = (centers[i].0 - centers[j].0)
-        .abs()
-        .max((centers[i].1 - centers[j].1).abs());
-      assert!(distance >= 0.225 * scale - 1e-9, "{width}x{height}: {centers:?}");
-      max_distance = max_distance.max(distance);
+      let dx = (centers[i].0 - centers[j].0).abs();
+      let dy = (centers[i].1 - centers[j].1).abs();
+      let d = match distance {
+        Distance::KingSteps => dx.max(dy),
+        Distance::Manhattan => dx + dy,
+      };
+      assert!(d >= separation * scale - 1e-9, "{width}x{height}: {centers:?}");
+      max_distance = max_distance.max(d);
     }
   }
-  assert!(max_distance >= 0.36 * scale - 1e-9, "{width}x{height}: {centers:?}");
-  assert!(max_distance <= 0.54 * scale + 1e-9, "{width}x{height}: {centers:?}");
+  assert!(
+    max_distance >= min_spread * scale - 1e-9,
+    "{width}x{height}: {centers:?}"
+  );
+  assert!(
+    max_distance <= max_spread * scale + 1e-9,
+    "{width}x{height}: {centers:?}"
+  );
 }
 
 #[test]
@@ -171,9 +202,68 @@ fn quadruple_cross_rules() {
     (60, 30),
   ] {
     for _ in 0..1000 {
-      check_quadruple_cross(width, height, &quadruple_cross(width, height, &mut rng));
+      check_quadruple_cross(
+        width,
+        height,
+        Distance::KingSteps,
+        &quadruple_cross(width, height, Distance::KingSteps, &mut rng),
+      );
     }
   }
+}
+
+#[test]
+fn quadruple_cross_manhattan_rules() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+  for (width, height) in [(29, 29), (30, 35), (39, 32), (32, 39), (40, 40), (58, 29), (64, 64)] {
+    for _ in 0..1000 {
+      check_quadruple_cross(
+        width,
+        height,
+        Distance::Manhattan,
+        &quadruple_cross(width, height, Distance::Manhattan, &mut rng),
+      );
+    }
+  }
+}
+
+/// On 39x32 the Manhattan quadruple cross has exactly the tournament
+/// distances: a separation of 10 and a spread of 21 to 27, and the closest
+/// crosses are 5 king steps apart diagonally.
+#[test]
+fn quadruple_cross_manhattan_tournament_distances() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+  let mut closest = u32::MAX;
+  let mut closest_king_steps = u32::MAX;
+  let mut min_spread = u32::MAX;
+  let mut max_spread = 0;
+  for _ in 0..100_000 {
+    let moves = quadruple_cross(39, 32, Distance::Manhattan, &mut rng);
+    let corners = moves
+      .chunks(4)
+      .map(|cross| {
+        (
+          cross.iter().map(|&(x, _)| x).min().unwrap(),
+          cross.iter().map(|&(_, y)| y).min().unwrap(),
+        )
+      })
+      .collect::<Vec<_>>();
+    let mut spread = 0;
+    for i in 0..4 {
+      for j in i + 1..4 {
+        let dx = corners[i].0.abs_diff(corners[j].0);
+        let dy = corners[i].1.abs_diff(corners[j].1);
+        closest = closest.min(dx + dy);
+        closest_king_steps = closest_king_steps.min(dx.max(dy));
+        spread = spread.max(dx + dy);
+      }
+    }
+    min_spread = min_spread.min(spread);
+    max_spread = max_spread.max(spread);
+  }
+  assert_eq!(closest, 10);
+  assert_eq!(closest_king_steps, 5);
+  assert_eq!((min_spread, max_spread), (21, 27));
 }
 
 /// The closest crosses on 39x32 are exactly 8 king steps apart, and that
@@ -185,7 +275,7 @@ fn quadruple_cross_separation() {
   let mut closest_orthogonal = false;
   let mut closest_diagonal = false;
   for _ in 0..100_000 {
-    let moves = quadruple_cross(39, 32, &mut rng);
+    let moves = quadruple_cross(39, 32, Distance::KingSteps, &mut rng);
     let corners = moves
       .chunks(4)
       .map(|cross| {
@@ -217,17 +307,23 @@ fn quadruple_cross_separation() {
 #[test]
 fn quadruple_cross_feasible() {
   let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
-  for width in QUADRUPLE_CROSS_MIN_SIDE..=64 {
-    for height in QUADRUPLE_CROSS_MIN_SIDE..=64 {
-      if !quadruple_cross_fits(width, height) {
-        continue;
+  // Not hard bounds, but with the acceptance rate of at least 0.08% with king
+  // steps and 0.4% with Manhattan distance even the worst size out of ~1700
+  // shouldn't take more than ~20000 and ~3000 attempts.
+  for (distance, max_attempts) in [(Distance::KingSteps, 30_000), (Distance::Manhattan, 5_000)] {
+    for width in distance.min_side()..=64 {
+      for height in distance.min_side()..=64 {
+        if !quadruple_cross_fits(width, height, distance) {
+          continue;
+        }
+        let attempts = (1..=1_000_000)
+          .find(|_| try_quadruple_cross(width, height, distance, &mut rng).is_some())
+          .unwrap_or_else(|| panic!("{distance:?} {width}x{height}: no placement found"));
+        assert!(
+          attempts <= max_attempts,
+          "{distance:?} {width}x{height}: {attempts} attempts"
+        );
       }
-      let attempts = (1..=1_000_000)
-        .find(|_| try_quadruple_cross(width, height, &mut rng).is_some())
-        .unwrap_or_else(|| panic!("{width}x{height}: no placement found"));
-      // Not a hard bound, but with the acceptance rate of at least 0.08% even
-      // the worst size out of ~1700 shouldn't take more than ~20000 attempts.
-      assert!(attempts <= 30_000, "{width}x{height}: {attempts} attempts");
     }
   }
 }
