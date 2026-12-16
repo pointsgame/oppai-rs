@@ -9,7 +9,7 @@ use oppai_field::player::Player;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use crate::mcgs::{BiasEntry, Edge, Node, Params, Search, draw_phase, t_cdf, value_weight_cdf};
+use crate::mcgs::{BiasEntry, Edge, Node, Params, Search, draw_phase, sample_weighted, t_cdf, value_weight_cdf};
 use crate::model::{Model, VALUE_COLUMNS};
 
 /// Play's parameters, but without forbidding apriori bad moves: the tests use
@@ -3124,5 +3124,70 @@ fn draw_contempt_plays_the_less_drawish_of_equal_moves() {
     search.nodes[1].draw = 0.6;
     search.nodes[2].draw = 0.2;
     assert_eq!(search.best_move().map(|pos| pos.get()), Some(expected));
+  }
+}
+
+/// An RNG that always returns all ones, so every uniform float sample is the
+/// largest one its range allows.
+struct AllOnes;
+
+impl rand::TryRng for AllOnes {
+  type Error = std::convert::Infallible;
+
+  fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+    Ok(u32::MAX)
+  }
+
+  fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+    Ok(u64::MAX)
+  }
+
+  fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+    dst.fill(u8::MAX);
+    Ok(())
+  }
+}
+
+// The largest sample below these weights' f32 sum is still above what is left
+// of it once the first three are subtracted one by one, so a draw that only
+// compares against the running remainder chooses nothing at all.
+#[test]
+fn sample_weighted_falls_back_to_the_last_weight() {
+  assert_eq!(sample_weighted(&[0.1f32, 0.6, 0.7, 0.9], &mut AllOnes), Some(3));
+}
+
+// The fallback skips trailing zero weights, and a zero weight is never drawn,
+// not even by a sample of exactly zero.
+#[test]
+fn sample_weighted_never_draws_a_zero_weight() {
+  assert_eq!(
+    sample_weighted(&[0.1f32, 0.6, 0.7, 0.9, 0.0, 0.0], &mut AllOnes),
+    Some(3)
+  );
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  for _ in 0..1000 {
+    let drawn = sample_weighted(&[0.0, 1.0, 0.0, 2.0, 0.0], &mut rng);
+    assert!(matches!(drawn, Some(1 | 3)), "{drawn:?}");
+  }
+}
+
+#[test]
+fn sample_weighted_draws_nothing_without_a_positive_weight() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  assert_eq!(sample_weighted::<f64, _>(&[], &mut rng), None);
+  assert_eq!(sample_weighted(&[0.0, 0.0], &mut rng), None);
+}
+
+#[test]
+fn sample_weighted_follows_the_weights() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  const SAMPLES: usize = 10000;
+  let mut counts = [0; 3];
+  for _ in 0..SAMPLES {
+    counts[sample_weighted(&[1.0, 2.0, 1.0], &mut rng).unwrap()] += 1;
+  }
+  for (count, expected) in counts.into_iter().zip([0.25, 0.5, 0.25]) {
+    let share = count as f64 / SAMPLES as f64;
+    assert!((share - expected).abs() < 0.03, "{counts:?}");
   }
 }

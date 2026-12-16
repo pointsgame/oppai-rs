@@ -1,6 +1,6 @@
 use crate::field_features::{add_unrotated_policy, field_features, global, rotation_sizes};
 use crate::game_length::typical_game_length;
-use crate::mcgs::{Params, Search};
+use crate::mcgs::{Params, Search, sample_weighted};
 use crate::model::Model;
 use log::info;
 use ndarray::{Array1, Array2, Array3, Axis, stack};
@@ -533,26 +533,14 @@ where
   N: Float + Sum + SampleUniform,
   R: Rng,
 {
-  let mut sum = N::zero();
-  for pos in field.min_pos()..=field.max_pos() {
-    if field.is_putting_allowed(pos) {
+  let (moves, weights): (Vec<_>, Vec<_>) = (field.min_pos()..=field.max_pos())
+    .filter(|&pos| field.is_putting_allowed(pos))
+    .map(|pos| {
       let (x, y) = field.to_xy(pos);
-      sum = sum + policy[(y as usize, x as usize)];
-    }
-  }
-  let mut sample = rng.random_range(N::zero()..sum);
-  for pos in field.min_pos()..=field.max_pos() {
-    if field.is_putting_allowed(pos) {
-      let (x, y) = field.to_xy(pos);
-      let policy = policy[(y as usize, x as usize)];
-      if policy >= sample {
-        return NonZeroPos::new(pos);
-      } else {
-        sample = sample - policy;
-      }
-    }
-  }
-  None
+      (pos, policy[(y as usize, x as usize)])
+    })
+    .unzip();
+  NonZeroPos::new(moves[sample_weighted(&weights, rng)?])
 }
 
 /// Plays a self-play game out from `field`, opening with a few moves of the raw

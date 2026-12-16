@@ -2852,6 +2852,31 @@ impl<N: Float + Sum + Copy> Search<N> {
   }
 }
 
+/// Draws an index into `weights` with probability proportional to its weight,
+/// or `None` if no weight is positive.
+///
+/// Subtracting the weights one by one from the sample rounds differently from
+/// the sum it was drawn below, so a sample within a few ulps of that sum can
+/// outlast them all: it belongs to the last positive weight then. The
+/// comparison is strict so that a zero weight - an underflowed probability - is
+/// never drawn, not even by a sample of exactly zero.
+pub(crate) fn sample_weighted<N, R>(weights: &[N], rng: &mut R) -> Option<usize>
+where
+  N: Float + Sum + SampleUniform,
+  R: Rng,
+{
+  let last = weights.iter().rposition(|&weight| weight > N::zero())?;
+  let sum: N = weights.iter().copied().sum();
+  let mut sample = rng.random_range(N::zero()..sum);
+  for (i, &weight) in weights[..last].iter().enumerate() {
+    if sample < weight {
+      return Some(i);
+    }
+    sample = sample - weight;
+  }
+  Some(last)
+}
+
 impl<N: Float + Sum + SampleUniform> Search<N> {
   /// Move the root to a random child, sampled from the play selection values -
   /// the same quantity that becomes the policy target, so the forced playouts that
@@ -2870,31 +2895,16 @@ impl<N: Float + Sum + SampleUniform> Search<N> {
       .iter()
       .map(|&(_, _, weight)| ((weight.ln() - max_logit) / temperature).exp())
       .collect::<Vec<_>>();
-    let sum_exp: N = probs.iter().copied().sum();
-
-    let mut sample = rng.random_range(N::zero()..sum_exp);
-    let mut chosen_edge = None;
-
-    for (&(idx, pos, _), prob) in values.iter().zip(probs) {
-      if prob >= sample {
-        chosen_edge = Some((self.nodes[self.root_idx].children[idx].hash, pos));
-        break;
-      } else {
-        sample = sample - prob;
-      }
-    }
+    // The heaviest entry has a probability of 1, so one is always drawn.
+    let (idx, pos, _) = values[sample_weighted(&probs, rng)?];
 
     self.dirichlet_noise = false;
-    if let Some((hash, pos)) = chosen_edge {
-      self.root_idx = self.add_node(hash);
-      self.detach_root_bias();
-      self.stats_stale = true;
-      self.root_priors_stale = true;
-      NonZeroPos::new(pos)
-    } else {
-      *self = Self::new(self.params);
-      None
-    }
+    let hash = self.nodes[self.root_idx].children[idx].hash;
+    self.root_idx = self.add_node(hash);
+    self.detach_root_bias();
+    self.stats_stale = true;
+    self.root_priors_stale = true;
+    NonZeroPos::new(pos)
   }
 }
 
