@@ -389,9 +389,9 @@ pub const SHORTEST_OPENING_MOVES: usize = 4;
 pub fn opening<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
   const WEIGHTS: [(InitialPosition, u32); 4] = [
     (InitialPosition::Cross, 8),
-    (InitialPosition::TripleCross, 1),
-    (InitialPosition::QuadrupleCross, 3),
-    (InitialPosition::QuadrupleCrossManhattan, 1),
+    (InitialPosition::TripleCross, 2),
+    (InitialPosition::QuadrupleCross, 5),
+    (InitialPosition::QuadrupleCrossManhattan, 3),
   ];
 
   let weights = WEIGHTS.map(|(position, weight)| if position.fits(width, height) { weight } else { 0 });
