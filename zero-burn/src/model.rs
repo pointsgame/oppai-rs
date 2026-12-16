@@ -545,15 +545,18 @@ fn score_belief_bin_scores(device: &Device) -> Tensor<1> {
 /// 0. the bin's score times [`SCORE_BELIEF_OFFSET_SCALE`];
 /// 1. how much of a level board's result falls into the bin under this komi -
 ///    the target a game ending level trains it towards: all of it in the bin
-///    of 0 under a whole komi, where it is a draw, and half of it in each of
-///    the two bins around a half one.
+///    of the komi when it is whole, and half of it in each of the two bins
+///    around it when it is a half one.
 ///
 /// The first only sets bins apart smoothly, so on its own the head cannot put
-/// most of the belief into a single bin, and the bin of a draw is the one bin
-/// it needs that for: games are drawn often, and the probability of a draw is
-/// read from that bin. The second marks it, and it is added to the term from
-/// the position before the activation, so that the head can raise it by how
-/// likely the position is to end level. Both are constants of the
+/// most of the belief into a single bin, and the bin of a level board is the
+/// one bin it needs that for: games often end with the board level, so their
+/// results pile up there. The second marks it, and it is added to the term
+/// from the position before the activation, so that the head can raise it by
+/// how likely the position is to end level. Without komi that bin is also the
+/// one of a draw, which the probability of a draw is read from; under any
+/// other komi a draw needs the board to end that far behind, which is no more
+/// likely than ending a point further or closer, so its bin needs no mark. Both are constants of the
 /// architecture rather than parameters, so that they aren't stored in model
 /// files and can change without them.
 fn score_belief_offsets(komi: Tensor<2>) -> Tensor<3> {
@@ -2403,8 +2406,8 @@ mod tests {
   }
 
   // The score belief's second input for every bin is the target of a game
-  // that ends with the board level, whatever the komi: the bin of a draw under
-  // a whole komi, and the two bins around a half one.
+  // that ends with the board level, whatever the komi: the bin of a whole
+  // komi - a win by 2 under the komi of 2 - and the two bins around a half one.
   #[test]
   #[cfg(feature = "flex")]
   fn score_belief_level_input_is_the_level_target() {
