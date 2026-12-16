@@ -51,6 +51,16 @@ use std::{
   },
 };
 
+/// The exit code of a command stopped by Ctrl-C before it finished, the one a
+/// process killed by SIGINT reports: whatever runs it can tell the stop apart
+/// from both a success and a pit's rejection, and stops as well. A stopped
+/// command leaves nothing behind that could pass for a finished one: the games
+/// it wrote are whole games, and a stopped training saves nothing.
+fn stopped(what: &str) -> ExitCode {
+  log::info!("Stopped {what}");
+  ExitCode::from(130)
+}
+
 fn init(params: InitParams, device: Device) -> Result<ExitCode> {
   let mut model = BurnModel::new(&device, &params.model_config);
   model.initialize(&device);
@@ -554,6 +564,9 @@ fn play<R: Rng>(params: PlayParams, device: Device, rng: &mut R, should_stop: Ar
     }
   }
 
+  if should_stop.load(std::sync::atomic::Ordering::Relaxed) {
+    return Ok(stopped("self-play"));
+  }
   Ok(ExitCode::SUCCESS)
 }
 
@@ -743,8 +756,19 @@ fn train<R: Rng>(params: TrainParams, device: Device, rng: &mut R, should_stop: 
     }
   }
 
+  // A training cut short saves nothing, not even the batches it did train: the
+  // next one starts over from the same model rather than from one that would
+  // pass for a whole training. A stop after the last batch counts too, since
+  // what runs the training sees the stop either way.
+  if should_stop.load(std::sync::atomic::Ordering::Relaxed) {
+    return Ok(stopped("training, nothing saved"));
+  }
+
   validate(&learner, &validation, params.batch_size, zobrist, "after");
 
+  if should_stop.load(std::sync::atomic::Ordering::Relaxed) {
+    return Ok(stopped("training, nothing saved"));
+  }
   learner.predictor.model.save_file(params.model_new)?;
 
   if let (Some(swa), Some(path)) = (swa_model, params.model_swa_new) {
@@ -1175,7 +1199,15 @@ fn pit<R: Rng>(params: PitParams, device: Device, rng: &mut R, should_stop: Arc<
       result??;
     }
 
-    Ok(if outcome? { ExitCode::SUCCESS } else { 2.into() })
+    // An outcome decided before the stop stands; a stop before it is no
+    // rejection.
+    Ok(if outcome? {
+      ExitCode::SUCCESS
+    } else if should_stop.load(std::sync::atomic::Ordering::Relaxed) {
+      stopped("pit")
+    } else {
+      2.into()
+    })
   })
 }
 
@@ -1441,10 +1473,10 @@ fn recalc<R: Rng>(params: RecalcParams, device: Device, rng: &mut R, should_stop
   })?;
 
   if should_stop.load(std::sync::atomic::Ordering::Relaxed) {
-    log::info!(
-      "Stopped surprise recalculation after {} games",
+    return Ok(stopped(&format!(
+      "surprise recalculation after {} games",
       claimed.load(std::sync::atomic::Ordering::Relaxed)
-    );
+    )));
   }
 
   Ok(ExitCode::SUCCESS)

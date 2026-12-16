@@ -208,7 +208,16 @@ set -euo pipefail
 			return
 		fi
 		local count
-		count=$("$BIN" --device "$DEVICE" count --games "$file" | sed -n 's/^Games: [0-9]*; examples: \([0-9]*\).*/\1/p')
+		count=$("$BIN" --device "$DEVICE" count --games "$file" | sed -n 's/^Games: [0-9]*; examples: \([0-9]*\).*/\1/p') || true
+		if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+			# This runs in command substitutions, mostly inside arithmetic, where
+			# neither its status nor set -e stops the script - in a while
+			# condition the failure would just end the loop - so it stops the
+			# script itself, without caching the failure.
+			echo "Cannot count the positions of $file" >&2
+			kill -s TERM "$$"
+			exit 1
+		fi
 		echo "$size $count" >"$cache"
 		echo "$count"
 	}
