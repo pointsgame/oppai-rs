@@ -183,7 +183,9 @@ fn sample_komi_x_2<R: Rng>(komis_x_2: &[i32], opening_moves: usize, rng: &mut R)
       .copied()
       .filter(move |&komi_x_2| (komi_x_2.unsigned_abs() as usize) < opening_moves)
   };
-  allowed().nth(rng.random_range(0..allowed().count())).unwrap()
+  let count = allowed().count();
+  assert!(count > 0, "no komi below the opening's {opening_moves} moves");
+  allowed().nth(rng.random_range(0..count)).unwrap()
 }
 
 /// A position to play a game out from, see [`PlayParams::start_games`].

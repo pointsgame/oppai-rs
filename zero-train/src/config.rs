@@ -1,5 +1,6 @@
 use burn::tensor::Device;
 use clap::{Arg, Command, crate_authors, crate_description, crate_name, crate_version, value_parser};
+use oppai_initial::opening::SHORTEST_OPENING_MOVES;
 use oppai_zero::pit::MoveLimit;
 use oppai_zero_burn::{
   device::{DEVICE_HELP, parse_device},
@@ -348,6 +349,27 @@ fn optimizer_config_args() -> [Arg; 4] {
       .value_parser(value_parser!(f64))
       .default_value("0.5"),
   ]
+}
+
+/// The `--komi-x2` values. A game only samples the ones whose magnitude is
+/// below the number of moves of its opening, so one of them has to be below
+/// that of the shortest opening, which any game can be dealt.
+fn parse_komi_x_2(matches: &clap::ArgMatches) -> Vec<i32> {
+  let komi_x_2 = matches.get_many::<i32>("komi-x2").unwrap().copied().collect::<Vec<_>>();
+  if !komi_x_2
+    .iter()
+    .any(|komi_x_2| (komi_x_2.unsigned_abs() as usize) < SHORTEST_OPENING_MOVES)
+  {
+    clap::Error::raw(
+      clap::error::ErrorKind::ValueValidation,
+      format!(
+        "--komi-x2 needs a value of magnitude below {SHORTEST_OPENING_MOVES}: a game can open with only that \
+         many moves, and it leaves out the values that are not below them\n"
+      ),
+    )
+    .exit();
+  }
+  komi_x_2
 }
 
 fn parse_optimizer_config(matches: &clap::ArgMatches, batch_size: usize) -> OptimizerConfig {
@@ -845,7 +867,7 @@ pub fn cli_parse() -> (Config, Action) {
       let width = matches.get_many("width").unwrap().copied().collect();
       let height = matches.get_many("height").unwrap().copied().collect();
       let max_size_diff = matches.get_one("max-size-diff").copied().unwrap();
-      let komi_x_2 = matches.get_many("komi-x2").unwrap().copied().collect();
+      let komi_x_2 = parse_komi_x_2(matches);
       let model = matches.get_one("model").cloned();
       let model_config = parse_model_config(matches, "model-config");
       let games = matches.get_one("games").cloned().unwrap();
@@ -949,7 +971,7 @@ pub fn cli_parse() -> (Config, Action) {
       let model_config = parse_model_config(matches, "model-config");
       let model_new = matches.get_one("model-new").cloned().unwrap();
       let model_config_new = parse_model_config(matches, "model-config-new");
-      let komi_x_2 = matches.get_many("komi-x2").unwrap().copied().collect();
+      let komi_x_2 = parse_komi_x_2(matches);
       let games = matches.get_one("games").cloned();
       let count = matches.get_one("count").copied().unwrap();
       let win_rate_threshold = matches.get_one("win-rate-threshold").copied().unwrap();

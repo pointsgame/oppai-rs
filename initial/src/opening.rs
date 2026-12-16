@@ -376,6 +376,10 @@ pub fn quadruple_cross<R: Rng>(width: u32, height: u32, distance: Distance, rng:
   }
 }
 
+/// The fewest moves an opening drawn by [`opening`] can have: the cross's,
+/// which fits every field.
+pub const SHORTEST_OPENING_MOVES: usize = 4;
+
 /// Picks a random opening for a field of the given size. Moves alternate
 /// between the players starting with the first one, and every opening has an
 /// even number of moves, so the first player moves next.

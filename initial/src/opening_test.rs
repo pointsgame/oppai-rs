@@ -1,5 +1,6 @@
 use crate::opening::{
-  Distance, cross, opening, quadruple_cross, quadruple_cross_fits, triple_cross, try_quadruple_cross,
+  Distance, SHORTEST_OPENING_MOVES, cross, opening, quadruple_cross, quadruple_cross_fits, triple_cross,
+  try_quadruple_cross,
 };
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -336,4 +337,19 @@ fn cross_range() {
   assert_eq!(cells.iter().map(|&(x, _)| x).max(), Some(26));
   assert_eq!(cells.iter().map(|&(_, y)| y).min(), Some(10));
   assert_eq!(cells.iter().map(|&(_, y)| y).max(), Some(21));
+}
+
+/// No opening is shorter than [`SHORTEST_OPENING_MOVES`], and the cross that
+/// every field can be dealt is exactly that long.
+#[test]
+fn shortest_opening() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+  assert_eq!(cross(20, 20, &mut rng).len(), SHORTEST_OPENING_MOVES);
+  for width in [2, 5, 12, 20, 30, 40] {
+    for height in [2, 5, 12, 20, 30, 40] {
+      for _ in 0..50 {
+        assert!(opening(width, height, &mut rng).len() >= SHORTEST_OPENING_MOVES);
+      }
+    }
+  }
 }
