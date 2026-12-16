@@ -1026,11 +1026,13 @@ impl Model {
     })
   }
 
-  /// Fixup initialization for the residual trunk and heads. Every residual branch is
-  /// zero-initialized so the network starts as a shallow function and each block's first conv
-  /// is scaled by `1/sqrt(num_blocks)`, keeping activation and gradient variance stable
-  /// through depth without any explicit normalization. Must be called once on a freshly
-  /// created model before training; it is a no-op to call again before loading weights.
+  /// Fixup initialization for the residual trunk and heads. Every residual branch ends in a
+  /// zero-initialized conv so the network starts as a shallow function, and the stages of
+  /// each block share a scale of `1/sqrt(num_blocks)` between them (see
+  /// `ResidualBlock::initialize`), keeping activation and gradient variance stable through
+  /// depth without any explicit normalization. Must be called once on a freshly created model
+  /// before training. Calling it again re-randomizes the weights, which is harmless only
+  /// before loading weights over them.
   pub fn initialize(&mut self, device: &Device) {
     let gain = mish_gain();
     init_conv(&mut self.conv_spatial, 0.8, gain, device);
@@ -1043,7 +1045,8 @@ impl Model {
     for residual in &mut self.residuals {
       residual.initialize(fixup_scale, device);
     }
-    // `norm_trunkfinal` stays a learnable affine (fixup applies no fixed scale).
+    // `norm_trunkfinal` is a learnable bias only, with no gamma, so fixup has no
+    // scale to set on it.
 
     self.policy_head.initialize(device);
     self.value_head.initialize(device);

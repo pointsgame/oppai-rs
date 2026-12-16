@@ -387,11 +387,14 @@ pub fn cli_parse() -> (Config, Action) {
     .args(optimizer_config_args())
     .arg(batch_size_arg());
   let play = Command::new("play")
-    .about("Self-play a single game")
+    .about("Self-play --count games")
     .arg(width_arg().num_args(1..))
     .arg(height_arg().num_args(1..))
     .arg(max_size_diff_arg())
-    .arg(komi_x2_arg("Komi multiplied by 2 (to allow half-integer komi values)"))
+    .arg(komi_x2_arg(
+      "Komi multiplied by 2 (to allow half-integer komi values); every game samples one of these values, \
+       leaving out those whose magnitude is not below the number of moves of its opening",
+    ))
     .arg(model_arg().required(false))
     .arg(model_config_arg())
     .arg(

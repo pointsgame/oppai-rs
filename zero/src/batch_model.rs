@@ -209,8 +209,8 @@ where
 {
   // Merge into one forward pass, zero-padding the spatial dimensions: games
   // may play on different board sizes, and the network is masked, so padded
-  // evaluation matches training (which always pads to the config size) and
-  // the padded area gets no policy mass.
+  // evaluation matches training (which pads each batch to its largest board)
+  // and the padded area gets no policy mass.
   let channels = batch[0].features.dim().1;
   let global_features = batch[0].global.dim().1;
   let Shape {

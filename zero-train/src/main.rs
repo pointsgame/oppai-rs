@@ -1258,9 +1258,12 @@ where
     // raw child priors used to measure the surprise. The root goes to the net
     // under one random symmetry rather than the several self-play averages:
     // the recalculation is bound by the forward passes, so that makes it as
-    // many times faster. The prior is noisier for it, but the surprise only
-    // weighs a position against the others of its game, which share whatever
-    // bias that brings.
+    // many times faster. The prior is noisier for it, but the policy surprise
+    // only weighs a position against the others of its game, which share
+    // whatever bias that brings. The raw value is noisier too, and the value
+    // surprise also sets how much of its game's weight goes to the positions it
+    // picks at all (see `Examples::add`), so that share can come out a little
+    // higher for recalculated games than for freshly played ones.
     let mut search = Search::<N>::new(Params {
       root_symmetries: 1,
       ..Params::SELF_PLAY

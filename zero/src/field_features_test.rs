@@ -203,7 +203,7 @@ fn field_features_rectangle() {
 }
 
 #[test]
-fn field_features_wide_rectangle() {
+fn field_features_padded_rectangle() {
   let field = construct_field(
     &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
     "

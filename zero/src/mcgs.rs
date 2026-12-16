@@ -239,8 +239,11 @@ pub struct Node<N: Float> {
   /// below without assuming a single evaluation - assuming it would pin them at
   /// one playout while the parent edges kept counting.
   pub own_visits: u64,
-  /// Q(n): Expected utility.
-  /// Calculated recursively: (U(n) + sum(edge.visits * child.Q)) / N(n)
+  /// Q(n): Expected utility. Calculated recursively as a weighted average of
+  /// the node's own bias-corrected utility, at the weight of its own
+  /// evaluations, and its children's negated values, each at its edge's share
+  /// of the child's weight after noise pruning and value downweighting, over
+  /// `weight_sum`; see [`Search::update_node`].
   pub value: N,
   /// U(n): Raw utility from the neural net for this state (NNUtility). The
   /// bias-corrected NodeUtility used by the MCTS recurrence is derived from this
@@ -292,9 +295,10 @@ pub struct Node<N: Float> {
   /// left for an ordinary state, the moves played for a terminal one. The
   /// `raw_value` of the length.
   pub raw_length: N,
-  /// Q²(n): Expected squared utility, propagated recursively the same way as
-  /// `value`: (U(n)² + sum(edge.visits * child.Q²)) / N(n). Squares are
-  /// perspective-independent, so no sign flips are needed. Together with
+  /// Q²(n): Expected squared utility, propagated recursively with the same
+  /// weights as `value`: the square of the node's own bias-corrected utility
+  /// and the children's `value_sq`. Squares are perspective-independent, so no
+  /// sign flips are needed. Together with
   /// `value` it estimates the variance of the value for LCB move selection.
   pub value_sq: N,
   /// Total weight of this node's own evaluations: certain evaluations (low
@@ -1340,7 +1344,8 @@ impl<N: Float + Sum + Copy> Search<N> {
   ///
   /// Measured over a trained net playing full games at 800 playouts a move, the
   /// value that leaves the median node's exploration untouched is about 0.26 on a
-  /// full size board, so this damps it by under a tenth there. It depends strongly
+  /// full size board, so at the scale play uses this damps it by about 11% there.
+  /// It depends strongly
   /// on the board, though - around 0.18 at 20x20 and 0.08 at 12x12, small boards
   /// being much the quieter - and hardly at all on how far into the game the
   /// position is.

@@ -146,8 +146,10 @@ where
 
 /// Returns the raw neural network policy for the current position, without
 /// running any Monte Carlo search. A single forward pass produces the policy
-/// and value; the legal moves are returned weighted by their policy priors
-/// (renormalized over the legal moves) and the value is the estimation.
+/// and value; the legal moves are returned weighted by their raw policy
+/// priors and the value is the estimation. The priors are not renormalized
+/// over the legal moves: the net puts some mass on occupied cells too, so they
+/// sum to less than 1.
 /// `komi_x_2` is the komi multiplied by 2 from Red's perspective.
 pub async fn policy_moves<N, M>(
   model: &M,

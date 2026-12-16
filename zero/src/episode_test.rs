@@ -189,7 +189,8 @@ fn forks_replay_the_game_and_play_one_move() {
   }
   let rate = turns.len() as f64 / tries as f64;
   assert!((0.03..0.07).contains(&rate), "{rate}");
-  // An early fork goes about 1.8 moves past the opening on this field, a late
+  // An early fork goes under one move past the opening on average on this
+  // field - an exponential with a mean of 1.26 moves, rounded down - a late
   // one anywhere in the 56 after it: four in five forks are early.
   let early = turns.iter().filter(|&&turn| turn < opening + 10).count();
   assert!(early * 10 > turns.len() * 7, "{early} of {}", turns.len());
