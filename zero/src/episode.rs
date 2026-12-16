@@ -793,9 +793,11 @@ where
   let komi_x_2 = red_komi_x_2(player, red_komi);
 
   // The candidates, as the fields after them: a move that ends the game would
-  // leave nothing to play out.
+  // leave nothing to play out. The move the game played is left out, since the
+  // line after it is the game itself.
+  let played = moves[turn].0;
   let mut legal = (start.min_pos()..=start.max_pos())
-    .filter(|&pos| start.is_putting_allowed(pos))
+    .filter(|&pos| pos != played && start.is_putting_allowed(pos))
     .collect::<Vec<_>>();
   let choices = rng.random_range(FORK_MIN_CHOICES..=max_choices).min(legal.len());
   let (chosen, _) = legal.partial_shuffle(rng, choices);

@@ -177,6 +177,8 @@ fn forks_replay_the_game_and_play_one_move() {
     assert_eq!(forked[..turn], moves[..turn]);
     // The fork's move is made by the player whose turn it was.
     assert_eq!(forked[turn].1, moves[turn].1);
+    // And it's a move the game did not play there.
+    assert_ne!(forked[turn].0, moves[turn].0);
     assert_eq!(fork.player, moves[turn].1.next());
     let red_komi = if fork.player == Player::Red {
       fork.komi_x_2
