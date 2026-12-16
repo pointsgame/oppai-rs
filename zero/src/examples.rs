@@ -172,9 +172,15 @@ const VALUE_SURPRISE_DATA_WEIGHT: f64 = 0.1;
 
 /// KL divergence between the win/loss distributions implied by two values in
 /// `[-1, 1]`, capped at 1 to avoid a ridiculous weight on a single position.
-fn value_surprise(target: f64, predicted: f64) -> f64 {
-  let p = (target + 1.0) / 2.0;
-  let q = (predicted + 1.0) / 2.0;
+///
+/// The values are clamped into that range first. The raw network value is a
+/// difference of softmax probabilities, but a GPU's division - and half
+/// precision inference all the more - can round a certain win a hair past 1,
+/// and the logarithm of the probability left for the other side would then be
+/// NaN, silently dropping the value surprise weighting of the whole game.
+pub(crate) fn value_surprise(target: f64, predicted: f64) -> f64 {
+  let p = (target.clamp(-1.0, 1.0) + 1.0) / 2.0;
+  let q = (predicted.clamp(-1.0, 1.0) + 1.0) / 2.0;
   let mut surprise = 0.0;
   if p > 0.0 {
     surprise += p * (p.ln() - q.ln());

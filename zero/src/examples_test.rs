@@ -1,7 +1,7 @@
 use crate::episode::{SidePosition, Visits};
 use crate::examples::{
   ExampleGame, Examples, FUTURE_POSITION_MOVES, FUTURE_POSITIONS, TD_GAME_FRACTIONS, TD_SHORT_LOOKAHEAD, TD_VALUES,
-  td_lookaheads,
+  td_lookaheads, value_surprise,
 };
 use crate::field_features::SCORE_ONE_HOT_SIZE;
 use crate::game_length::typical_game_length;
@@ -666,4 +666,20 @@ fn side_positions_learn_from_their_own_search() {
       .abs()
       < 1e-12
   );
+}
+
+// A raw value rounded a hair past a certain result is read as that result:
+// the surprise stays a number, and the one of a certain result is the same as
+// it would be at exactly that result.
+#[test]
+fn value_surprise_of_a_value_past_the_range() {
+  for (target, predicted) in [(0.5, 1.0 + 1e-7), (0.5, -1.0 - 1e-7), (1.0 + 1e-7, 0.3)] {
+    let surprise = value_surprise(target, predicted);
+    assert!(surprise.is_finite(), "{target} {predicted}");
+    assert_eq!(
+      surprise,
+      value_surprise(target.clamp(-1.0, 1.0), predicted.clamp(-1.0, 1.0))
+    );
+  }
+  assert_eq!(value_surprise(1.0 + 1e-7, 1.0 + 1e-7), 0.0);
 }
