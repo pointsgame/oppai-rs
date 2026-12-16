@@ -7360,7 +7360,6 @@ dependencies = [
  "criterion",
  "either",
  "futures",
- "itertools 0.15.0",
  "log",
  "ndarray 0.17.2",
  "num-traits",

@@ -74,8 +74,9 @@ pub enum Message<N: Float> {
   Started,
   /// A cloned handle was dropped: its game will send no more requests.
   Finished,
-  /// A game's positions to evaluate.
-  Request(BatchRequest<N>),
+  /// A game's positions to evaluate, boxed so that the dataless variants stay
+  /// small.
+  Request(Box<BatchRequest<N>>),
 }
 
 /// The evaluator was dropped or failed, so the prediction cannot complete.
@@ -188,12 +189,12 @@ impl<N: Float> Model<N> for BatchModel<N> {
     let (reply, result) = oneshot::channel();
     self
       .messages
-      .unbounded_send(Message::Request(BatchRequest {
+      .unbounded_send(Message::Request(Box::new(BatchRequest {
         features: inputs,
         global,
         optimism,
         reply,
-      }))
+      })))
       .map_err(|_| Closed)?;
     result.await.map_err(|_| Closed)
   }
@@ -437,7 +438,7 @@ where
       match message {
         Some(Message::Started) => active += 1,
         Some(Message::Finished) => active = active.saturating_sub(1),
-        Some(Message::Request(request)) => pending.push(request),
+        Some(Message::Request(request)) => pending.push(*request),
         // All handles are gone: any leftover requests belong to cancelled
         // games, and so do the passes still in flight, so there is nobody left
         // to reply to.

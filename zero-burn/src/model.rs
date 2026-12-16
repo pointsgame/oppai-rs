@@ -2064,7 +2064,7 @@ mod tests {
     let out = squared_softplus_with_gradient_floor(x.clone(), 0.05);
 
     let values = out.clone().into_data().try_to_vec::<f32>().unwrap();
-    let expected = [0.0f32, 0.480453, 100.000908];
+    let expected = [0.0f32, 0.480453, 100.000_91];
     for (value, expected) in values.into_iter().zip(expected) {
       assert!((value - expected).abs() < 1e-3);
     }

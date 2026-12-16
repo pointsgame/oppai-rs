@@ -220,7 +220,7 @@ fn lcb_keeps_the_effective_sample_size_of_a_transposed_child() {
   let lcb = |pos| {
     selection
       .iter()
-      .find_map(|&(p, ref w)| if p == pos { w.clone().right() } else { None })
+      .find_map(|&(p, ref w)| if p == pos { (*w).right() } else { None })
       .unwrap()
   };
   let expected = |ess: f64| 0.3 - 5.0 * ((1.0 - 0.09) / ess).sqrt();
@@ -1993,7 +1993,7 @@ fn a_net_without_an_error_head_counts_playouts_equally() {
   const { assert!(PARAMS.uncertainty) };
 
   for _ in 0..30 {
-    futures::executor::block_on(search.mcgs(&mut field, Player::Red, &mut NoErrorHead, 0, &mut rng)).unwrap();
+    futures::executor::block_on(search.mcgs(&mut field, Player::Red, &NoErrorHead, 0, &mut rng)).unwrap();
   }
 
   for node in &search.nodes {

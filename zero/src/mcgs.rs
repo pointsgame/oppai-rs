@@ -685,10 +685,10 @@ impl Params {
   /// its factor, so the factors add up to the widest utility a leaf can back
   /// up; the length bonus, a `[-1, 1]` squash too, adds its factors to the
   /// widest value selection compares, and so does the larger draw contempt,
-  /// times a probability of a draw of at most 1. The formulas that need an explicit range
-  /// - the loss a virtual loss pulls towards, the largest-possible-variance
-  /// prior of the LCB - read it from here, so they stay in step with the
-  /// factors instead of assuming a pure win/loss range.
+  /// times a probability of a draw of at most 1. The formulas that need an
+  /// explicit range - the loss a virtual loss pulls towards, the
+  /// largest-possible-variance prior of the LCB - read it from here, so they
+  /// stay in step with the factors instead of assuming a pure win/loss range.
   pub fn utility_radius(&self) -> f64 {
     1.0
       + self.score_utility_factor
