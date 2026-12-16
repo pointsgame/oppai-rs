@@ -1080,8 +1080,13 @@ impl<N: Float + Sum + Copy> Search<N> {
     let mut children = Vec::new();
     for node_idx in order {
       // A node the root was just moved into may not have been evaluated yet, and
-      // has no value to rebuild from.
-      if self.nodes[node_idx].visits == 0 {
+      // has no value to rebuild from. Nor has a childless one - terminal, or with
+      // every move bad: its statistics are the average of its own evaluations,
+      // which only `add_result` accumulates. Rebuilding it from its own utility
+      // alone would put the bias correction of the net's first evaluation of a
+      // position whose moves are all bad onto the exact terminal evaluations of
+      // every playout after it, and drop their spread from `value_sq`.
+      if self.nodes[node_idx].visits == 0 || self.nodes[node_idx].children.is_empty() {
         continue;
       }
       Self::update_node(

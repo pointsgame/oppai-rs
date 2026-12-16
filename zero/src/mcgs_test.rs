@@ -3191,3 +3191,51 @@ fn sample_weighted_follows_the_weights() {
     assert!((share - expected).abs() < 0.03, "{counts:?}");
   }
 }
+
+// A position whose every move is bad is expanded into no children: the net
+// evaluates it once, bucketing it, and every playout reaching it after that
+// values it as a terminal, exactly and without a bias correction. Its
+// statistics are the average of those evaluations, so a recompute, which has
+// no children to rebuild them from, leaves them as they are rather than putting
+// its bucket's bias onto the exact evaluations and dropping their spread.
+#[test]
+fn childless_nodes_are_left_alone_by_a_recompute() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let field = construct_field(
+    &mut rng,
+    "
+    .....
+    ..aA.
+    .Aa..
+    .....
+    ",
+  );
+  let key = Search::<f64>::bias_key(&field).expect("a field with moves is bucketed");
+
+  let mut search = Search::<f64>::new(PARAMS);
+  // The net's evaluation of 0.2 and two exact ones of 1.
+  let raw_value = (0.2 + 1.0 + 1.0) / 3.0;
+  add_root_child(&mut search, 10, 3, 3, raw_value, (0.04 + 1.0 + 1.0) / 3.0);
+  let child = search.nodes.len() - 1;
+  let node = &mut search.nodes[child];
+  node.own_visits = 3;
+  node.weight = 3.0;
+  node.weight_sq = 3.0;
+  node.bias_key = Some(key);
+  let root = &mut search.nodes[search.root_idx];
+  root.visits = 4;
+  root.own_visits = 1;
+  root.weight = 1.0;
+  root.weight_sq = 1.0;
+  search.bias.insert(
+    key,
+    BiasEntry {
+      delta_sum: 0.5,
+      weight_sum: 1.0,
+    },
+  );
+
+  let before = search.nodes[child].clone();
+  search.recompute_stats();
+  assert_eq!(search.nodes[child], before);
+}
