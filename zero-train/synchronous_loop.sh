@@ -160,10 +160,12 @@ set -euo pipefail
 	# did; from about two million positions on, the noise of full steps is
 	# twice the progress of a cycle, with Muon at its default learning rate as
 	# with SGD scaled up to its own, so that is where they start to shrink.
+	# The warmup grows the steps every this many trained positions.
+	WARMUP_STEP_POSITIONS=250000
 	learning_rate_factor() {
-		awk -v t="$1" -v s="$LR_DECAY_START" -v m="$LR_DECAY_MIN" 'BEGIN {
+		awk -v t="$1" -v w="$WARMUP_STEP_POSITIONS" -v s="$LR_DECAY_START" -v m="$LR_DECAY_MIN" 'BEGIN {
 			split("10 5 3 2", d, " ")
-			i = int(t / 250000) + 1
+			i = int(t / w) + 1
 			if (i <= 4) { printf "%.9g", 1 / d[i]; exit }
 			f = t > s ? s / t : 1
 			printf "%.9g", f < m ? m : f
@@ -308,6 +310,10 @@ set -euo pipefail
 			CARRIED_POSITIONS=$((CARRIED_POSITIONS + $(positions "$GAMESDIR"/games_"$i".sgf.zst)))
 		done
 		PRETRAIN_POSITIONS=$(awk -v p="$CARRIED_POSITIONS" -v k="$PRETRAIN_PASSES" 'BEGIN { printf "%d", p * k }')
+		# Trainings come in whole batches, so a step is rounded up to them: one
+		# rounded down would end just short of the warmup's step, and the next
+		# would start in the same one at the same learning rate.
+		PRETRAIN_STEP_POSITIONS=$(((WARMUP_STEP_POSITIONS + BATCHSIZE - 1) / BATCHSIZE * BATCHSIZE))
 		# The optimizer state is saved last, so a step whose optimizer state is
 		# there has finished.
 		STEP=-1
@@ -333,7 +339,7 @@ set -euo pipefail
 			TRAINED=$(<"$TRAINED_FILE")
 			((TRAINED + BATCHSIZE <= PRETRAIN_POSITIONS)) || break
 			STEP_POSITIONS=$((PRETRAIN_POSITIONS - TRAINED))
-			((STEP_POSITIONS <= 250000)) || STEP_POSITIONS=250000
+			((STEP_POSITIONS <= PRETRAIN_STEP_POSITIONS)) || STEP_POSITIONS=$PRETRAIN_STEP_POSITIONS
 			STEP_LEARNING_RATE=$(awk -v r="$LEARNING_RATE" -v w="$(learning_rate_factor "$TRAINED")" 'BEGIN { printf "%.9g", r * w }')
 			STEP_SWA_SCALE=$(swa_scale "$TRAINED")
 			SWA_ARGS=(--model-swa-new "$PRETRAINDIR"/model_swa_"$((STEP + 1))".bpk --swa-period "$SWA_PERIOD" --swa-scale "$STEP_SWA_SCALE")
