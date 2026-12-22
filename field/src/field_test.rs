@@ -691,6 +691,7 @@ fn zobrist_surrounding() {
 }
 
 #[test]
+#[cfg(not(feature = "areas-hash"))]
 fn zobrist_own_point_inside_surrounding() {
   let field = construct_field(
     &mut Xoshiro256PlusPlus::seed_from_u64(SEED),

@@ -110,6 +110,104 @@ fn by_player<T>(player: Player, red: T, black: T) -> T {
   }
 }
 
+/// The splitmix64 finalizer, a bijective mix of all 64 bits.
+#[cfg(feature = "areas-hash")]
+#[inline]
+fn mix64(mut z: u64) -> u64 {
+  z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+  z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+  z ^ (z >> 31)
+}
+
+/// The part of the hash that depends on the score. Equivalent territories can
+/// hold different numbers of captured dots, so the score isn't implied by the
+/// rest of the hash.
+#[cfg(feature = "areas-hash")]
+#[inline]
+pub(crate) fn score_hash(red_score: i32) -> Hash {
+  if red_score == 0 {
+    0
+  } else {
+    mix64(red_score as u64 ^ 0x2545_F491_4F6C_DD1D)
+  }
+}
+
+/// The part of the hash that an area with territory adds, see
+/// [`Field::hash`].
+#[cfg(feature = "areas-hash")]
+#[inline]
+pub(crate) fn area_term(cells_hash: Hash, free: u32, owner: Player, buried_hash: Hash) -> Hash {
+  mix64(
+    cells_hash
+      ^ (free as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+      ^ (owner.to_bool() as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93),
+  ) ^ buried_hash
+}
+
+/// A node of the union-find over areas: orthogonally connected cells with the
+/// same owner, that is the owner's uncaptured dots and the cells the owner
+/// captured. An area can grow and merge, and it can be captured only as a
+/// whole: a ring is diagonally connected, so it can't cut an orthogonally
+/// connected area. So the union-find never has to split.
+///
+/// Inside captures only the number of empty cells matters: the score already
+/// counts the captured dots, and a recapture or a grounding takes the area as
+/// a whole. So the hash of an area with territory replaces the positions of
+/// the dots in it with the area's cells and the number of its empty cells.
+///
+/// The fields other than `parent` are valid only at a root.
+#[cfg(feature = "areas-hash")]
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct AreaNode {
+  parent: u32,
+  size: u32,
+  /// The number of empty cells, all of them captured.
+  free: u32,
+  /// The number of captured cells and of buried dots, the owner's dots with
+  /// all orthogonal neighbors owned. If it's 0 the dots describe the area.
+  territory: u32,
+  /// XOR of the area keys of all cells.
+  cells_hash: Hash,
+  /// XOR of the dot keys of the owner's buried dots, that cancels them in the
+  /// hash: their positions don't matter.
+  buried_hash: Hash,
+}
+
+#[cfg(feature = "areas-hash")]
+impl AreaNode {
+  #[inline]
+  fn new(pos: Pos, cells_hash: Hash) -> Self {
+    Self {
+      parent: pos as u32,
+      size: 1,
+      free: 0,
+      territory: 0,
+      cells_hash,
+      buried_hash: 0,
+    }
+  }
+
+  /// The part of the hash that this area adds when it's the root of an area
+  /// of `owner`.
+  #[inline]
+  fn hash(&self, owner: Player) -> Hash {
+    if self.territory == 0 {
+      0
+    } else {
+      area_term(self.cells_hash, self.free, owner, self.buried_hash)
+    }
+  }
+
+  #[inline]
+  fn absorb(&mut self, other: &AreaNode) {
+    self.size += other.size;
+    self.free += other.free;
+    self.territory += other.territory;
+    self.cells_hash ^= other.cells_hash;
+    self.buried_hash ^= other.buried_hash;
+  }
+}
+
 #[derive(Clone, PartialEq)]
 struct FieldChange {
   score_red: i32,
@@ -118,6 +216,8 @@ struct FieldChange {
   non_grounded_black: u32,
   hash: Hash,
   cell_changes: usize,
+  #[cfg(feature = "areas-hash")]
+  area_changes: usize,
   #[cfg(feature = "dsu")]
   dsu_changes: usize,
   #[cfg(feature = "dsu")]
@@ -157,6 +257,12 @@ pub struct Field {
   #[cfg(feature = "dsu")]
   dsu_changes: Vec<(Pos, Pos)>,
   changes: Vec<FieldChange>,
+  #[cfg(feature = "areas-hash")]
+  areas: PointsVec<AreaNode>,
+  #[cfg(feature = "areas-hash")]
+  area_changes: Vec<(u32, AreaNode)>,
+  #[cfg(feature = "areas-hash")]
+  area_buried: Vec<Pos>,
   zobrist: Arc<Zobrist<Hash>>,
   hash: Hash,
   chains: [(Vec<Pos>, Pos); 3],
@@ -845,6 +951,12 @@ impl Field {
       #[cfg(feature = "dsu")]
       dsu_changes: Vec::with_capacity(length * 4),
       changes: Vec::with_capacity(length),
+      #[cfg(feature = "areas-hash")]
+      areas: PointsVec((0..length).map(|pos| AreaNode::new(pos, 0)).collect()),
+      #[cfg(feature = "areas-hash")]
+      area_changes: Vec::with_capacity(length),
+      #[cfg(feature = "areas-hash")]
+      area_buried: Vec::with_capacity(length),
       zobrist,
       hash: 0,
       chains: [
@@ -871,6 +983,230 @@ impl Field {
     self.cell_changes.push((pos, cell));
   }
 
+  #[inline]
+  fn dot_key(&self, player: Player, pos: Pos) -> Hash {
+    self.zobrist.hashes[self.length() * player as usize + pos]
+  }
+
+  #[inline]
+  fn area_key(&self, pos: Pos) -> Hash {
+    self.zobrist.hashes[self.length() * 2 + pos]
+  }
+
+  #[cfg(feature = "areas-hash")]
+  #[inline]
+  fn set_area(&mut self, pos: Pos, node: AreaNode) {
+    self.area_changes.push((pos as u32, self.areas[pos]));
+    self.areas[pos] = node;
+  }
+
+  #[cfg(feature = "areas-hash")]
+  #[inline]
+  fn find_area(&self, mut pos: Pos) -> Pos {
+    while self.areas[pos].parent as Pos != pos {
+      pos = self.areas[pos].parent as Pos;
+    }
+    pos
+  }
+
+  /// Whether a dot of `player` at `pos` is buried: all its orthogonal
+  /// neighbors are owned by `player`, the ones for which `owned` returns true.
+  /// It can't be needed for a chain since its neighbors are connected
+  /// diagonally, so its position doesn't matter.
+  #[cfg(feature = "areas-hash")]
+  #[inline]
+  fn is_buried(&self, pos: Pos, owned: impl Fn(Cell) -> bool) -> bool {
+    self
+      .directions(pos)
+      .into_iter()
+      .all(|neighbor| owned(self.cell(neighbor)))
+  }
+
+  /// Makes a just put dot `pos` of `player` an area joined with the
+  /// orthogonally adjacent areas of `player`.
+  #[cfg(feature = "areas-hash")]
+  fn join_areas(&mut self, pos: Pos, player: Player) {
+    let owned = |cell: Cell| cell.is_owner(player);
+    let mut roots = [0; 4];
+    let mut roots_count = 0;
+    let mut owned_count = 0;
+    let mut node = AreaNode::new(pos, self.area_key(pos));
+    for neighbor in self.directions(pos) {
+      let cell = self.cell(neighbor);
+      if !cell.is_owner(player) {
+        continue;
+      }
+      owned_count += 1;
+      let root = self.find_area(neighbor);
+      if !roots[..roots_count].contains(&root) {
+        roots[roots_count] = root;
+        roots_count += 1;
+      }
+      // it wasn't buried before since `pos` was not owned
+      if cell.is_put() && !cell.is_captured() && self.is_buried(neighbor, owned) {
+        node.territory += 1;
+        node.buried_hash ^= self.dot_key(player, neighbor);
+      }
+    }
+    // `pos` was not owned, so its node isn't read after an undo and needs no
+    // saving
+    if roots_count == 0 {
+      self.areas[pos] = node;
+      return;
+    }
+    if owned_count == 4 {
+      node.territory += 1;
+      node.buried_hash ^= self.dot_key(player, pos);
+    }
+    let roots = &roots[..roots_count];
+    let mut root = roots[0];
+    for &other in &roots[1..] {
+      if self.areas[other].size > self.areas[root].size {
+        root = other;
+      }
+    }
+    for &other in roots {
+      let other_node = self.areas[other];
+      self.hash ^= other_node.hash(player);
+      node.absorb(&other_node);
+      if other != root {
+        self.set_area(
+          other,
+          AreaNode {
+            parent: root as u32,
+            ..other_node
+          },
+        );
+      }
+    }
+    node.parent = root as u32;
+    self.hash ^= node.hash(player);
+    self.set_area(root, node);
+    self.areas[pos] = AreaNode::new(root, 0);
+  }
+
+  /// Turns the cells in `buffer` into one area of `player` with the areas of
+  /// `player` around it. Must be called before the cells are captured, while
+  /// the captured cells and the chain are tagged.
+  ///
+  /// The areas of the opponent inside are captured as a whole: a ring is
+  /// diagonally connected, so it can't cut an orthogonally connected area. So
+  /// their roots are among the captured cells.
+  #[cfg(feature = "areas-hash")]
+  fn capture_areas(&mut self, player: Player) {
+    // newly buried dots
+    self.area_buried.clear();
+    // the aggregates of the new area, its root is set at the end
+    let mut node = AreaNode::new(0, 0);
+    node.size = 0;
+    // the root of the areas of player merged so far, with the size of its tree
+    let mut root = None;
+    let mut root_size = 0;
+    let buried_after = |cell: Cell| cell.is_owner(player) || cell.is_tagged();
+    for i in 0..self.buffer.len() {
+      let pos = self.buffer[i];
+      let cell = self.cell(pos);
+      match cell.get_owner() {
+        Some(owner) if owner == player => {
+          // an uncaptured dot of player, it's checked as a neighbor below
+          continue;
+        }
+        Some(_) if self.areas[pos].parent as Pos == pos => {
+          self.hash ^= self.areas[pos].hash(player.next());
+        }
+        _ => {}
+      }
+      node.size += 1;
+      node.cells_hash ^= self.area_key(pos);
+      if cell.is_put() && cell.get_player() == player {
+        // a dot of player captured by the opponent, it's freed
+        if self.is_buried(pos, buried_after) {
+          node.territory += 1;
+          node.buried_hash ^= self.dot_key(player, pos);
+        }
+      } else {
+        node.territory += 1;
+        node.free += !cell.is_put() as u32;
+      }
+    }
+    // The cells next to the captured ones, and the uncaptured dots of player
+    // among them, are dots of player: the ones of the chain and the bound
+    // ones inside it. Their areas are merged with the captured cells, and
+    // they can become buried when the captured cells, which are tagged,
+    // become owned.
+    for i in 0..self.buffer.len() {
+      for neighbor in self.directions(self.buffer[i]) {
+        if !self.cell(neighbor).is_owner(player) {
+          continue;
+        }
+        let other = self.find_area(neighbor);
+        if root != Some(other) {
+          let other_node = self.areas[other];
+          self.hash ^= other_node.hash(player);
+          node.absorb(&other_node);
+          match root {
+            None => {
+              root = Some(other);
+              root_size = other_node.size;
+            }
+            Some(current) => {
+              let (parent, child) = if other_node.size > root_size {
+                (other, current)
+              } else {
+                (current, other)
+              };
+              let child_node = self.areas[child];
+              self.set_area(
+                child,
+                AreaNode {
+                  parent: parent as u32,
+                  ..child_node
+                },
+              );
+              root = Some(parent);
+              root_size += other_node.size;
+            }
+          }
+        }
+        if self.is_buried(neighbor, buried_after)
+          && !self.is_buried(neighbor, |cell| cell.is_owner(player))
+          && !self.area_buried.contains(&neighbor)
+        {
+          self.area_buried.push(neighbor);
+          node.territory += 1;
+          node.buried_hash ^= self.dot_key(player, neighbor);
+        }
+      }
+    }
+    // the chain is next to the captured cells
+    let root = root.unwrap_or(self.buffer[0]);
+    node.parent = root as u32;
+    self.hash ^= node.hash(player);
+    self.set_area(root, node);
+    // The trees of the captured areas are kept, only their roots are moved.
+    for i in 0..self.buffer.len() {
+      let pos = self.buffer[i];
+      if pos == root {
+        continue;
+      }
+      match self.cell(pos).get_owner() {
+        // a node of a cell that was not owned isn't read after an undo
+        None => self.areas[pos] = AreaNode::new(root, 0),
+        Some(owner) if owner != player && self.areas[pos].parent as Pos == pos => {
+          let pos_node = self.areas[pos];
+          self.set_area(
+            pos,
+            AreaNode {
+              parent: root as u32,
+              ..pos_node
+            },
+          );
+        }
+        _ => {}
+      }
+    }
+  }
+
   #[cfg(feature = "dsu")]
   #[inline]
   fn save_dsu_value(&mut self, pos: Pos) {
@@ -881,6 +1217,19 @@ impl Field {
   #[inline]
   fn save_dsu_size_value(&mut self, pos: Pos) {
     self.changes.last_mut().unwrap().dsu_size_change = Some((pos, self.dsu_size[pos]));
+  }
+
+  /// The value a capture XORs the hash with for a dot of `dot_player` at
+  /// `pos` that it captures or frees.
+  #[inline]
+  fn capture_key(&self, pos: Pos, dot_player: Player) -> Hash {
+    if cfg!(feature = "areas-hash") {
+      // only the uncaptured dots are hashed by their positions, the captured
+      // cells are hashed by their area
+      self.dot_key(dot_player, pos)
+    } else {
+      self.area_key(pos)
+    }
   }
 
   fn capture(&mut self, chain_index: usize, inside_pos: Pos, player: Player) -> bool {
@@ -914,8 +1263,15 @@ impl Field {
       }
     }
     if captured_count > 0 {
+      #[cfg(feature = "areas-hash")]
+      let red_score = self.score(Player::Red);
       *self.captured_count_mut(player) += captured_count;
       *self.captured_count_mut(player.next()) -= freed_count;
+      #[cfg(feature = "areas-hash")]
+      {
+        self.hash ^= score_hash(red_score) ^ score_hash(self.score(Player::Red));
+        self.capture_areas(player);
+      }
       for &pos in self.chains[chain_index].0.iter() {
         self.points[pos].clear_tag();
         self.cell_changes.push((pos, self.cell(pos)));
@@ -929,10 +1285,10 @@ impl Field {
           self.points[pos].capture_empty(player);
         } else if cell.get_player() != player {
           self.points[pos].capture_point();
-          self.hash ^= self.zobrist.hashes[self.length() * 2 + pos];
+          self.hash ^= self.capture_key(pos, cell.get_player());
         } else if cell.is_captured() {
           self.points[pos].clear_captured();
-          self.hash ^= self.zobrist.hashes[self.length() * 2 + pos];
+          self.hash ^= self.capture_key(pos, player);
         }
       }
       true
@@ -1124,6 +1480,8 @@ impl Field {
         non_grounded_black: self.non_grounded_black,
         hash: self.hash,
         cell_changes: self.cell_changes.len(),
+        #[cfg(feature = "areas-hash")]
+        area_changes: self.area_changes.len(),
         #[cfg(feature = "dsu")]
         dsu_changes: self.dsu_changes.len(),
         #[cfg(feature = "dsu")]
@@ -1131,10 +1489,14 @@ impl Field {
       };
       self.changes.push(change);
       self.save_pos_value(pos);
-      self.hash ^= self.zobrist.hashes[self.length() * player as usize + pos];
+      self.hash ^= self.dot_key(player, pos);
       match self.cell(pos).get_empty_base_player() {
         Some(empty_base_player) => {
           self.points[pos].put_point(player);
+          // An empty base has no dots of player, so if it captures `pos` the
+          // area of `pos` is just `pos`.
+          #[cfg(feature = "areas-hash")]
+          self.join_areas(pos, player);
           if empty_base_player == player {
             self.points[pos].clear_empty_base();
 
@@ -1181,6 +1543,8 @@ impl Field {
         }
         None => {
           self.points[pos].put_point(player);
+          #[cfg(feature = "areas-hash")]
+          self.join_areas(pos, player);
           self.find_captures(pos, player);
         }
       }
@@ -1280,6 +1644,13 @@ impl Field {
         self.points[pos] = cell;
       }
       self.cell_changes.truncate(change.cell_changes);
+      #[cfg(feature = "areas-hash")]
+      {
+        for &(pos, node) in self.area_changes[change.area_changes..].iter().rev() {
+          self.areas[pos as Pos] = node;
+        }
+        self.area_changes.truncate(change.area_changes);
+      }
       #[cfg(feature = "dsu")]
       {
         for &(pos, dsu_value) in self.dsu_changes[change.dsu_changes..].iter().rev() {
@@ -1394,6 +1765,77 @@ impl Field {
     self.moves.iter().map(|&pos| (pos, self.cell(pos).get_player()))
   }
 
+  /// The zobrist hash of the position. The zobrist keys have three parts:
+  /// `Kdot[red]`, `Kdot[black]` and `Kcell`.
+  ///
+  /// By default it hashes the dots by their positions and owners, and the
+  /// captured dots by their positions:
+  ///
+  /// ```text
+  /// hash = XOR over all dots d:      Kdot[player(d)][pos(d)]
+  ///      ⊕ XOR over captured dots d: Kcell[pos(d)]
+  /// ```
+  ///
+  /// It tells apart positions that differ only inside captures.
+  ///
+  /// With the `areas-hash` feature it hashes positions that are the same for
+  /// the rest of the game equally: inside captures only the number of empty
+  /// cells matters, not where the dots and the empty cells are or whose the
+  /// dots are. It keeps a union-find over areas, so moves are slower.
+  ///
+  /// - The owner of a cell: a live (uncaptured) dot is owned by its player, a
+  ///   captured dot or a captured empty cell by the player who captured it.
+  ///   Other cells have no owner.
+  /// - An area is a maximal set of orthogonally connected cells with the same
+  ///   owner.
+  /// - A buried dot is a live dot with all 4 orthogonal neighbors owned by its
+  ///   owner. It can't be needed for a chain since its neighbors are connected
+  ///   diagonally. All own dots inside a capture are buried, and so are the
+  ///   inner dots of thick walls.
+  /// - The territory of an area is the number of its captured cells plus the
+  ///   number of its buried dots.
+  ///
+  /// ```text
+  /// hash = score_hash(red_score)
+  ///      ⊕ XOR over live dots d: Kdot[owner(d)][pos(d)]
+  ///      ⊕ XOR over areas A with territory > 0:
+  ///          mix64(cells(A) ⊕ (free(A) + 1)·C1 ⊕ owner(A)·C2) ⊕ buried(A)
+  /// ```
+  ///
+  /// - `cells(A)` is XOR of `Kcell[pos]` over the cells of `A`, it identifies
+  ///   the set of cells.
+  /// - `free(A)` is the number of empty cells of `A`, all of them captured.
+  /// - `buried(A)` is XOR of `Kdot[owner][pos]` over the buried dots of `A`.
+  ///   They are also XORed as live dots, so their positions cancel out.
+  /// - `score_hash` mixes the score of red and is 0 for 0. It's needed since
+  ///   the number of empty cells doesn't tell how many cells of an area are
+  ///   own dots and how many are captured dots.
+  /// - `mix64` is the splitmix64 finalizer. Without it the terms of different
+  ///   areas would be linear in the keys and could cancel each other, with it
+  ///   each area adds a pseudo-random function of its cells, its number of
+  ///   empty cells and its owner.
+  /// - An area with territory 0 is just a group of live dots, its dots already
+  ///   describe it, so it adds nothing. The empty field has hash 0.
+  ///
+  /// So inside an area nothing but the number of empty cells matters: the
+  /// captured dots aren't hashed by positions and the buried own dots cancel.
+  /// What's left is the set of cells of the area, its number of empty cells,
+  /// its owner, and the score of the whole field.
+  ///
+  /// For example, in
+  ///
+  /// ```text
+  /// .a.
+  /// aBa
+  /// .a.
+  /// ```
+  ///
+  /// the 4 red dots are hashed by their positions, the captured black dot
+  /// isn't. The red dots and the captured cell form an area with 5 cells, 0
+  /// empty cells and territory 1, which adds `mix64(cells ⊕ 1·C1 ⊕ red·C2)`,
+  /// and the score of red 1 adds `score_hash(1)`.
+  ///
+  /// It's updated incrementally by a union-find over areas, see `AreaNode`.
   #[inline]
   pub fn hash(&self) -> Hash {
     self.hash
@@ -1494,6 +1936,13 @@ impl Field {
       self.non_grounded_red = 0;
       self.non_grounded_black = 0;
       self.hash = 0;
+      #[cfg(feature = "areas-hash")]
+      {
+        for (pos, node) in self.areas.0.iter_mut().enumerate() {
+          *node = AreaNode::new(pos, 0);
+        }
+        self.area_changes.clear();
+      }
       #[cfg(feature = "dsu")]
       {
         self.dsu_changes.clear();

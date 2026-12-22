@@ -16,6 +16,8 @@ rand_xoshiro.workspace = true
 
 [features]
 dsu = []
+# Hash positions that are the same for the rest of the game equally, slower
+areas-hash = []
 unsafe = []
 serde = [ "dep:serde" ]
 

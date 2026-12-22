@@ -1,6 +1,8 @@
 #![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 
 pub mod any_field;
+#[cfg(all(test, feature = "areas-hash"))]
+mod areas_test;
 pub mod cell;
 pub mod construct_field;
 pub mod extended_field;
