@@ -277,6 +277,22 @@ pub(crate) fn board_size_feature(mask_sum_hw: Tensor<4>) -> Tensor<4> {
   (mask_sum_hw.log() - center) / half_range
 }
 
+/// The mean of every channel of `inputs` over the board, `[batch, channels,
+/// 1, 1]`, from the `[batch, 1, 1, 1]` number of cells on it; the cells off
+/// the board have to be zero. The sum is taken in single precision whatever
+/// the type of the inputs: in half precision, whose largest number is 65504,
+/// a channel averaging 41 over the 1600 cells of a 40x40 board overflows it -
+/// the sums of trained networks reach tens of thousands on big boards late in
+/// the game, past the largest number on some positions, which made inference
+/// return NaNs - and near that size half precision only counts in steps of 32.
+/// The mean itself is as small as the activations, so it goes back to the type
+/// of the inputs.
+pub(crate) fn board_mean(inputs: Tensor<4>, mask_sum_hw: Tensor<4>) -> Tensor<4> {
+  let dtype = inputs.dtype();
+  let sum = inputs.cast(FloatDType::F32).sum_dim(2).sum_dim(3);
+  (sum / mask_sum_hw.cast(FloatDType::F32)).cast(dtype)
+}
+
 /// The features the value head pools from each of its channels.
 const VALUE_POOLED: usize = 2;
 
@@ -349,7 +365,7 @@ impl ConvAndGPool {
   /// [`board_size_feature`], and the maximum.
   fn gpool(inputs: Tensor<4>, mask: Tensor<4>, mask_sum_hw: Tensor<4>) -> Tensor<4> {
     let size = board_size_feature(mask_sum_hw.clone());
-    let layer_mean = inputs.clone().sum_dim(2).sum_dim(3) / mask_sum_hw;
+    let layer_mean = board_mean(inputs.clone(), mask_sum_hw);
     // Activation functions is always greater than -1.0, and map 0 -> 0
     let layer_max = (inputs + (mask - 1.0)).max_dim(2).max_dim(3);
 
@@ -632,7 +648,7 @@ impl ValueHead {
   /// as far from what training showed.
   fn gpool(inputs: Tensor<4>, mask_sum_hw: Tensor<4>) -> Tensor<4> {
     let size = board_size_feature(mask_sum_hw.clone());
-    let layer_mean = inputs.sum_dim(2).sum_dim(3) / mask_sum_hw;
+    let layer_mean = board_mean(inputs, mask_sum_hw);
     Tensor::cat(vec![layer_mean.clone(), layer_mean * size], 1)
   }
 
