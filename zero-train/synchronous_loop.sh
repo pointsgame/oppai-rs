@@ -103,24 +103,28 @@ set -euo pipefail
 	TRAIN_HEIGHT=$(printf '%s\n' $HEIGHTS | sort -n | tail -1)
 
 	# Bound on the norm of the whole gradient, so that a batch that happens to
-	# produce an enormous gradient nudges the weights instead of wrecking them.
-	# The 2500 is the bound for a network whose normalization layers carry no
-	# batch statistics trained with SGD, stated for a loss summed over a batch of
-	# 256 samples; Adam and Muon normalize their steps, so a big gradient does
-	# less harm there, and their bound is looser. It grows with the square root
-	# of the batch size - averaging more samples shrinks the noise it is there to
-	# catch - and dividing by the batch size restates it for the loss trained on
-	# here, which is a mean over the batch rather than a sum.
+	# produce an enormous gradient nudges the weights instead of wrecking them,
+	# stated for a loss summed over a batch of 256 samples. It grows with the
+	# square root of the batch size - averaging more samples shrinks the noise it
+	# is there to catch - and dividing by the batch size restates it for the loss
+	# trained on here, which is a mean over the batch rather than a sum. With
+	# SGD it bounds the step a batch takes, so it has to stay above the gradients
+	# of ordinary batches. Adam and Muon normalize their steps, so clipping a
+	# batch barely changes its step, but a clipped outlier still outweighs the
+	# ordinary batches in their momentum, and with Adam in the size of the
+	# gradients it divides by, by how far it is over theirs: the bound limits
+	# that, and has to stay close to the ordinary gradients. 2500 puts it at
+	# about three and a half times the median gradient of a b10c256 trained with
+	# Muon, clipping one ordinary batch in several hundred past the warmup, where
+	# the four times looser bound it had before let a single outlier batch steer
+	# Muon's steps for tens of batches.
+	GRADIENT_CLIPPING_BOUND=2500
 	if [[ "$OPTIMIZER" == sgd ]]; then
-		GRADIENT_CLIPPING_BOUND=2500
 		: "${LEARNING_RATE:=0.09}"
+	elif [[ "$OPTIMIZER" == adamw ]]; then
+		: "${LEARNING_RATE:=0.0012}"
 	else
-		GRADIENT_CLIPPING_BOUND=11000
-		if [[ "$OPTIMIZER" == adamw ]]; then
-			: "${LEARNING_RATE:=0.0012}"
-		else
-			: "${LEARNING_RATE:=0.0007}"
-		fi
+		: "${LEARNING_RATE:=0.0007}"
 	fi
 	GRADIENT_CLIPPING=$(awk -v c="$GRADIENT_CLIPPING_BOUND" -v b="$BATCHSIZE" 'BEGIN { printf "%.9g", c * sqrt(b / 256) / b }')
 
