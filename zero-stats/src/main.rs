@@ -14,6 +14,7 @@ mod holdout;
 mod horizons;
 mod losses;
 mod net;
+mod norms;
 mod weights;
 
 use anyhow::Result;
@@ -161,6 +162,17 @@ fn cli() -> Command {
             .long("channels")
             .help("Show every input plane, not only their groups")
             .action(ArgAction::SetTrue),
+        ),
+    )
+    .subcommand(
+      Command::new("norms")
+        .about("The root mean square of every parameter tensor of the networks, side by side; no GPU needed")
+        .arg(files("models", "Model files of one architecture"))
+        .arg(
+          Arg::new("filter")
+            .long("filter")
+            .short('f')
+            .help("Only the tensors whose name contains this"),
         ),
     )
     .subcommand(
@@ -418,6 +430,12 @@ fn cli() -> Command {
             .help("Search iterations at every position of --search-at")
             .default_value("1000")
             .value_parser(value_parser!(u32)),
+        )
+        .arg(
+          Arg::new("half")
+            .long("half")
+            .help("Evaluate in half precision, as self-play does")
+            .action(ArgAction::SetTrue),
         ),
     )
 }
@@ -451,6 +469,7 @@ fn main() -> Result<()> {
       *m.get_one::<f64>("gap").unwrap(),
     ),
     Some(("weights", m)) => weights::run(&paths(m, "models"), m.get_flag("channels")),
+    Some(("norms", m)) => norms::run(&paths(m, "models"), m.get_one::<String>("filter").map(String::as_str)),
     Some(("dead", m)) => dead::run(&paths(m, "models"), *m.get_one::<f64>("weak").unwrap()),
     Some(("holdout", m)) => holdout::run(holdout::HoldoutParams {
       device: m.get_one::<String>("device").unwrap().clone(),
@@ -511,6 +530,7 @@ fn main() -> Result<()> {
         .copied()
         .collect(),
       visits: *m.get_one::<u32>("visits").unwrap(),
+      half: m.get_flag("half"),
     }),
     _ => unreachable!(),
   }

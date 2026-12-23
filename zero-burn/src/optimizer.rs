@@ -151,6 +151,21 @@ pub struct OptimizerConfig {
   pub batch_size: usize,
 }
 
+/// How many times the weight decay of the hidden layers' weights Muon's weight
+/// matrices get.
+///
+/// Muon's steps on a matrix are about as large whatever its gradient, and the
+/// normalizations of the trunk only scale and shift its channels without
+/// dividing by their statistics, so nothing but the weight decay holds the
+/// size of the convolutions - and with it the size of the trunk's activations
+/// - in check. At the decay of the other groups, a b10c256 trained on 3.8
+/// million positions had grown its trunk convolutions five times over, while
+/// SGD grew the same layers of a b5c192 less than twice over 27 million, and
+/// the bigger activations had some positions blow every head's loss up by
+/// thousands of times, with gradients up to a million times the usual. Ten
+/// times the decay is the most the original sweep found training as well.
+const MUON_MATRIX_WEIGHT_DECAY_FACTOR: f64 = 10.0;
+
 /// The groups of a model's parameters, which differ in how they are
 /// regularized and updated.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -210,6 +225,7 @@ impl Group {
   /// The weight decay of the group relative to that of the hidden layers.
   fn weight_decay_factor(self, kind: OptimizerKind) -> f64 {
     match self {
+      Self::Hidden if kind == OptimizerKind::Muon => MUON_MATRIX_WEIGHT_DECAY_FACTOR,
       Self::Hidden | Self::Scale | Self::Input | Self::Output => 1.0,
       // Next to nothing: a hundredth with SGD, and with Adam and Muon a
       // decay of 1e-8 at the default weight decay.
@@ -519,7 +535,9 @@ impl<O: Optimizer + StateName + 'static> Optimizer for Tuned<O> {
 
 #[cfg(all(test, feature = "flex"))]
 mod tests {
-  use super::{Group, Lookahead, MatrixMuon, OptimizerConfig, OptimizerKind, StepClock, Tuned};
+  use super::{
+    Group, Lookahead, MUON_MATRIX_WEIGHT_DECAY_FACTOR, MatrixMuon, OptimizerConfig, OptimizerKind, StepClock, Tuned,
+  };
   use crate::model::{Model, ModelConfig};
   use burn::{
     module::{Module, ModuleVisitor, Param, ParamId},
@@ -618,6 +636,27 @@ mod tests {
         "{path}"
       );
     }
+  }
+
+  // Only Muon's weight matrices get the stronger decay: under the other rules
+  // the trunk's weights decay as the rest of the weights do, and under Muon
+  // the parameters Adam steps keep the plain decay.
+  #[test]
+  fn only_muon_matrices_decay_harder() {
+    for group in Group::ALL {
+      for kind in [OptimizerKind::Sgd, OptimizerKind::AdamW, OptimizerKind::Muon] {
+        let harder = group.weight_decay_factor(kind) > 1.0;
+        assert_eq!(
+          harder,
+          kind == OptimizerKind::Muon && group.is_matrix(),
+          "{group:?} {kind:?}"
+        );
+      }
+    }
+    assert_eq!(
+      Group::Hidden.weight_decay_factor(OptimizerKind::Muon),
+      MUON_MATRIX_WEIGHT_DECAY_FACTOR * Group::Input.weight_decay_factor(OptimizerKind::Muon)
+    );
   }
 
   // A convolution's filters are orthogonalized as one matrix per output

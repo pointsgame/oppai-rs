@@ -6,6 +6,7 @@
 
 use crate::common::read_games;
 use anyhow::{Result, anyhow};
+use burn::tensor::{DeviceConfig, FloatDType};
 use ndarray::{Array1, Array2, Array4, s};
 use oppai_field::{
   field::{Field, Pos},
@@ -29,6 +30,8 @@ pub struct AnalyzeParams {
   pub from: usize,
   pub search_at: Vec<usize>,
   pub visits: u32,
+  /// Whether to evaluate in half precision, as self-play does.
+  pub half: bool,
 }
 
 /// The SGF coordinate of a cell: `a`-`z` then `A`-`Z`.
@@ -63,7 +66,12 @@ fn captures_by(field: &mut Field, pos: Pos, player: Player) -> i32 {
 }
 
 pub fn run(params: AnalyzeParams) -> Result<()> {
-  let device = oppai_zero_burn::device::parse_device(&params.device)?;
+  let mut device = oppai_zero_burn::device::parse_device(&params.device)?;
+  if params.half {
+    device
+      .configure(DeviceConfig::default().float_dtype(FloatDType::F16))
+      .map_err(|e| anyhow!("configuring the device: {e:?}"))?;
+  }
   let config = ModelConfig::from_file(&params.config)?;
   let model = BurnModel::load(&device, &config, &params.model).map_err(|e| anyhow!("loading model: {e:?}"))?;
   let predictor = Predictor { model, device };

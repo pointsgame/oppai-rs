@@ -327,8 +327,8 @@ fn optimizer_config_args() -> [Arg; 4] {
       .help(
         "Weight decay of the weights of the hidden layers, the input layer and the heads; the biases and offsets \
          get nearly none. With sgd it is an \
-         L2 penalty, with adamw and muon the weights shrink by learning rate * weight decay every step \
-         [default: 0.000000004 for sgd, 0.005 * sqrt(batch size / 256) for adamw and muon]",
+         L2 penalty, with adamw and muon the weights shrink by learning rate * weight decay every step; muon's \
+         weight matrices, the hidden layers' weights, get ten times of it [default: 0.000000004 for sgd, 0.005 * sqrt(batch size / 256) for adamw and muon]",
       )
       .num_args(1)
       .value_parser(value_parser!(f64)),
