@@ -1991,6 +1991,17 @@ impl OppaiTrainableModel<f32> for Learner {
     // well is only visible from how often it engages: it is there to catch the
     // occasional outlier batch, so it should stay clear of the ordinary ones.
     let grad_norm = gradient_norm(&self.predictor.model, &grads, &self.predictor.device);
+    // A batch whose loss overflowed has a gradient no bound can scale back:
+    // NaN fails the comparison with the bound and would go into the step
+    // unclipped, and infinity would scale every gradient to NaN. Either one
+    // step would turn the weights and the optimizer's moments into NaN for
+    // good, so the batch is skipped as though it never came. The optimizer's
+    // clock doesn't advance, which the snapshots of the averaged weights
+    // count on.
+    if !grad_norm.is_finite() {
+      log::warn!("Gradient norm: {}, skipping the batch", grad_norm);
+      return Ok(self);
+    }
     let max_norm = self
       .gradient_clipping
       .and_then(<f32 as num_traits::NumCast>::from)
@@ -2843,6 +2854,75 @@ mod tests {
     }
     let total = |losses: &[(&str, f32)]| losses.iter().map(|&(_, loss)| loss).sum::<f32>();
     assert!(total(&losses(&learner)) < total(&before));
+  }
+
+  // A batch whose gradient isn't finite leaves the model and the optimizer as
+  // they were, rather than writing NaN into both: the weights predict as
+  // before, the step clock stands still, and a finite batch after it trains
+  // as usual.
+  #[test]
+  #[cfg(feature = "flex")]
+  fn a_non_finite_gradient_skips_the_step() {
+    let device = Device::flex().autodiff();
+    let model = Model::new(&device, &ModelConfig::default());
+    let predictor = Predictor { model, device };
+    let (optimizer, clock) = OptimizerConfig::new(OptimizerKind::Muon, 1).init_with_clock();
+    let mut learner = Learner {
+      predictor,
+      optimizer,
+      gradient_clipping: Some(1.0),
+      compute_dtype: None,
+    };
+
+    let mut q_values = Array4::from_elem((1, 3, 4, 8), 0.0);
+    q_values[(0, 0, 1, 2)] = 0.5;
+    q_values[(0, 2, 1, 2)] = 4.0;
+    let mut scores = Array2::from_elem((1, SCORE_ONE_HOT_SIZE), 0.0);
+    scores[(0, SCORE_ONE_HOT_SIZE / 2)] = 1.0;
+    let batch = |input: f32| {
+      (
+        Array4::from_elem((1, CHANNELS, 4, 8), input),
+        array![[0.2, 1.0, 0.0, 0.3, 0.1]],
+        Array3::from_elem((1, 4, 8), 1.0 / 32.0),
+        Array3::from_elem((1, 4, 8), 1.0 / 32.0),
+        array![[1.0, 0.0]],
+        Array3::from_elem((1, TD_VALUES, 2), 0.5),
+        Array2::from_elem((1, TD_VALUES), 3.0),
+        scores.clone(),
+        Array4::from_elem((1, 2, 4, 8), 0.0),
+        Array4::from_elem((1, 2, 4, 8), 0.0),
+        Array4::from_elem((1, FUTURE_POSITIONS, 4, 8), -1.0),
+        array![0.7],
+        q_values.clone(),
+        array![1.0],
+      )
+    };
+    let train = |learner: Learner, input: f32| {
+      let b = batch(input);
+      learner
+        .train(
+          b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12, b.13, 0.01,
+        )
+        .unwrap()
+    };
+    let predict = |learner: &Learner| {
+      let inputs = Array4::from_elem((1, CHANNELS, 4, 8), 1.0);
+      let global = array![[0.2, 1.0, 0.0, 0.3, 0.1]];
+      futures::executor::block_on(learner.predict(inputs, global, array![0.0])).unwrap()
+    };
+
+    let before = predict(&learner);
+    learner = train(learner, f32::NAN);
+    assert_eq!(clock.steps(), 0);
+    let after = predict(&learner);
+    assert_eq!(before, after);
+    assert!(after.0.iter().chain(after.1.iter()).all(|v| v.is_finite()));
+
+    learner = train(learner, 1.0);
+    assert_eq!(clock.steps(), 1);
+    let trained = predict(&learner);
+    assert!(trained.0.iter().chain(trained.1.iter()).all(|v| v.is_finite()));
+    assert_ne!(before, trained);
   }
 
   // A side position has no game played out from it, so the targets of the
