@@ -1,5 +1,5 @@
 use crate::opening::{
-  Distance, SHORTEST_OPENING_MOVES, cross, opening, quadruple_cross, quadruple_cross_fits, triple_cross,
+  Distance, SHORTEST_OPENING_MOVES, centered, cross, opening, quadruple_cross, quadruple_cross_fits, triple_cross,
   try_quadruple_cross, two_dots,
 };
 use rand::SeedableRng;
@@ -345,16 +345,17 @@ fn cross_range() {
   assert_eq!(cells.iter().map(|&(_, y)| y).max(), Some(21));
 }
 
-/// No opening is shorter than [`SHORTEST_OPENING_MOVES`], and the cross that
-/// every field can be dealt is exactly that long.
+/// No opening is shorter than [`SHORTEST_OPENING_MOVES`], and the two dots
+/// that every field can be dealt are exactly that long.
 #[test]
 fn shortest_opening() {
   let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
-  assert_eq!(cross(20, 20, &mut rng).len(), SHORTEST_OPENING_MOVES);
+  assert_eq!(two_dots(20, 20, &mut rng).len(), SHORTEST_OPENING_MOVES);
   for width in [2, 5, 12, 20, 30, 40] {
     for height in [2, 5, 12, 20, 30, 40] {
       for _ in 0..50 {
-        assert!(opening(width, height, &mut rng).len() >= SHORTEST_OPENING_MOVES);
+        let moves = opening(width, height, &mut rng);
+        assert!(moves.len() >= SHORTEST_OPENING_MOVES, "{width}x{height}: {moves:?}");
       }
     }
   }
@@ -376,5 +377,31 @@ fn two_dots_area() {
       occupied(width, height, cross),
       "{width}x{height}"
     );
+  }
+}
+
+/// `centered` gives the triangular weights from its documentation: the ends
+/// weigh 1 and every step towards the middle adds 1.
+#[test]
+fn centered_weights() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+  for n in 1..=16u32 {
+    let start = 3;
+    let weights = (0..n).map(|i| (i + 1).min(n - i)).collect::<Vec<_>>();
+    let total = weights.iter().sum::<u32>();
+    let draws = 200_000;
+    let mut counts = vec![0u32; n as usize];
+    for _ in 0..draws {
+      let value = centered(start..=start + n - 1, &mut rng);
+      assert!((start..start + n).contains(&value), "n = {n}: {value}");
+      counts[(value - start) as usize] += 1;
+    }
+    for (i, (&count, &weight)) in counts.iter().zip(&weights).enumerate() {
+      let expected = draws as f64 * weight as f64 / total as f64;
+      assert!(
+        (count as f64 - expected).abs() < 5.0 * expected.sqrt() + 1.0,
+        "n = {n}, value {i}: {count} draws, {expected} expected"
+      );
+    }
   }
 }

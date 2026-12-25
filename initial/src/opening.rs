@@ -7,15 +7,33 @@ use std::ops::RangeInclusive;
 /// the given size.
 ///
 /// The pattern is kept around the center of the field: the offset deviates from
-/// it by at most a sixth of the field size. The deviation is symmetrical, so
-/// there is no skew towards either side regardless of the parity of the sizes -
-/// when the free space can't be split evenly the two offsets closest to the
-/// center are both allowed instead of preferring one of them.
+/// it by at most a sixth of the field size, see [`offsets`], and is drawn from
+/// them leaning to the center, see [`centered`].
 fn offset<R: Rng>(field_size: u32, size: u32, rng: &mut R) -> u32 {
-  rng.random_range(offsets(field_size, size))
+  centered(offsets(field_size, size), rng)
 }
 
-/// All the offsets [`offset`] can pick.
+/// Picks a value from the range with a triangular distribution: the weight of a
+/// value falls linearly with its distance from the middle of the range, and the
+/// values at its ends weigh 1. For 14 values the weights are 1, 2, ..., 7, 7,
+/// ..., 2, 1, so the middle is 7 times as likely as the ends.
+///
+/// The weights are symmetrical, so there is no skew towards either end: when
+/// the range has no single middle value the two values closest to it weigh the
+/// same.
+pub(crate) fn centered<R: Rng>(range: RangeInclusive<u32>, rng: &mut R) -> u32 {
+  let n = range.end() - range.start() + 1;
+  // The sum of two uniform values has a triangular distribution. Ranges of
+  // `n / 2 + 1` and `(n - 1) / 2 + 1` values give `n` sums, with one top weight
+  // for odd `n` and two equal top weights for even `n`.
+  range.start() + rng.random_range(0..=(n - 1) / 2) + rng.random_range(0..=n / 2)
+}
+
+/// The offsets [`offset`] can pick: they deviate from the center by at most a
+/// sixth of the field size. The deviation is symmetrical, so there is no skew
+/// towards either side regardless of the parity of the sizes - when the free
+/// space can't be split evenly the two offsets closest to the center are both
+/// allowed instead of preferring one of them.
 fn offsets(field_size: u32, size: u32) -> RangeInclusive<u32> {
   let free = field_size.saturating_sub(size);
   let deviation = field_size / 6;
@@ -31,27 +49,29 @@ fn offsets(field_size: u32, size: u32) -> RangeInclusive<u32> {
 /// the field.
 ///
 /// Coordinates are counted from 0, so a point has `0 <= x < width` and
-/// `0 <= y < height`. All placements satisfying the rules below are equally
-/// likely:
+/// `0 <= y < height`. The dots are placed by the rules below:
 ///
 /// 1. Area. Each dot lies within the cells a [`cross`] can cover, so on 39x32
 ///    in columns 12 to 26 and rows 10 to 21. The area is at least 2x2, so the
 ///    dots always fit.
-/// 2. Placement. The dots are placed independently of each other, apart from
-///    not sharing a cell.
+/// 2. Placement. Each coordinate of a dot is drawn independently from the
+///    area's columns or rows leaning to the center, see [`centered`]. The dots
+///    are placed independently of each other, apart from not sharing a cell,
+///    so they are also more often close to each other.
 ///
-/// The area turns into itself when the field is mirrored and the dots are drawn
-/// the same way, so swapping the colors maps every placement to an equally
-/// likely one and neither player is favored apart from the right to move.
+/// The distribution turns into itself when the field is mirrored and the dots
+/// are drawn the same way, so swapping the colors maps every placement to an
+/// equally likely one and neither player is favored apart from the right to
+/// move.
 pub fn two_dots<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
   let xs = offsets(width, 2);
   let ys = offsets(height, 2);
   let xs = *xs.start()..=*xs.end() + 1;
   let ys = *ys.start()..=*ys.end() + 1;
 
-  let x_point = (rng.random_range(xs.clone()), rng.random_range(ys.clone()));
+  let x_point = (centered(xs.clone(), rng), centered(ys.clone(), rng));
   loop {
-    let o_point = (rng.random_range(xs.clone()), rng.random_range(ys.clone()));
+    let o_point = (centered(xs.clone(), rng), centered(ys.clone(), rng));
     if o_point != x_point {
       return vec![x_point, o_point];
     }
@@ -62,8 +82,7 @@ pub fn two_dots<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)>
 /// diagonals.
 ///
 /// Coordinates are counted from 0, so a point has `0 <= x < width` and
-/// `0 <= y < height`. All placements satisfying the rules below are equally
-/// likely:
+/// `0 <= y < height`. The cross is placed by the rules below:
 ///
 /// 1. Direction. The cross takes one of its two directions with equal
 ///    probability.
@@ -71,7 +90,8 @@ pub fn two_dots<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)>
 ///    as described in [`offset`]: its center deviates from the field center by
 ///    at most `width / 6` lines horizontally and `height / 6` lines vertically,
 ///    with division rounded down, plus half a line on the sides where it can't
-///    be centered exactly.
+///    be centered exactly. Positions closer to the center are more likely, see
+///    [`centered`].
 ///
 /// On 39x32 that puts the cross's points in columns 12 to 26 and rows 10 to 21.
 ///
@@ -119,8 +139,7 @@ pub fn cross<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
 /// ```
 ///
 /// Coordinates are counted from 0, so a point has `0 <= x < width` and
-/// `0 <= y < height`. All placements satisfying the rules below are equally
-/// likely:
+/// `0 <= y < height`. The pattern is placed by the rules below:
 ///
 /// 1. Orientation. The pattern takes one of its four distinct orientations
 ///    with equal probability: the one above, its vertical mirror, and both of
@@ -130,7 +149,7 @@ pub fn cross<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
 /// 2. Placement. The same as for [`cross`], applied to the pattern's bounding
 ///    box: its center deviates from the field center by at most `width / 6`
 ///    lines horizontally and `height / 6` lines vertically, plus half a line on
-///    the sides where it can't be centered exactly.
+///    the sides where it can't be centered exactly, leaning to the center.
 ///
 /// The pattern turns into itself when it's mirrored across its short axis and
 /// the colors are swapped, so neither player is favored apart from the right to
@@ -413,10 +432,9 @@ pub fn quadruple_cross<R: Rng>(width: u32, height: u32, distance: Distance, rng:
   }
 }
 
-/// The fewest moves an opening drawn by [`opening`] can have: the cross's,
-/// which fits every field. The shorter two dots opening isn't drawn while its
-/// weight is 0.
-pub const SHORTEST_OPENING_MOVES: usize = 4;
+/// The fewest moves an opening drawn by [`opening`] can have: the two dots',
+/// which fit every field.
+pub const SHORTEST_OPENING_MOVES: usize = 2;
 
 /// Picks a random opening for a field of the given size. Moves alternate
 /// between the players starting with the first one, and every opening has an
@@ -425,7 +443,6 @@ pub const SHORTEST_OPENING_MOVES: usize = 4;
 /// The opening is picked with the weights below among the ones that fit the
 /// field, see [`InitialPosition::fits`].
 pub fn opening<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
-  // Giving `TwoDots` a weight needs `SHORTEST_OPENING_MOVES` lowered to 2.
   const WEIGHTS: [(InitialPosition, u32); 5] = [
     (InitialPosition::TwoDots, 1),
     (InitialPosition::Cross, 8),
