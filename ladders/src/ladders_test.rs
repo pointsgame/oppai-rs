@@ -614,3 +614,140 @@ fn ladders_reuse() {
     HashSet::from([ladder.to_pos(3, 3)])
   );
 }
+
+fn chase_moves(field: &mut Field, player: Player) -> HashSet<(Pos, Vec<Pos>)> {
+  let mut empty_board = vec![0; field.length()];
+  let trajectories: Vec<Trajectory<2>> = build_trajectories(field, player, 2, &mut empty_board, &|| false);
+  let enemy_trajectories: Vec<Trajectory<2>> = build_trajectories(field, player.next(), 2, &mut empty_board, &|| false);
+  let mut moves = HashSet::new();
+  Search::new(field.length()).chases(
+    field,
+    player,
+    &trajectories,
+    &enemy_trajectories,
+    &|| false,
+    |pos, chased| {
+      moves.insert((pos, chased.to_vec()));
+    },
+  );
+  moves
+}
+
+// Red's first move of the ladder of `ladders_capture_2` is already played:
+// Black escaping at 3:4 is still caught.
+#[test]
+fn chases_under_way() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(
+    &mut rng,
+    "
+    .........
+    ......a..
+    .........
+    .........
+    ..a......
+    .aAAa....
+    ..aa.....
+    .........
+    ",
+  );
+
+  let moves_count = field.moves_count();
+  let hash = field.hash();
+  let chases = chase_moves(&mut field, Player::Red);
+  assert_eq!(field.moves_count(), moves_count);
+  assert_eq!(field.hash(), hash);
+  let mut chased = vec![field.to_pos(2, 5), field.to_pos(3, 5)];
+  chased.sort_unstable();
+  assert_eq!(chases, HashSet::from([(field.to_pos(3, 4), chased)]));
+  assert_eq!(chase_moves(&mut field, Player::Black), HashSet::new());
+}
+
+// The same as `chases_under_way` with one more move played on both sides.
+#[test]
+fn chases_under_way_later() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(
+    &mut rng,
+    "
+    .........
+    ......a..
+    .........
+    ...a.....
+    ..aA.....
+    .aAAa....
+    ..aa.....
+    .........
+    ",
+  );
+
+  let chases = chase_moves(&mut field, Player::Red);
+  assert_eq!(
+    chases.iter().map(|&(pos, _)| pos).collect::<HashSet<_>>(),
+    HashSet::from([field.to_pos(4, 4)])
+  );
+}
+
+// Without the red dot at 6:1 the escape runs out of the chase, as in
+// `ladders_escape`.
+#[test]
+fn chases_escape() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(
+    &mut rng,
+    "
+    .........
+    .........
+    .........
+    .........
+    ..a......
+    .aAAa....
+    ..aa.....
+    .........
+    ",
+  );
+
+  assert_eq!(chase_moves(&mut field, Player::Red), HashSet::new());
+}
+
+// Black can capture the red dot at 1:5 of the ring right away, at 1:4, which
+// is an escape too. Without the black dot at 1:6 there is no such capture.
+#[test]
+fn chases_counter_capture() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let mut field = construct_field(
+    &mut rng,
+    "
+    .........
+    ......a..
+    .........
+    .........
+    ..a......
+    AaAAa....
+    .Aaa.....
+    .........
+    ",
+  );
+  assert_eq!(chase_moves(&mut field, Player::Red), HashSet::new());
+
+  let mut field = construct_field(
+    &mut rng,
+    "
+    .........
+    ......a..
+    .........
+    .........
+    ..a......
+    AaAAa....
+    ..aa.....
+    .........
+    ",
+  );
+  assert_eq!(
+    chase_moves(&mut field, Player::Red)
+      .iter()
+      .map(|&(pos, _)| pos)
+      .collect::<HashSet<_>>(),
+    HashSet::from([field.to_pos(3, 4)])
+  );
+}

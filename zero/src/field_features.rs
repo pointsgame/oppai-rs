@@ -81,11 +81,11 @@ fn push_plane<N: Zero, F: Fn(Pos) -> N + Copy>(
 /// 5. and 6. their empty bases;
 /// 7. the grounded cells;
 /// 8. to 12. the last [`HISTORY_CHANNELS`] moves, the latest first;
-/// 13. to 24. the tactical planes of `tactics`, see [`Tactics`], which has to
+/// 13. to 28. the tactical planes of `tactics`, see [`Tactics`], which has to
 ///     be built for this field and `player`: the cells where either player
 ///     captures within a move or two, then the cells those captures take,
 ///     then the moves starting either player's ladders and the dots they
-///     capture.
+///     capture, then the same for the ladders already under way.
 ///
 /// `history` is the number of history planes to fill; the remaining ones are
 /// left empty. Inference uses the full `HISTORY_CHANNELS` while training

@@ -21,8 +21,9 @@ use oppai_ladders::ladders::Search;
 pub const CAPTURE_CHANNELS: usize = 4;
 
 /// The number of planes marking ladders, the last of the planes [`Tactics`]
-/// provides: the moves starting them, then the dots they capture.
-pub const LADDER_CHANNELS: usize = 4;
+/// provides: the moves starting them, then the dots they capture, then the
+/// same for the ladders already under way.
+pub const LADDER_CHANNELS: usize = 8;
 
 /// The number of input planes [`Tactics`] provides, see [`Tactics::plane`]:
 /// the cells where a player captures, then the cells those captures take, then
@@ -52,7 +53,19 @@ const MAX_LENGTH: u32 = 2;
 ///     dots it chases, while the ring that takes them closes wherever the
 ///     ladder ends;
 /// 11. the same for the ladders of plane 9, so the dots of the player to move
-///     a ladder catches.
+///     a ladder catches;
+/// 12. the player to move captures with a dot here, and the opponent occupying
+///     the cell instead is still caught by a ladder, see [`Search::chases`]:
+///     the ladder is already under way;
+/// 13. the same for the opponent, so the escapes of the player to move that
+///     fail;
+/// 14. the enemy's dots a ladder of plane 12 is guaranteed to capture, the
+///     ones the dot captures;
+/// 15. the same for the ladders of plane 13, so the dots of the player to move
+///     that are lost to a ladder already under way.
+///
+/// A ladder under way doesn't show in planes 8 to 11: the dots it chases are
+/// captured with a single dot, not with the pair a ladder starts with.
 ///
 /// The sets of cells are the trajectories of length 1 and 2 of
 /// [`build_trajectories`]: the cells where a player's dots capture, every one
@@ -90,20 +103,21 @@ impl Tactics {
     }
     let mut search = Search::new(field.length());
     for (i, player) in [player, player.next()].into_iter().enumerate() {
-      let start = 1 << (2 * CAPTURE_CHANNELS + i);
-      let captured = 1 << (2 * CAPTURE_CHANNELS + 2 + i);
       search.ladders(
         field,
         player,
         &trajectories[i],
         &trajectories[1 - i],
         &|| false,
-        |pos, chased| {
-          planes[pos] |= start;
-          for &pos in chased {
-            planes[pos] |= captured;
-          }
-        },
+        |pos, chased| mark_ladder(&mut planes, 2 * CAPTURE_CHANNELS + i, pos, chased),
+      );
+      search.chases(
+        field,
+        player,
+        &trajectories[i],
+        &trajectories[1 - i],
+        &|| false,
+        |pos, chased| mark_ladder(&mut planes, 2 * CAPTURE_CHANNELS + 4 + i, pos, chased),
       );
     }
     Tactics { planes }
@@ -114,6 +128,15 @@ impl Tactics {
   #[inline]
   pub fn plane(&self, plane: usize, pos: Pos) -> bool {
     self.planes[pos] & (1 << plane) != 0
+  }
+}
+
+/// Marks the move `pos` of a ladder in the plane `plane` and the dots
+/// `chased` it captures in the plane two after it.
+fn mark_ladder(planes: &mut [u16], plane: usize, pos: Pos, chased: &[Pos]) {
+  planes[pos] |= 1 << plane;
+  for &pos in chased {
+    planes[pos] |= 1 << (plane + 2);
   }
 }
 

@@ -14,6 +14,11 @@
 //! move. So the solver can miss some ladders, but never accepts one the
 //! defender can escape.
 //!
+//! A ladder can also be already under way: the attacker threatens to capture
+//! with a single dot, and the defender occupying that cell is chased by a
+//! ladder anyway. `Search::chases` finds those: the same search, started with
+//! the defender's escape instead of the attacker's first move.
+//!
 //! A ladder chases the dots of the defender, `inner`, that the trajectory it
 //! starts with captures only with both of its dots, and wins only by
 //! capturing all of them. Every trajectory and threat of the attacker has to
@@ -86,6 +91,24 @@ fn chased_dots(field: &mut Field, player: Player, pos1: Pos, pos2: Pos) -> Chase
     .map(|&(pos, _)| pos)
     .collect();
   field.undo();
+  field.undo();
+  inner.sort_unstable();
+  inner
+}
+
+/// The live dots of the enemy of `player` that its dot at `pos` captures,
+/// sorted.
+fn captured_dots(field: &mut Field, player: Player, pos: Pos) -> Chased {
+  let enemy = player.next();
+  if !field.put_point(pos, player) {
+    return Chased::new();
+  }
+  let mut inner: Chased = field
+    .last_changes()
+    .iter()
+    .filter(|&&(pos, cell)| cell.is_live_players_point(enemy) && field.cell(pos).is_captured())
+    .map(|&(pos, _)| pos)
+    .collect();
   field.undo();
   inner.sort_unstable();
   inner
@@ -166,20 +189,7 @@ impl Search {
     should_stop: &SS,
     mut on_ladder: F,
   ) {
-    debug_assert_eq!(self.buffers.empty_board.len(), field.length());
-    self.buffers.counters.clear();
-    self.buffers.counters.extend(enemy_trajectories.iter().filter_map(
-      |trajectory| match *trajectory.points.as_slice() {
-        [pos] => Some(pos),
-        _ => None,
-      },
-    ));
-    let mut chase = Chase {
-      player,
-      inner: Chased::new(),
-      start: field.moves_count(),
-      buffers: &mut self.buffers,
-    };
+    let mut chase = Chase::new(&mut self.buffers, field, player, enemy_trajectories, false);
     // a point is evaluated once per set of chased dots even if it belongs to
     // several trajectories
     self.tried.clear();
@@ -203,9 +213,46 @@ impl Search {
       }
     }
   }
+
+  /// Calls `on_chase` for every ladder of `player` already under way: a cell
+  /// where `player` captures with a single dot such that the enemy occupying
+  /// it is still chased down by a ladder, with that cell and the dots of the
+  /// enemy the ladder is guaranteed to capture, the ones the single dot
+  /// captures. The ladder is searched for from every group of `player` next to
+  /// the cell. `trajectories`, `enemy_trajectories` and `should_stop` are as
+  /// in `ladders`.
+  pub fn chases<SS: Fn() -> bool, F: FnMut(Pos, &[Pos])>(
+    &mut self,
+    field: &mut Field,
+    player: Player,
+    trajectories: &[Trajectory<2>],
+    enemy_trajectories: &[Trajectory<2>],
+    should_stop: &SS,
+    mut on_chase: F,
+  ) {
+    self.tried.clear();
+    let mut chase = Chase::new(&mut self.buffers, field, player, enemy_trajectories, true);
+
+    for trajectory in trajectories {
+      if should_stop() {
+        break;
+      }
+
+      let [pos] = *trajectory.points.as_slice() else {
+        continue;
+      };
+      chase.inner = captured_dots(field, player, pos);
+      if !chase.inner.is_empty()
+        && self.tried.insert((pos, chase.inner.clone()))
+        && chase.escape_fails(field, pos, should_stop)
+      {
+        on_chase(pos, &chase.inner);
+      }
+    }
+  }
 }
 
-/// The state of one call of `Search::ladders`.
+/// The state of one call of `Search::ladders` or `Search::chases`.
 struct Chase<'a> {
   /// The attacker.
   player: Player,
@@ -213,6 +260,10 @@ struct Chase<'a> {
   inner: Chased,
   /// The number of moves before the current ladder.
   start: usize,
+  /// Whether the ladder is already under way, so that its moves start with
+  /// the defender's escape rather than with the attacker's threat, see
+  /// `Search::chases`.
+  escape: bool,
   buffers: &'a mut Buffers,
 }
 
@@ -228,7 +279,35 @@ enum Outcome {
   Refuted(usize),
 }
 
-impl Chase<'_> {
+impl<'a> Chase<'a> {
+  /// The state of a call of `Search::ladders` or, with `escape`, of
+  /// `Search::chases` for the attacker `player`.
+  fn new(
+    buffers: &'a mut Buffers,
+    field: &Field,
+    player: Player,
+    enemy_trajectories: &[Trajectory<2>],
+    escape: bool,
+  ) -> Self {
+    debug_assert_eq!(buffers.empty_board.len(), field.length());
+    buffers.counters.clear();
+    buffers.counters.extend(
+      enemy_trajectories
+        .iter()
+        .filter_map(|trajectory| match *trajectory.points.as_slice() {
+          [pos] => Some(pos),
+          _ => None,
+        }),
+    );
+    Chase {
+      player,
+      inner: Chased::new(),
+      start: field.moves_count(),
+      escape,
+      buffers,
+    }
+  }
+
   fn clear_marks(&mut self, len: usize) {
     for &pos in &self.buffers.marks[len..] {
       self.buffers.empty_board[pos] = 0;
@@ -270,6 +349,42 @@ impl Chase<'_> {
     self.clear_marks(0);
     field.undo();
     outcome == Outcome::Win
+  }
+
+  /// Whether the defender occupying `pos`, where the attacker captures
+  /// `inner` with a single dot, is chased down by a ladder of one of the
+  /// attacker's groups next to `pos`.
+  fn escape_fails<SS: Fn() -> bool>(&mut self, field: &mut Field, pos: Pos, should_stop: &SS) -> bool {
+    if !field.put_point(pos, self.player.next()) {
+      return false;
+    }
+    // one dot of every group next to the escape, found by marking the groups
+    let mut groups = SmallVec::<[Pos; 4]>::new();
+    for next in field.directions_diag(pos) {
+      if self.buffers.empty_board[next] == 0 && field.cell(next).is_live_players_point(self.player) {
+        groups.push(next);
+        mark_group(
+          field,
+          next,
+          self.player,
+          &mut self.buffers.empty_board,
+          &mut self.buffers.marks,
+        );
+      }
+    }
+    self.clear_marks(0);
+    let mut fails = false;
+    for last in groups {
+      if should_stop() {
+        break;
+      }
+      if self.attack(field, last, should_stop) == Outcome::Win {
+        fails = true;
+        break;
+      }
+    }
+    field.undo();
+    fails
   }
 
   /// The attacker's turn after its move `last` and the defender's reply.
@@ -351,7 +466,8 @@ impl Chase<'_> {
   /// Wins if the defender had no capture breaking the attacker's threat at any
   /// of its turns of the ladder played so far. Such a capture is an escape, so
   /// a ladder answering it isn't searched for, and the earliest turn it's
-  /// found at is the refuted one.
+  /// found at is the refuted one. A ladder already under way starts with the
+  /// defender's turn of its escape.
   ///
   /// The ladder is taken back turn by turn and then played again. While no
   /// move captures, the groups only lose points on the way back, so a cell
@@ -369,23 +485,30 @@ impl Chase<'_> {
     let enemy = self.player.next();
     self.buffers.line.clear();
     self.buffers.line.extend_from_slice(&field.moves[self.start..]);
+    // the moves of the attacker are the ones at the indices of this parity
+    let attacker = self.escape as usize;
+    let len = self.buffers.line.len();
     // the last move of the attacker has no reply if it captures `inner`
-    if self.buffers.line.len() % 2 == 1 {
+    let replies_end = if len % 2 != attacker {
       field.undo();
-    }
+      len - 1
+    } else {
+      len
+    };
     // a move that captures changes the groups, so the cells found after it
     // don't fit the turns before it and are collected anew
     let mut collect = true;
     let mut refuted = None;
-    for i in (0..self.buffers.line.len() - 1).step_by(2).rev() {
-      let other = self.buffers.line[i + 1];
+    // the defender's replies, the latest first
+    for k in (1 - attacker..replies_end).step_by(2).rev() {
+      let other = self.buffers.line[k];
       collect |= field.get_delta_score(enemy) != 0;
       field.undo();
       if collect {
         collect = false;
         self.buffers.captures.clear();
         self.buffers.fresh.extend_from_slice(&self.buffers.counters);
-        self.buffers.fresh.extend_from_slice(&self.buffers.line[i + 2..]);
+        self.buffers.fresh.extend_from_slice(&self.buffers.line[k + 1..]);
         // so that the walks don't add these cells again; the taken back moves
         // of the attacker are still marked, and the occupied cells aren't
         // marked to let the walks start from the defender's moves
@@ -396,8 +519,8 @@ impl Chase<'_> {
           }
         }
         let len = self.buffers.fresh.len();
-        for (j, &pos) in self.buffers.line[..=i].iter().enumerate() {
-          let starts: &[Pos] = if j % 2 == 0 {
+        for (j, &pos) in self.buffers.line[..k].iter().enumerate() {
+          let starts: &[Pos] = if j % 2 == attacker {
             &field.directions_diag(pos)
           } else {
             &[pos]
@@ -432,7 +555,7 @@ impl Chase<'_> {
         }
       } else {
         // the cells of the turn that was just taken back
-        self.buffers.fresh.extend_from_slice(&self.buffers.line[i + 2..i + 4]);
+        self.buffers.fresh.extend_from_slice(&self.buffers.line[k + 1..k + 3]);
       }
       for pos in self.buffers.fresh.drain(..) {
         if field.number_near_groups(pos, enemy) >= 2 && field.put_point(pos, enemy) {
@@ -448,14 +571,18 @@ impl Chase<'_> {
         .iter()
         .any(|&pos| pos != other && self.breaks(field, pos, other))
       {
-        // the earliest turn is the last one found
-        refuted = Some(self.start + i);
+        // the earliest turn is the last one found; it follows the attacker's
+        // move before the reply, or the moves before the escape
+        refuted = Some((self.start + k).saturating_sub(1));
       }
-      collect |= field.get_delta_score(self.player) != 0;
-      field.undo();
+      // the escape has no attacker's move before it in the line
+      if k > 0 {
+        collect |= field.get_delta_score(self.player) != 0;
+        field.undo();
+      }
     }
     for (i, &pos) in self.buffers.line.iter().enumerate() {
-      field.put_point(pos, if i % 2 == 0 { self.player } else { enemy });
+      field.put_point(pos, if i % 2 == attacker { self.player } else { enemy });
     }
     refuted.map_or(Outcome::Win, Outcome::Refuted)
   }

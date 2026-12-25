@@ -700,14 +700,69 @@ fn ladder_planes_mark_a_ladder() {
   }
   let empty = Array2::<f64>::zeros((height, width));
 
-  assert_eq!(LADDER_CHANNELS, 4);
+  assert_eq!(LADDER_CHANNELS, 8);
   assert_eq!(
     ladder_planes(&field, Player::Red),
-    vec![start.clone(), empty.clone(), chased.clone(), empty.clone()]
+    vec![
+      start.clone(),
+      empty.clone(),
+      chased.clone(),
+      empty.clone(),
+      empty.clone(),
+      empty.clone(),
+      empty.clone(),
+      empty.clone()
+    ]
   );
   assert_eq!(
     ladder_planes(&field, Player::Black),
-    vec![empty.clone(), start, empty, chased]
+    vec![
+      empty.clone(),
+      start,
+      empty.clone(),
+      chased,
+      empty.clone(),
+      empty.clone(),
+      empty.clone(),
+      empty
+    ]
+  );
+}
+
+/// A ladder already under way is marked at the cell of the escape it catches
+/// and at the dots the escape would save, for the player it belongs to,
+/// whichever side is to move.
+#[test]
+fn ladder_planes_mark_a_ladder_under_way() {
+  let field = construct_field(
+    &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
+    "
+    .........
+    ......a..
+    .........
+    .........
+    ..a......
+    .aAAa....
+    ..aa.....
+    .........
+    ",
+  );
+  let (width, height) = (field.width() as usize, field.height() as usize);
+  let mut escape = Array2::<f64>::zeros((height, width));
+  escape[(4, 3)] = 1.0;
+  let mut chased = Array2::<f64>::zeros((height, width));
+  for (x, y) in [(2, 5), (3, 5)] {
+    chased[(y, x)] = 1.0;
+  }
+  let empty = Array2::<f64>::zeros((height, width));
+
+  assert_eq!(
+    ladder_planes(&field, Player::Red)[4..],
+    [escape.clone(), empty.clone(), chased.clone(), empty.clone()]
+  );
+  assert_eq!(
+    ladder_planes(&field, Player::Black)[4..],
+    [empty.clone(), escape, empty, chased]
   );
 }
 
