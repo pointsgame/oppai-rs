@@ -89,7 +89,9 @@ fn push_plane<N: Zero, F: Fn(Pos) -> N + Copy>(
 ///
 /// `history` is the number of history planes to fill; the remaining ones are
 /// left empty. Inference uses the full `HISTORY_CHANNELS` while training
-/// truncates it randomly (history dropout).
+/// truncates it randomly (history dropout). The history also stops at the
+/// first move made out of turn, counting back from `player`'s turn: the last
+/// move must be the enemy's, the one before it `player`'s and so on.
 #[allow(clippy::too_many_arguments)]
 pub fn field_features_to_vec<N: Float + Zero + One + Copy>(
   field: &Field,
@@ -185,15 +187,22 @@ pub fn field_features_to_vec<N: Float + Zero + One + Copy>(
     height,
     rotation,
   );
+  // Edited positions may have moves out of turn. History only makes sense
+  // while the players alternate, so it stops at the first move made by the
+  // wrong player, the same way as with history dropout.
+  let history = field
+    .moves
+    .iter()
+    .rev()
+    .take(history.min(HISTORY_CHANNELS))
+    .enumerate()
+    .take_while(|&(i, &pos)| field.cell(pos).get_player() == if i % 2 == 0 { enemy } else { player })
+    .count();
   for i in 0..HISTORY_CHANNELS {
     push_history(
       field,
       if i < history {
-        field
-          .moves
-          .get(field.moves.len().overflowing_sub(i + 1).0)
-          .copied()
-          .and_then(NonZeroPos::new)
+        NonZeroPos::new(field.moves[field.moves.len() - 1 - i])
       } else {
         None
       },

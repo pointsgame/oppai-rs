@@ -17,8 +17,8 @@ fn field_features_square() {
   let field = construct_field(
     &mut Xoshiro256PlusPlus::seed_from_u64(SEED),
     "
-    d.c
-    Eb.
+    e.c
+    Db.
     .aF
     ",
   );
@@ -61,26 +61,20 @@ fn field_features_square() {
   ];
   #[rustfmt::skip]
   let history_2 = array![
-    [0., 0., 0.],
     [1., 0., 0.],
+    [0., 0., 0.],
     [0., 0., 0.],
   ];
   #[rustfmt::skip]
   let history_3 = array![
-    [1., 0., 0.],
     [0., 0., 0.],
+    [1., 0., 0.],
     [0., 0., 0.],
   ];
   #[rustfmt::skip]
   let history_4 = array![
     [0., 0., 1.],
     [0., 0., 0.],
-    [0., 0., 0.],
-  ];
-  #[rustfmt::skip]
-  let history_5 = array![
-    [0., 0., 0.],
-    [0., 1., 0.],
     [0., 0., 0.],
   ];
 
@@ -97,7 +91,8 @@ fn field_features_square() {
   assert_eq!(features.slice(s![9, .., ..]), history_2);
   assert_eq!(features.slice(s![10, .., ..]), history_3);
   assert_eq!(features.slice(s![11, .., ..]), history_4);
-  assert_eq!(features.slice(s![12, .., ..]), history_5);
+  // Red's `b` is followed by Red's `c`, so the history stops before it.
+  assert_eq!(features.slice(s![12, .., ..]), empty);
 
   let features = field_features::<f64>(&field, Player::Black, field.width(), field.height(), 0);
   assert_eq!(features.slice(s![0, .., ..]), mask);
@@ -108,11 +103,10 @@ fn field_features_square() {
   assert_eq!(features.slice(s![5, .., ..]), empty);
   assert_eq!(features.slice(s![6, .., ..]), empty);
   assert_eq!(features.slice(s![7, .., ..]), grounded);
-  assert_eq!(features.slice(s![8, .., ..]), history_1);
-  assert_eq!(features.slice(s![9, .., ..]), history_2);
-  assert_eq!(features.slice(s![10, .., ..]), history_3);
-  assert_eq!(features.slice(s![11, .., ..]), history_4);
-  assert_eq!(features.slice(s![12, .., ..]), history_5);
+  // The last move is Black's own, so there is no history.
+  for plane in 8..13 {
+    assert_eq!(features.slice(s![plane, .., ..]), empty);
+  }
 
   let features = field_features::<f64>(&field, Player::Red, field.width(), field.height(), 4);
   assert_eq!(features.slice(s![0, .., ..]), mask.t());
@@ -127,7 +121,7 @@ fn field_features_square() {
   assert_eq!(features.slice(s![9, .., ..]), history_2.t());
   assert_eq!(features.slice(s![10, .., ..]), history_3.t());
   assert_eq!(features.slice(s![11, .., ..]), history_4.t());
-  assert_eq!(features.slice(s![12, .., ..]), history_5.t());
+  assert_eq!(features.slice(s![12, .., ..]), empty.t());
 
   let features = field_features::<f64>(&field, Player::Red, field.width(), field.height(), 5);
   assert_eq!(features.slice(s![0, .., ..]), mask.slice(s![..; -1, ..]).t());
@@ -142,7 +136,7 @@ fn field_features_square() {
   assert_eq!(features.slice(s![9, .., ..]), history_2.slice(s![..; -1, ..]).t());
   assert_eq!(features.slice(s![10, .., ..]), history_3.slice(s![..; -1, ..]).t());
   assert_eq!(features.slice(s![11, .., ..]), history_4.slice(s![..; -1, ..]).t());
-  assert_eq!(features.slice(s![12, .., ..]), history_5.slice(s![..; -1, ..]).t());
+  assert_eq!(features.slice(s![12, .., ..]), empty.slice(s![..; -1, ..]).t());
 }
 
 #[test]
