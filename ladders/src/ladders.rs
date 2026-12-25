@@ -411,19 +411,21 @@ impl<'a> Chase<'a> {
       return self.holds(field);
     }
 
-    // A point can belong to several trajectories, but its evaluation doesn't
-    // depend on the trajectory, so it's evaluated once.
-    let mut tried = SmallVec::<[Pos; 8]>::new();
+    // A point can belong to several trajectories. Its evaluation depends on
+    // the cell the defender occupies: with two threats, a capture of the
+    // defender can break one but not the other. So it's evaluated once per
+    // such cell.
+    let mut tried = SmallVec::<[(Pos, Pos); 8]>::new();
     let mut outcome = Outcome::Loss;
     'outer: for trajectory in trajectories {
       let [pos1, pos2] = *trajectory.points.as_slice() else {
         continue;
       };
       for (our_pos, other_pos) in [(pos1, pos2), (pos2, pos1)] {
-        if tried.contains(&our_pos) {
+        if tried.contains(&(our_pos, other_pos)) {
           continue;
         }
-        tried.push(our_pos);
+        tried.push((our_pos, other_pos));
         if !put_attacker_point(field, self.player, our_pos) {
           continue;
         }
