@@ -1,4 +1,4 @@
-use crate::opening::{Distance, cross, quadruple_cross, quadruple_cross_fits, triple_cross};
+use crate::opening::{Distance, cross, quadruple_cross, quadruple_cross_fits, triple_cross, two_dots};
 use oppai_field::field::{Pos, to_pos};
 use oppai_field::player::Player;
 use rand::Rng;
@@ -7,6 +7,7 @@ use strum::{EnumString, VariantNames};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumString, VariantNames)]
 pub enum InitialPosition {
   Empty,
+  TwoDots,
   Cross,
   TripleCross,
   QuadrupleCross,
@@ -19,7 +20,7 @@ impl InitialPosition {
     match self {
       InitialPosition::QuadrupleCross => quadruple_cross_fits(width, height, Distance::KingSteps),
       InitialPosition::QuadrupleCrossManhattan => quadruple_cross_fits(width, height, Distance::Manhattan),
-      InitialPosition::Empty | InitialPosition::Cross | InitialPosition::TripleCross => true,
+      InitialPosition::Empty | InitialPosition::TwoDots | InitialPosition::Cross | InitialPosition::TripleCross => true,
     }
   }
 
@@ -31,6 +32,7 @@ impl InitialPosition {
   pub fn moves<R: Rng>(self, width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
     match self {
       InitialPosition::Empty => Vec::new(),
+      InitialPosition::TwoDots => two_dots(width, height, rng),
       InitialPosition::Cross => cross(width, height, rng),
       InitialPosition::TripleCross => triple_cross(width, height, rng),
       InitialPosition::QuadrupleCross => quadruple_cross(width, height, Distance::KingSteps, rng),

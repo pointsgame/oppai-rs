@@ -1,6 +1,7 @@
 use crate::initial::InitialPosition;
 use rand::{Rng, RngExt};
 use rand_distr::{Distribution, weighted::WeightedIndex};
+use std::ops::RangeInclusive;
 
 /// Picks a random offset for a pattern of the given size placed on a field of
 /// the given size.
@@ -11,6 +12,11 @@ use rand_distr::{Distribution, weighted::WeightedIndex};
 /// when the free space can't be split evenly the two offsets closest to the
 /// center are both allowed instead of preferring one of them.
 fn offset<R: Rng>(field_size: u32, size: u32, rng: &mut R) -> u32 {
+  rng.random_range(offsets(field_size, size))
+}
+
+/// All the offsets [`offset`] can pick.
+fn offsets(field_size: u32, size: u32) -> RangeInclusive<u32> {
   let free = field_size.saturating_sub(size);
   let deviation = field_size / 6;
   // Both bounds are clamped by the same condition (`deviation > free / 2`),
@@ -18,7 +24,38 @@ fn offset<R: Rng>(field_size: u32, size: u32, rng: &mut R) -> u32 {
   let min = (free / 2).saturating_sub(deviation);
   let max = (free / 2 + free % 2 + deviation).min(free);
 
-  rng.random_range(min..=max)
+  min..=max
+}
+
+/// Places two dots, one of each player, on different cells near the center of
+/// the field.
+///
+/// Coordinates are counted from 0, so a point has `0 <= x < width` and
+/// `0 <= y < height`. All placements satisfying the rules below are equally
+/// likely:
+///
+/// 1. Area. Each dot lies within the cells a [`cross`] can cover, so on 39x32
+///    in columns 12 to 26 and rows 10 to 21. The area is at least 2x2, so the
+///    dots always fit.
+/// 2. Placement. The dots are placed independently of each other, apart from
+///    not sharing a cell.
+///
+/// The area turns into itself when the field is mirrored and the dots are drawn
+/// the same way, so swapping the colors maps every placement to an equally
+/// likely one and neither player is favored apart from the right to move.
+pub fn two_dots<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
+  let xs = offsets(width, 2);
+  let ys = offsets(height, 2);
+  let xs = *xs.start()..=*xs.end() + 1;
+  let ys = *ys.start()..=*ys.end() + 1;
+
+  let x_point = (rng.random_range(xs.clone()), rng.random_range(ys.clone()));
+  loop {
+    let o_point = (rng.random_range(xs.clone()), rng.random_range(ys.clone()));
+    if o_point != x_point {
+      return vec![x_point, o_point];
+    }
+  }
 }
 
 /// Places a single cross: a 2x2 square with each player's points on one of its
@@ -377,7 +414,8 @@ pub fn quadruple_cross<R: Rng>(width: u32, height: u32, distance: Distance, rng:
 }
 
 /// The fewest moves an opening drawn by [`opening`] can have: the cross's,
-/// which fits every field.
+/// which fits every field. The shorter two dots opening isn't drawn while its
+/// weight is 0.
 pub const SHORTEST_OPENING_MOVES: usize = 4;
 
 /// Picks a random opening for a field of the given size. Moves alternate
@@ -387,7 +425,9 @@ pub const SHORTEST_OPENING_MOVES: usize = 4;
 /// The opening is picked with the weights below among the ones that fit the
 /// field, see [`InitialPosition::fits`].
 pub fn opening<R: Rng>(width: u32, height: u32, rng: &mut R) -> Vec<(u32, u32)> {
-  const WEIGHTS: [(InitialPosition, u32); 4] = [
+  // Giving `TwoDots` a weight needs `SHORTEST_OPENING_MOVES` lowered to 2.
+  const WEIGHTS: [(InitialPosition, u32); 5] = [
+    (InitialPosition::TwoDots, 1),
     (InitialPosition::Cross, 8),
     (InitialPosition::TripleCross, 2),
     (InitialPosition::QuadrupleCross, 5),

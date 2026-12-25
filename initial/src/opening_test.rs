@@ -1,6 +1,6 @@
 use crate::opening::{
   Distance, SHORTEST_OPENING_MOVES, cross, opening, quadruple_cross, quadruple_cross_fits, triple_cross,
-  try_quadruple_cross,
+  try_quadruple_cross, two_dots,
 };
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -46,7 +46,13 @@ fn symmetrical() {
 fn deviation() {
   for ((width, height), pattern) in [(10, 10), (11, 11), (10, 11), (39, 32), (30, 40)]
     .into_iter()
-    .flat_map(|size| [(size, cross as Pattern), (size, triple_cross as Pattern)])
+    .flat_map(|size| {
+      [
+        (size, cross as Pattern),
+        (size, triple_cross as Pattern),
+        (size, two_dots as Pattern),
+      ]
+    })
   {
     let cells = occupied(width, height, pattern);
     // A sixth of the field size in either direction from the center, the size
@@ -351,5 +357,24 @@ fn shortest_opening() {
         assert!(opening(width, height, &mut rng).len() >= SHORTEST_OPENING_MOVES);
       }
     }
+  }
+}
+
+/// The two dots are on different cells, within the cells the cross can cover,
+/// and every cell of that area is used.
+#[test]
+fn two_dots_area() {
+  for (width, height) in [(2, 2), (3, 3), (5, 5), (10, 11), (39, 32), (30, 40)] {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
+    for _ in 0..1000 {
+      let moves = two_dots(width, height, &mut rng);
+      assert_eq!(moves.len(), 2);
+      assert_ne!(moves[0], moves[1]);
+    }
+    assert_eq!(
+      occupied(width, height, two_dots),
+      occupied(width, height, cross),
+      "{width}x{height}"
+    );
   }
 }
