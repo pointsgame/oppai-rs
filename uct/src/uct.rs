@@ -247,6 +247,8 @@ impl UctRoot {
         UctRoot::expand_node(child, moves, rng);
       }
       moves.shuffle(rng);
+      // Extending alone would double the capacity of the list.
+      children.reserve_exact(moves.len());
       children.extend(moves.iter().copied().map(UctNode::new));
       node.set_children(children);
     } else if node.get_visits() >= VISITS_LIMIT {
@@ -417,7 +419,11 @@ impl UctRoot {
     if moves.peek().is_none() {
       return;
     }
-    let children = moves.map(UctNode::new).collect::<ThinVec<UctNode>>();
+    let mut children = moves.map(UctNode::new).collect::<ThinVec<UctNode>>();
+    // The number of moves isn't known in advance, so collecting them leaves up
+    // to a half of the list unused, and nearly all of the tree's memory is these
+    // lists.
+    children.shrink_to_fit();
     node.set_children(children);
   }
 
