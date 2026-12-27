@@ -7019,6 +7019,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "oppai-bot"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "burn",
+ "clap",
+ "either",
+ "env_logger",
+ "futures",
+ "futures-util",
+ "humantime",
+ "log",
+ "oppai-ai",
+ "oppai-ais",
+ "oppai-field",
+ "oppai-initial",
+ "oppai-patterns",
+ "oppai-zero-burn",
+ "postcard",
+ "rand 0.10.3",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+]
+
+[[package]]
 name = "oppai-cli"
 version = "0.1.0"
 dependencies = [
@@ -7206,6 +7235,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "sha2 0.10.9",
  "skillratings",
  "sqlx",
  "time",
@@ -10499,7 +10529,11 @@ checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite",
 ]
 
@@ -10781,6 +10815,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.3",
+ "rustls",
+ "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror 2.0.21",
 ]

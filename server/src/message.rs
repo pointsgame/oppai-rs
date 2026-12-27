@@ -107,6 +107,8 @@ pub struct Player {
   pub rating: f64,
   pub deviation: f64,
   pub volatility: f64,
+  /// Bot accounts are played by programs and authenticate with a token.
+  pub bot: bool,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -115,6 +117,8 @@ pub struct OpenGame {
   pub player_id: PlayerId,
   pub player: Player,
   pub config: GameConfig,
+  /// The only player allowed to join, if set.
+  pub opponent_id: Option<PlayerId>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -168,6 +172,9 @@ pub enum Request {
   /// Create a new game in a lobby.
   Create {
     config: GameConfig,
+    /// Nickname of the only player allowed to join.
+    #[serde(default)]
+    opponent: Option<String>,
   },
   /// Close an open game.
   Close {

@@ -15,6 +15,8 @@ struct DbState {
   players: HashMap<Uuid, Player>,
   /// Maps OIDC Subject -> User ID (for efficient lookup in get_or_create)
   oidc_lookup: HashMap<String, Uuid>,
+  /// Maps bot token hash -> User ID
+  bot_tokens: HashMap<Vec<u8>, Uuid>,
   /// Maps Game ID -> Game Data
   games: HashMap<Uuid, Game>,
   /// Maps Game ID -> List of Moves
@@ -46,6 +48,7 @@ impl Db for InMemoryDb {
       rating: 1500.0,
       deviation: 350.0,
       volatility: 0.06,
+      is_bot: false,
     };
 
     state.oidc_lookup.insert(oidc_player.subject.clone(), id);
@@ -69,6 +72,7 @@ impl Db for InMemoryDb {
       rating: 1500.0,
       deviation: 350.0,
       volatility: 0.06,
+      is_bot: false,
     };
 
     state.players.insert(id, player.clone());
@@ -83,6 +87,57 @@ impl Db for InMemoryDb {
       .get(&player_id)
       .cloned()
       .ok_or_else(|| anyhow!("Player with ID {} not found", player_id))
+  }
+
+  async fn get_bot_by_token_hash(&self, token_hash: &[u8]) -> Result<Option<Player>> {
+    let state = self.state.read().await;
+    Ok(
+      state
+        .bot_tokens
+        .get(token_hash)
+        .and_then(|player_id| state.players.get(player_id))
+        .filter(|player| player.is_bot)
+        .cloned(),
+    )
+  }
+
+  async fn create_bot(&self, nickname: String, token_hash: Vec<u8>) -> Result<Player> {
+    let mut state = self.state.write().await;
+
+    if state.players.values().any(|player| player.nickname == nickname) {
+      return Err(anyhow!("Nickname {} is already taken", nickname));
+    }
+
+    let id = Uuid::new_v4();
+    let player = Player {
+      id,
+      nickname,
+      rating: 1500.0,
+      deviation: 350.0,
+      volatility: 0.06,
+      is_bot: true,
+    };
+
+    state.players.insert(id, player.clone());
+    state.bot_tokens.insert(token_hash, id);
+
+    Ok(player)
+  }
+
+  async fn reset_bot_token(&self, nickname: String, token_hash: Vec<u8>) -> Result<Player> {
+    let mut state = self.state.write().await;
+
+    let player = state
+      .players
+      .values()
+      .find(|player| player.is_bot && player.nickname == nickname)
+      .cloned()
+      .ok_or_else(|| anyhow!("No bot with nickname {}", nickname))?;
+
+    state.bot_tokens.retain(|_, &mut player_id| player_id != player.id);
+    state.bot_tokens.insert(token_hash, player.id);
+
+    Ok(player)
   }
 
   async fn get_players(&self, player_ids: &[Uuid]) -> Result<Vec<Player>> {
@@ -195,6 +250,17 @@ impl Db for InMemoryDb {
     Ok(!state.players.values().any(|player| player.nickname == nickname))
   }
 
+  async fn get_player_by_nickname(&self, nickname: &str) -> Result<Option<Player>> {
+    let state = self.state.read().await;
+    Ok(
+      state
+        .players
+        .values()
+        .find(|player| player.nickname == nickname)
+        .cloned(),
+    )
+  }
+
   async fn get_game(&self, game_id: Uuid) -> Result<GameWithMoves> {
     let state = self.state.read().await;
 
@@ -210,35 +276,48 @@ impl Db for InMemoryDb {
     }
   }
 
-  async fn update_ratings(
-    &self,
-    player1_id: Uuid,
-    player1_rating: f64,
-    player1_deviation: f64,
-    player1_volatility: f64,
-    player2_id: Uuid,
-    player2_rating: f64,
-    player2_deviation: f64,
-    player2_volatility: f64,
-  ) -> Result<()> {
+  async fn get_unfinished_games(&self) -> Result<Vec<UnfinishedGame>> {
+    let state = self.state.read().await;
+    Ok(
+      state
+        .games
+        .values()
+        .filter(|game| game.result.is_none())
+        .map(|game| UnfinishedGame {
+          game: game.clone(),
+          moves: state.moves.get(&game.id).cloned().unwrap_or_default(),
+          draw_offer: state
+            .draw_offers
+            .get(&game.id)
+            .and_then(|offers| offers.last())
+            .and_then(|offer| offer.offer.then_some(offer.player)),
+        })
+        .collect(),
+    )
+  }
+
+  async fn update_ratings<F>(&self, player1_id: Uuid, player2_id: Uuid, update: F) -> Result<(Player, Player)>
+  where
+    F: FnOnce(&Player, &Player) -> (Rating, Rating) + Send,
+  {
+    // Held from the read to the write, so concurrent updates can't interleave.
     let mut state = self.state.write().await;
 
-    if let Some(player) = state.players.get_mut(&player1_id) {
-      player.rating = player1_rating;
-      player.deviation = player1_deviation;
-      player.volatility = player1_volatility;
-    } else {
-      return Err(anyhow!("Player with ID {} not found", player1_id));
-    }
+    let player = |id: Uuid| {
+      state
+        .players
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| anyhow!("Player with ID {} not found", id))
+    };
+    let (player1, player2) = (player(player1_id)?, player(player2_id)?);
 
-    if let Some(player) = state.players.get_mut(&player2_id) {
-      player.rating = player2_rating;
-      player.deviation = player2_deviation;
-      player.volatility = player2_volatility;
-    } else {
-      return Err(anyhow!("Player with ID {} not found", player2_id));
-    }
+    let (rating1, rating2) = update(&player1, &player2);
+    let player1 = player1.with_rating(rating1);
+    let player2 = player2.with_rating(rating2);
+    state.players.insert(player1_id, player1.clone());
+    state.players.insert(player2_id, player2.clone());
 
-    Ok(())
+    Ok((player1, player2))
   }
 }

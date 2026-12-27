@@ -1,6 +1,6 @@
 use crate::{
   ids::*,
-  message::{Opening, Response},
+  message::{Opening, Response, TimeLeft},
 };
 use anyhow::Result;
 use futures::channel::mpsc::Sender;
@@ -39,6 +39,8 @@ pub struct GameConfig {
 pub struct OpenGame {
   pub player_id: PlayerId,
   pub config: GameConfig,
+  /// The only player allowed to join, if set.
+  pub opponent_id: Option<PlayerId>,
 }
 
 #[derive(Debug)]
@@ -49,6 +51,33 @@ pub struct GameState {
   pub last_move_time: SystemTime,
   pub draw_offer: Option<Player>,
   pub timer: JoinHandle<()>,
+  /// Set under the lock when the game ends, so that moves and other results
+  /// racing with the end are rejected. The game is removed from the state at
+  /// the same time, but requests that got it before have to check this.
+  pub finished: bool,
+}
+
+impl GameState {
+  /// The player to move.
+  pub fn turn(&self) -> Player {
+    self.field.last_player().map_or(Player::Red, |player| player.next())
+  }
+
+  /// The clocks at `now`: the player to move is charged for the time since
+  /// the last move.
+  pub fn time_left(&self, now: SystemTime) -> TimeLeft {
+    let elapsed = now.duration_since(self.last_move_time).unwrap_or_default();
+    match self.turn() {
+      Player::Red => TimeLeft {
+        red: self.red_time.saturating_sub(elapsed),
+        black: self.black_time,
+      },
+      Player::Black => TimeLeft {
+        red: self.red_time,
+        black: self.black_time.saturating_sub(elapsed),
+      },
+    }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +117,11 @@ pub struct State {
 }
 
 impl State {
+  /// Whether the player takes part in any ongoing game.
+  pub fn is_playing(&self, player_id: PlayerId) -> bool {
+    self.games.pin().values().any(|game| game.color(player_id).is_some())
+  }
+
   pub fn insert_players_connection(&self, player_id: PlayerId, connection_id: ConnectionId) {
     self.players.pin().compute(player_id, |entry| match entry {
       Some((_, connections)) if connections.contains(&connection_id) => Operation::Abort(()),

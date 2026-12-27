@@ -14,7 +14,7 @@ pub enum Opening {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
-#[sqlx(type_name = "provider")]
+#[sqlx(type_name = "color")]
 #[sqlx(rename_all = "lowercase")]
 pub enum Color {
   Red,
@@ -26,6 +26,15 @@ impl Color {
     match self {
       Color::Red => Color::Black,
       Color::Black => Color::Red,
+    }
+  }
+}
+
+impl From<Color> for OppaiPlayer {
+  fn from(color: Color) -> Self {
+    match color {
+      Color::Red => OppaiPlayer::Red,
+      Color::Black => OppaiPlayer::Black,
     }
   }
 }
@@ -46,6 +55,29 @@ pub struct Player {
   pub rating: f64,
   pub deviation: f64,
   pub volatility: f64,
+  pub is_bot: bool,
+}
+
+/// Nickname length in characters.
+pub const NICKNAME_MIN_LENGTH: usize = 3;
+pub const NICKNAME_MAX_LENGTH: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rating {
+  pub rating: f64,
+  pub deviation: f64,
+  pub volatility: f64,
+}
+
+impl Player {
+  pub fn with_rating(self, rating: Rating) -> Player {
+    Player {
+      rating: rating.rating,
+      deviation: rating.deviation,
+      volatility: rating.volatility,
+      ..self
+    }
+  }
 }
 
 pub struct OidcPlayer {
@@ -71,11 +103,14 @@ impl OidcPlayer {
       .nickname()
       .map(|nickname| {
         // Sanitize the nickname by replacing invalid characters with underscores
+        // and cutting it to the length the database allows.
         nickname
           .chars()
           .map(|c| if c.is_alphanumeric() { c } else { '_' })
+          .take(NICKNAME_MAX_LENGTH)
           .collect::<String>()
       })
+      .filter(|nickname| nickname.chars().count() >= NICKNAME_MIN_LENGTH)
       .unwrap_or_else(|| {
         format!(
           "player_{}",
@@ -90,7 +125,8 @@ impl OidcPlayer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
-#[sqlx(type_name = "provider")]
+/// The color is the player who lost, e.g. `ResignedRed` means that red resigned.
+#[sqlx(type_name = "gameresult")]
 #[sqlx(rename_all = "lowercase")]
 pub enum GameResult {
   ResignedRed,
@@ -142,11 +178,27 @@ pub struct GameWithMoves {
   pub moves: Vec<Move>,
 }
 
+/// A game without a result, to continue after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedGame {
+  pub game: Game,
+  pub moves: Vec<Move>,
+  /// The player whose draw offer is pending.
+  pub draw_offer: Option<Color>,
+}
+
 pub trait Db {
   async fn get_or_create_player<R: Rng>(&self, oidc_player: OidcPlayer, rng: &mut R) -> Result<Player>;
   #[cfg(feature = "test")]
   async fn get_or_create_test_player(&self, name: String) -> Result<Player>;
   async fn get_player(&self, player_id: Uuid) -> Result<Player>;
+  /// Finds the bot a token belongs to by the token's hash.
+  async fn get_bot_by_token_hash(&self, token_hash: &[u8]) -> Result<Option<Player>>;
+  /// Creates a bot account with a single token.
+  async fn create_bot(&self, nickname: String, token_hash: Vec<u8>) -> Result<Player>;
+  /// Replaces all tokens of a bot with a new one.
+  #[cfg_attr(feature = "in-memory", allow(dead_code))]
+  async fn reset_bot_token(&self, nickname: String, token_hash: Vec<u8>) -> Result<Player>;
   async fn get_players(&self, player_ids: &[Uuid]) -> Result<Vec<Player>>;
   async fn create_game(&self, game: Game, opening_moves: Vec<Move>) -> Result<()>;
   async fn create_move(&self, m: Move) -> Result<()>;
@@ -155,16 +207,12 @@ pub trait Db {
   async fn set_result(&self, game_id: Uuid, finish_time: PrimitiveDateTime, result: GameResult) -> Result<()>;
   async fn update_player_nickname(&self, player_id: Uuid, nickname: String) -> Result<()>;
   async fn is_nickname_available(&self, nickname: String) -> Result<bool>;
+  async fn get_player_by_nickname(&self, nickname: &str) -> Result<Option<Player>>;
   async fn get_game(&self, game_id: Uuid) -> Result<GameWithMoves>;
-  async fn update_ratings(
-    &self,
-    player1_id: Uuid,
-    player1_rating: f64,
-    player1_deviation: f64,
-    player1_volatility: f64,
-    player2_id: Uuid,
-    player2_rating: f64,
-    player2_deviation: f64,
-    player2_volatility: f64,
-  ) -> Result<()>;
+  async fn get_unfinished_games(&self) -> Result<Vec<UnfinishedGame>>;
+  /// Updates the ratings of two players atomically: `update` gets their
+  /// current state and returns their new ratings. Returns the updated players.
+  async fn update_ratings<F>(&self, player1_id: Uuid, player2_id: Uuid, update: F) -> Result<(Player, Player)>
+  where
+    F: FnOnce(&Player, &Player) -> (Rating, Rating) + Send;
 }

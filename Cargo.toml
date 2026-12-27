@@ -23,6 +23,7 @@ members = [
   "ais",
   "protocol",
   "cli",
+  "bot",
   "webworker",
   "client",
   "term-render",

@@ -24,7 +24,7 @@ WITH updated AS (
   WHERE subject = $6
   RETURNING player_id
 )
-SELECT players.id, players.nickname, players.rating, players.deviation, players.volatility FROM updated
+SELECT players.id, players.nickname, players.rating, players.deviation, players.volatility, players.is_bot FROM updated
 JOIN players ON updated.player_id = players.id
 ",
     )
@@ -46,7 +46,7 @@ JOIN players ON updated.player_id = players.id
       if oidc_player.email_verified == Some(true) {
         sqlx::query_as(
           "
-SELECT players.id, players.nickname, players.rating, players.deviation, players.volatility FROM oidc_players
+SELECT players.id, players.nickname, players.rating, players.deviation, players.volatility, players.is_bot FROM oidc_players
 JOIN players ON oidc_players.player_id = players.id
 WHERE oidc_players.email = $1
 LIMIT 1
@@ -71,7 +71,7 @@ LIMIT 1
         "
 INSERT INTO players (id, nickname, registration_time)
 VALUES (gen_random_uuid(), unique_nickname($1), now())
-RETURNING id, nickname, rating, deviation, volatility
+RETURNING id, nickname, rating, deviation, volatility, is_bot
 ",
       )
       .bind(nickname)
@@ -116,16 +116,14 @@ ON CONFLICT DO NOTHING
     .execute(&self.pool)
     .await?;
 
-    Ok(Player {
-      id: player_id,
-      nickname: name,
-    })
+    // The nickname might have got a suffix to be unique.
+    self.get_player(player_id).await
   }
 
   async fn get_player(&self, player_id: Uuid) -> Result<Player> {
     sqlx::query_as(
       "
-SELECT id, nickname, rating, deviation, volatility
+SELECT id, nickname, rating, deviation, volatility, is_bot
 FROM players
 WHERE id = $1
 ",
@@ -136,10 +134,81 @@ WHERE id = $1
     .map_err(From::from)
   }
 
+  async fn get_bot_by_token_hash(&self, token_hash: &[u8]) -> Result<Option<Player>> {
+    sqlx::query_as(
+      "
+SELECT players.id, players.nickname, players.rating, players.deviation, players.volatility, players.is_bot
+FROM bot_tokens
+JOIN players ON bot_tokens.player_id = players.id
+WHERE bot_tokens.token_hash = $1 AND players.is_bot
+",
+    )
+    .bind(token_hash)
+    .fetch_optional(&self.pool)
+    .await
+    .map_err(From::from)
+  }
+
+  async fn create_bot(&self, nickname: String, token_hash: Vec<u8>) -> Result<Player> {
+    let mut tx = self.pool.begin().await?;
+
+    let player: Player = sqlx::query_as(
+      "
+INSERT INTO players (id, nickname, registration_time, is_bot)
+VALUES (gen_random_uuid(), $1, now(), true)
+RETURNING id, nickname, rating, deviation, volatility, is_bot
+",
+    )
+    .bind(nickname)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("INSERT INTO bot_tokens (token_hash, player_id, created_at) VALUES ($1, $2, now())")
+      .bind(token_hash)
+      .bind(player.id)
+      .execute(&mut *tx)
+      .await?;
+
+    tx.commit().await?;
+
+    Ok(player)
+  }
+
+  async fn reset_bot_token(&self, nickname: String, token_hash: Vec<u8>) -> Result<Player> {
+    let mut tx = self.pool.begin().await?;
+
+    let player: Player = sqlx::query_as(
+      "
+SELECT id, nickname, rating, deviation, volatility, is_bot
+FROM players
+WHERE nickname = $1 AND is_bot
+",
+    )
+    .bind(&nickname)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("no bot with nickname {}", nickname))?;
+
+    sqlx::query("DELETE FROM bot_tokens WHERE player_id = $1")
+      .bind(player.id)
+      .execute(&mut *tx)
+      .await?;
+
+    sqlx::query("INSERT INTO bot_tokens (token_hash, player_id, created_at) VALUES ($1, $2, now())")
+      .bind(token_hash)
+      .bind(player.id)
+      .execute(&mut *tx)
+      .await?;
+
+    tx.commit().await?;
+
+    Ok(player)
+  }
+
   async fn get_players(&self, player_ids: &[Uuid]) -> Result<Vec<Player>> {
     sqlx::query_as(
       "
-SELECT id, nickname, rating, deviation, volatility
+SELECT id, nickname, rating, deviation, volatility, is_bot
 FROM players
 WHERE id IN (SELECT unnest($1::uuid[]))
 ",
@@ -307,6 +376,20 @@ SELECT COUNT(*) FROM players WHERE nickname = $1
     Ok(count == 0)
   }
 
+  async fn get_player_by_nickname(&self, nickname: &str) -> Result<Option<Player>> {
+    sqlx::query_as(
+      "
+SELECT id, nickname, rating, deviation, volatility, is_bot
+FROM players
+WHERE nickname = $1
+",
+    )
+    .bind(nickname)
+    .fetch_optional(&self.pool)
+    .await
+    .map_err(From::from)
+  }
+
   async fn get_game(&self, game_id: Uuid) -> Result<GameWithMoves> {
     let game = sqlx::query_as::<_, Game>(
       "SELECT id, red_player_id, black_player_id, start_time, width, height, total_time_ms, increment_ms, opening, result, finish_time FROM games WHERE id = $1"
@@ -325,37 +408,79 @@ SELECT COUNT(*) FROM players WHERE nickname = $1
     Ok(GameWithMoves { game, moves })
   }
 
-  async fn update_ratings(
-    &self,
-    player1_id: Uuid,
-    player1_rating: f64,
-    player1_deviation: f64,
-    player1_volatility: f64,
-    player2_id: Uuid,
-    player2_rating: f64,
-    player2_deviation: f64,
-    player2_volatility: f64,
-  ) -> Result<()> {
+  async fn get_unfinished_games(&self) -> Result<Vec<UnfinishedGame>> {
+    let games = sqlx::query_as::<_, Game>(
+      "SELECT id, red_player_id, black_player_id, start_time, width, height, total_time_ms, increment_ms, opening, result, finish_time FROM games WHERE result IS NULL",
+    )
+    .fetch_all(&self.pool)
+    .await?;
+
+    let mut unfinished = Vec::with_capacity(games.len());
+    for game in games {
+      let moves = sqlx::query_as::<_, Move>(
+        "SELECT game_id, player, \"number\", x, y, \"timestamp\" FROM moves WHERE game_id = $1 ORDER BY \"number\" ASC",
+      )
+      .bind(game.id)
+      .fetch_all(&self.pool)
+      .await?;
+
+      // The last offer or cancellation tells whether an offer is pending.
+      let last_offer: Option<(Color, Option<bool>)> =
+        sqlx::query_as("SELECT player, offer FROM draw_offers WHERE game_id = $1 ORDER BY \"timestamp\" DESC LIMIT 1")
+          .bind(game.id)
+          .fetch_optional(&self.pool)
+          .await?;
+
+      unfinished.push(UnfinishedGame {
+        game,
+        moves,
+        draw_offer: last_offer.and_then(|(player, offer)| (offer == Some(true)).then_some(player)),
+      });
+    }
+
+    Ok(unfinished)
+  }
+
+  async fn update_ratings<F>(&self, player1_id: Uuid, player2_id: Uuid, update: F) -> Result<(Player, Player)>
+  where
+    F: FnOnce(&Player, &Player) -> (Rating, Rating) + Send,
+  {
     let mut tx = self.pool.begin().await?;
 
-    sqlx::query("UPDATE players SET rating = $1, deviation = $2, volatility = $3 WHERE id = $4")
-      .bind(player1_rating)
-      .bind(player1_deviation)
-      .bind(player1_volatility)
-      .bind(player1_id)
-      .execute(&mut *tx)
-      .await?;
+    // Locks both rows until the commit, so a concurrent update of either
+    // player waits here and then reads the result of this one. Rows are locked
+    // after sorting, so locking in id order keeps updates over the same
+    // players from deadlocking.
+    let players: Vec<Player> = sqlx::query_as(
+      "
+SELECT id, nickname, rating, deviation, volatility, is_bot
+FROM players
+WHERE id = ANY($1)
+ORDER BY id
+FOR UPDATE
+",
+    )
+    .bind(&[player1_id, player2_id][..])
+    .fetch_all(&mut *tx)
+    .await?;
+    let [a, b]: [Player; 2] = players
+      .try_into()
+      .map_err(|_| anyhow::anyhow!("can't find players {} and {}", player1_id, player2_id))?;
+    let (player1, player2) = if a.id == player1_id { (a, b) } else { (b, a) };
 
-    sqlx::query("UPDATE players SET rating = $1, deviation = $2, volatility = $3 WHERE id = $4")
-      .bind(player2_rating)
-      .bind(player2_deviation)
-      .bind(player2_volatility)
-      .bind(player2_id)
-      .execute(&mut *tx)
-      .await?;
+    let (rating1, rating2) = update(&player1, &player2);
+    for (id, rating) in [(player1_id, rating1), (player2_id, rating2)] {
+      sqlx::query("UPDATE players SET rating = $1, deviation = $2, volatility = $3 WHERE id = $4")
+        .bind(rating.rating)
+        .bind(rating.deviation)
+        .bind(rating.volatility)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     tx.commit().await?;
 
-    Ok(())
+    Ok((player1.with_rating(rating1), player2.with_rating(rating2)))
   }
 }

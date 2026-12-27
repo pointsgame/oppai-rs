@@ -15,13 +15,52 @@ pub struct Config {
   #[cfg(not(feature = "in-memory"))]
   pub postgres_socket: String,
   pub cookie_key: Key,
+  /// Bots to create on startup. The in-memory database lives only as long as
+  /// the server, so this is the only way to get bots there.
+  #[cfg(feature = "in-memory")]
+  pub bots: Vec<String>,
 }
 
-pub fn cli_parse() -> Config {
+#[cfg(not(feature = "in-memory"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BotCommand {
+  /// Create a bot account and print its token.
+  Create,
+  /// Revoke all tokens of a bot and print a new one.
+  ResetToken,
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+  Serve(Config),
+  #[cfg(not(feature = "in-memory"))]
+  Bot {
+    postgres_socket: String,
+    command: BotCommand,
+    nickname: String,
+  },
+}
+
+#[cfg(not(feature = "in-memory"))]
+fn postgres_socket(matches: &clap::ArgMatches) -> String {
+  matches
+    .get_one::<String>("postgres-socket")
+    .cloned()
+    .unwrap_or_else(|| {
+      clap::Error::raw(
+        clap::error::ErrorKind::MissingRequiredArgument,
+        "--postgres-socket or POSTGRES_SOCKET is required\n",
+      )
+      .exit()
+    })
+}
+
+pub fn cli_parse() -> Action {
   let command = Command::new(clap::crate_name!())
     .version(clap::crate_version!())
     .author(clap::crate_authors!("\n"))
     .about(clap::crate_description!())
+    .subcommand_negates_reqs(true)
     .arg(
       Arg::new("oidc-issuer-url")
         .long("oidc-issuer-url")
@@ -53,15 +92,51 @@ pub fn cli_parse() -> Config {
         .env("COOKIE_KEY"),
     );
   #[cfg(not(feature = "in-memory"))]
+  let command = command
+    .arg(
+      Arg::new("postgres-socket")
+        .long("postgres-socket")
+        .help("Postgres UNIX socket")
+        .num_args(1)
+        // Global arguments can't be required, so it's checked after parsing.
+        .global(true)
+        .env("POSTGRES_SOCKET"),
+    )
+    .subcommand(
+      Command::new("create-bot")
+        .about("Create a bot account and print its token")
+        .arg(Arg::new("nickname").help("Nickname of the bot").required(true)),
+    )
+    .subcommand(
+      Command::new("reset-bot-token")
+        .about("Revoke all tokens of a bot and print a new one")
+        .arg(Arg::new("nickname").help("Nickname of the bot").required(true)),
+    );
+  #[cfg(feature = "in-memory")]
   let command = command.arg(
-    Arg::new("postgres-socket")
-      .long("postgres-socket")
-      .help("Postgres UNIX socket")
+    Arg::new("bot")
+      .long("bot")
+      .help("Create a bot with this nickname on startup and log its token")
       .num_args(1)
-      .required(true)
-      .env("POSTGRES_SOCKET"),
+      .action(clap::ArgAction::Append),
   );
   let matches = command.get_matches();
+
+  #[cfg(not(feature = "in-memory"))]
+  if let Some((name, sub_matches)) = matches.subcommand() {
+    let command = match name {
+      "create-bot" => BotCommand::Create,
+      "reset-bot-token" => BotCommand::ResetToken,
+      _ => unreachable!(),
+    };
+    let postgres_socket = postgres_socket(sub_matches);
+    return Action::Bot {
+      postgres_socket,
+      command,
+      nickname: sub_matches.get_one::<String>("nickname").cloned().unwrap(),
+    };
+  }
+
   let issuer_url = matches.get_one::<String>("oidc-issuer-url").cloned().unwrap();
   let client_id = matches.get_one::<String>("oidc-client-id").cloned().unwrap();
   let client_secret = matches.get_one::<String>("oidc-client-secret").cloned();
@@ -75,10 +150,14 @@ pub fn cli_parse() -> Config {
   let cookie_key = matches.get_one::<String>("cookie-key").map_or_else(Key::generate, |s| {
     Key::from(hex::decode(s.as_str()).unwrap().as_slice())
   });
-  Config {
+  Action::Serve(Config {
     oidc,
     #[cfg(not(feature = "in-memory"))]
-    postgres_socket: matches.get_one("postgres-socket").cloned().unwrap(),
+    postgres_socket: postgres_socket(&matches),
     cookie_key,
-  }
+    #[cfg(feature = "in-memory")]
+    bots: matches
+      .get_many::<String>("bot")
+      .map_or_else(Vec::new, |bots| bots.cloned().collect()),
+  })
 }
