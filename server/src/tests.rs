@@ -150,7 +150,7 @@ async fn restores_unfinished_games() {
   assert_eq!(game_state.red_time, Duration::from_secs(50));
   // The downtime isn't charged.
   assert_eq!(game_state.black_time, Duration::from_secs(60));
-  assert!(game_state.last_move_time.elapsed().unwrap() < Duration::from_secs(5));
+  assert!(game_state.last_move_time.elapsed() < Duration::from_secs(5));
   assert_eq!(game_state.draw_offer, Some(Player::Black));
 }
 
@@ -317,4 +317,95 @@ async fn shutdown_closes_connections() {
     .unwrap();
   session.await.unwrap().unwrap();
   assert!(state.connections.pin().is_empty());
+}
+
+/// Makes a move and returns the live clocks after it.
+async fn put_point(shared: &Arc<SessionShared>, state: &Arc<State>, id: Uuid, player: Uuid, x: u32) -> (f64, f64) {
+  let mut session = Session::new(shared.clone(), make_rng::<StdRng>());
+  session.player_id = Some(PlayerId(player));
+  session
+    .put_point(state, GameId(id), message::Coordinate { x, y: 0 })
+    .await
+    .unwrap();
+  let game = state.games.pin().get(&GameId(id)).cloned().unwrap();
+  let game_state = game.state.read().await;
+  assert_eq!(game_state.last_move_time.elapsed().as_secs(), 0);
+  (game_state.red_time.as_secs_f64(), game_state.black_time.as_secs_f64())
+}
+
+async fn replayed_clocks(shared: &SessionShared, id: Uuid) -> (f64, f64) {
+  let game = shared.db.get_game(id).await.unwrap();
+  let (red_time, black_time, _) = replay_clocks(&game.game, &game.moves);
+  (red_time.as_seconds_f64(), black_time.as_seconds_f64())
+}
+
+fn assert_clocks(actual: (f64, f64), expected: (f64, f64)) {
+  assert!(
+    (actual.0 - expected.0).abs() < 1.0 && (actual.1 - expected.1).abs() < 1.0,
+    "{actual:?} != {expected:?}"
+  );
+}
+
+#[tokio::test]
+async fn system_time_jumps_do_not_change_clocks() {
+  // The system time jumps by an hour in either direction after the last move.
+  let hour = Duration::from_secs(60 * 60);
+  for jump_forward in [true, false] {
+    let shared = shared();
+    let state = Arc::new(State::default());
+    let red = shared.db.create_bot("red".to_string(), vec![1]).await.unwrap().id;
+    let black = shared.db.create_bot("black".to_string(), vec![2]).await.unwrap().id;
+    let minute = Duration::from_secs(60);
+    // The saved time is what the system time was before the jump.
+    let id = save_game(&shared, red, black, Duration::ZERO, minute, &[]).await;
+    restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
+    let game = state.games.pin().get(&GameId(id)).cloned().unwrap();
+    let mut game_state = game.state.write().await;
+    let timestamp = if jump_forward {
+      game_state.last_move_timestamp - hour
+    } else {
+      game_state.last_move_timestamp + hour
+    };
+    game_state.last_move_timestamp = timestamp;
+    // Red has been thinking for 10 seconds.
+    game_state.last_move_time -= Duration::from_secs(10);
+    drop(game_state);
+
+    assert_clocks(put_point(&shared, &state, id, red, 0).await, (50.0, 60.0));
+    assert_clocks(put_point(&shared, &state, id, black, 1).await, (50.0, 60.0));
+
+    // The saved times differ by what the players were charged.
+    let moves = shared.db.get_game(id).await.unwrap().moves;
+    let after = |m: &db::Move| (m.timestamp - primitive(timestamp)).as_seconds_f64();
+    let [.., red_move, black_move] = &moves[..] else {
+      unreachable!()
+    };
+    assert_clocks((after(red_move), after(black_move)), (10.0, 10.0));
+  }
+}
+
+#[tokio::test]
+async fn downtime_is_never_charged() {
+  let shared = shared();
+  let red = shared.db.create_bot("red".to_string(), vec![1]).await.unwrap().id;
+  let black = shared.db.create_bot("black".to_string(), vec![2]).await.unwrap().id;
+  // Red moved in 10 seconds, then the server was down for 20.
+  let id = save_game(
+    &shared,
+    red,
+    black,
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    &[(0, 0, 10_000)],
+  )
+  .await;
+
+  // Neither right after the restart, nor after one more.
+  for (player, x) in [(black, 1), (red, 2)] {
+    let state = Arc::new(State::default());
+    restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
+    let clocks = put_point(&shared, &state, id, player, x).await;
+    assert_clocks(clocks, (50.0, 60.0));
+    assert_clocks(replayed_clocks(&shared, id).await, clocks);
+  }
 }

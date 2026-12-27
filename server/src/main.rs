@@ -29,7 +29,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use state::{FieldSize, Game, GameConfig, GameState, GameTime, OpenGame, State};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use time::PrimitiveDateTime;
 use tokio::sync::Mutex;
 use tokio::{
@@ -236,9 +236,11 @@ impl SessionShared {
     game_state: &mut GameState,
     result: message::GameResult,
   ) -> Result<FinishedGame> {
-    let now = SystemTime::now();
+    let now = Instant::now();
     let time_left = game_state.time_left(now);
-    let players = self.save_result(game_id, now, &result, None).await?;
+    let players = self
+      .save_result(game_id, game_state.timestamp(now), &result, None)
+      .await?;
     game_state.finished = true;
     game_state.timer.abort();
     state.games.pin().remove(&game_id);
@@ -254,7 +256,7 @@ impl SessionShared {
   async fn save_result(
     &self,
     game_id: GameId,
-    now: SystemTime,
+    finish_time: SystemTime,
     result: &message::GameResult,
     last_move: Option<db::Move>,
   ) -> Result<(message::Player, message::Player)> {
@@ -282,7 +284,7 @@ impl SessionShared {
       .db
       .finish_game(
         game_id.0,
-        primitive(now),
+        primitive(finish_time),
         result.into(),
         last_move,
         |red_player, black_player| {
@@ -364,7 +366,7 @@ fn spawn_timeout_task(
     let player = game_state.turn();
     log::info!("Game {} timed out for {:?}", game_id, player);
 
-    let now = SystemTime::now();
+    let now = Instant::now();
     let mut time_left = game_state.time_left(now);
     match player {
       Player::Red => time_left.red = Duration::ZERO,
@@ -377,7 +379,7 @@ fn spawn_timeout_task(
 
     // The time is out whether the result is saved or not.
     let players = shared
-      .save_result(game_id, now, &result, None)
+      .save_result(game_id, game_state.timestamp(now), &result, None)
       .await
       .inspect_err(|error| log::error!("Failed to save the result of game {} on timeout: {}", game_id, error))
       .ok();
@@ -992,8 +994,9 @@ impl<R: Rng> Session<R> {
       [player_2, player_1]
     };
 
-    let now = SystemTime::now();
-    let now_primitive = primitive(now);
+    let now = Instant::now();
+    let timestamp = SystemTime::now();
+    let now_primitive = primitive(timestamp);
 
     // Create the field and play opening moves.
     let mut field = Field::new_from_rng(open_game.config.size.width, open_game.config.size.height, &mut self.rng);
@@ -1054,6 +1057,7 @@ impl<R: Rng> Session<R> {
       red_time: open_game.config.time.total,
       black_time: open_game.config.time.total,
       last_move_time: now,
+      last_move_timestamp: timestamp,
       draw_offer: None,
       timer,
       finished: false,
@@ -1136,7 +1140,7 @@ impl<R: Rng> Session<R> {
             moves,
             game_state.draw_offer,
             now,
-            game_state.time_left(now),
+            game_state.time_left(Instant::now()),
             red_player_id,
             black_player_id,
             config,
@@ -1338,8 +1342,9 @@ impl<R: Rng> Session<R> {
       );
     }
 
-    let now = SystemTime::now();
-    let elapsed = now.duration_since(game_state.last_move_time).unwrap_or_default();
+    let now = Instant::now();
+    let timestamp = game_state.timestamp(now);
+    let elapsed = now.duration_since(game_state.last_move_time);
     let time = match player {
       Player::Red => game_state.red_time,
       Player::Black => game_state.black_time,
@@ -1391,12 +1396,12 @@ impl<R: Rng> Session<R> {
       number: (game_state.field.moves_count() - 1) as i16,
       x: coordinate.x as i16,
       y: coordinate.y as i16,
-      timestamp: primitive(now),
+      timestamp: primitive(timestamp),
     };
     let saved = match &result {
       Some(result) => self
         .shared
-        .save_result(game_id, now, result, Some(db_move))
+        .save_result(game_id, timestamp, result, Some(db_move))
         .await
         .map(Some),
       None => self.shared.db.create_move(db_move).await.map(|()| None),
@@ -1416,6 +1421,7 @@ impl<R: Rng> Session<R> {
       Player::Black => game_state.black_time = time,
     }
     game_state.last_move_time = now;
+    game_state.last_move_timestamp = timestamp;
 
     if result.is_some() {
       game_state.finished = true;
@@ -1447,7 +1453,9 @@ impl<R: Rng> Session<R> {
         message::Response::PutPoint {
           game_id,
           _move: message::Move { coordinate, player },
-          putting_time: now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default(),
+          putting_time: SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default(),
           time_left: time_left.clone(),
         },
       )
@@ -1796,7 +1804,8 @@ async fn restore_games<R: Rng>(state: &Arc<State>, shared: &Arc<SessionShared>, 
       Player::Red => red_time,
       Player::Black => black_time,
     };
-    if SystemTime::from(last_move_timestamp.assume_utc()) + time + RESTORE_GRACE < now {
+    let last_move_timestamp = SystemTime::from(last_move_timestamp.assume_utc());
+    if last_move_timestamp + time + RESTORE_GRACE < now {
       log::info!("Not continuing game {} abandoned long ago", game_id);
       continue;
     }
@@ -1806,7 +1815,8 @@ async fn restore_games<R: Rng>(state: &Arc<State>, shared: &Arc<SessionShared>, 
       field,
       red_time,
       black_time,
-      last_move_time: now,
+      last_move_time: Instant::now(),
+      last_move_timestamp,
       draw_offer: unfinished.draw_offer.map(Player::from),
       timer,
       finished: false,

@@ -9,7 +9,7 @@ use oppai_field::{field::Field, player::Player};
 use papaya::{Compute, HashMap, Operation};
 use std::{
   sync::Arc,
-  time::{Duration, SystemTime},
+  time::{Duration, Instant, SystemTime},
 };
 use tokio::{
   sync::{Mutex, RwLock},
@@ -48,7 +48,10 @@ pub struct GameState {
   pub field: Field,
   pub red_time: Duration,
   pub black_time: Duration,
-  pub last_move_time: SystemTime,
+  /// Clocks are measured with it, since the system time can jump.
+  pub last_move_time: Instant,
+  /// The time of the last move as saved in the db.
+  pub last_move_timestamp: SystemTime,
   pub draw_offer: Option<Player>,
   pub timer: JoinHandle<()>,
   /// Set under the lock when the game ends, so that moves and other results
@@ -63,10 +66,18 @@ impl GameState {
     self.field.last_player().map_or(Player::Red, |player| player.next())
   }
 
+  /// The time to save in the db for `now`. The clocks are replayed from saved
+  /// times, so the time between them must be exactly what the players were
+  /// charged, even if the system time jumps or the server is restarted. Hence
+  /// after a restart it's behind the system time by the downtime.
+  pub fn timestamp(&self, now: Instant) -> SystemTime {
+    self.last_move_timestamp + now.duration_since(self.last_move_time)
+  }
+
   /// The clocks at `now`: the player to move is charged for the time since
   /// the last move.
-  pub fn time_left(&self, now: SystemTime) -> TimeLeft {
-    let elapsed = now.duration_since(self.last_move_time).unwrap_or_default();
+  pub fn time_left(&self, now: Instant) -> TimeLeft {
+    let elapsed = now.duration_since(self.last_move_time);
     match self.turn() {
       Player::Red => TimeLeft {
         red: self.red_time.saturating_sub(elapsed),
