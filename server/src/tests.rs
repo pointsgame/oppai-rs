@@ -13,8 +13,15 @@ fn shared() -> Arc<SessionShared> {
       client_id: openidconnect::ClientId::new("test".to_string()),
       client_secret: None,
     },
+    shutdown: CancellationToken::new(),
+    tasks: TaskTracker::new(),
   })
 }
+
+const RED_WINS: message::GameResult = message::GameResult::Win {
+  winner: Player::Red,
+  reason: message::WinReason::Resigned,
+};
 
 /// Saves a 16x16 game with a cross opening started `age` ago, with the given
 /// moves after the opening, each `(x, y, milliseconds after the start)`.
@@ -196,13 +203,24 @@ async fn concurrent_rating_updates_are_not_lost() {
   }
 
   // Alice wins all her games at once.
-  let tasks = opponents
-    .into_iter()
-    .map(|opponent| {
-      let shared = shared.clone();
-      tokio::spawn(async move { shared.update_ratings(alice, opponent, Outcomes::WIN).await })
-    })
-    .collect::<Vec<_>>();
+  let mut tasks = Vec::new();
+  for opponent in opponents {
+    let game = save_game(
+      &shared,
+      alice.0,
+      opponent.0,
+      Duration::ZERO,
+      Duration::from_secs(60),
+      &[],
+    )
+    .await;
+    let shared = shared.clone();
+    tasks.push(tokio::spawn(async move {
+      shared
+        .save_result(GameId(game), SystemTime::now(), &RED_WINS, None)
+        .await
+    }));
+  }
   for task in tasks {
     task.await.unwrap().unwrap();
   }
@@ -226,4 +244,77 @@ async fn concurrent_rating_updates_are_not_lost() {
     expected.rating
   );
   assert!((alice.deviation - expected.deviation).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn result_is_saved_once() {
+  let shared = shared();
+  let red = shared.db.create_bot("red".to_string(), vec![1]).await.unwrap().id;
+  let black = shared.db.create_bot("black".to_string(), vec![2]).await.unwrap().id;
+  let minute = Duration::from_secs(60);
+  let id = save_game(&shared, red, black, Duration::ZERO, minute, &[]).await;
+  let now = SystemTime::now();
+
+  let (player, _) = shared.save_result(GameId(id), now, &RED_WINS, None).await.unwrap();
+  assert!(player.rating > 1500.0);
+  assert_eq!(shared.db.get_player(red).await.unwrap().rating, player.rating);
+
+  assert!(shared.save_result(GameId(id), now, &RED_WINS, None).await.is_err());
+  assert_eq!(shared.db.get_player(red).await.unwrap().rating, player.rating);
+}
+
+#[tokio::test]
+async fn shutdown_keeps_games_unfinished() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let red = shared.db.create_bot("red".to_string(), vec![1]).await.unwrap().id;
+  let black = shared.db.create_bot("black".to_string(), vec![2]).await.unwrap().id;
+  let minute = Duration::from_secs(60);
+  let id = save_game(&shared, red, black, Duration::ZERO, minute, &[]).await;
+  restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
+  assert_eq!(shared.tasks.len(), 1);
+
+  shared.shutdown.cancel();
+  shared.tasks.close();
+  tokio::time::timeout(Duration::from_secs(5), shared.tasks.wait())
+    .await
+    .unwrap();
+  assert_eq!(shared.db.get_game(id).await.unwrap().game.result, None);
+}
+
+#[tokio::test]
+async fn shutdown_closes_connections() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let address = listener.local_addr().unwrap();
+
+  let serve = |stream| {
+    let session = Session::new(shared.clone(), make_rng::<StdRng>());
+    shared.tasks.spawn(session.accept_connection(state.clone(), stream))
+  };
+
+  // One client is connected, another one never sends its handshake.
+  let (client, session) = tokio::join!(
+    tokio_tungstenite::connect_async(format!("ws://{address}")),
+    listener.accept().map(|accepted| serve(accepted.unwrap().0)),
+  );
+  let (mut client, _) = client.unwrap();
+  assert!(matches!(client.next().await, Some(Ok(Message::Text(_)))));
+  let (_silent, _) = tokio::join!(
+    TcpStream::connect(address),
+    listener.accept().map(|accepted| serve(accepted.unwrap().0)),
+  );
+
+  shared.shutdown.cancel();
+  shared.tasks.close();
+  let Some(Ok(Message::Close(Some(frame)))) = client.next().await else {
+    panic!("the connection must be closed with a reason");
+  };
+  assert_eq!(frame.code, CloseCode::Restart);
+  tokio::time::timeout(Duration::from_secs(1), shared.tasks.wait())
+    .await
+    .unwrap();
+  session.await.unwrap().unwrap();
+  assert!(state.connections.pin().is_empty());
 }

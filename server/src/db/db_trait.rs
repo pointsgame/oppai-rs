@@ -202,17 +202,24 @@ pub trait Db {
   async fn get_players(&self, player_ids: &[Uuid]) -> Result<Vec<Player>>;
   async fn create_game(&self, game: Game, opening_moves: Vec<Move>) -> Result<()>;
   async fn create_move(&self, m: Move) -> Result<()>;
-  async fn create_move_and_set_result(&self, m: Move, result: GameResult) -> Result<()>;
   async fn create_draw_offer(&self, draw_offer: DrawOffer) -> Result<()>;
-  async fn set_result(&self, game_id: Uuid, finish_time: PrimitiveDateTime, result: GameResult) -> Result<()>;
   async fn update_player_nickname(&self, player_id: Uuid, nickname: String) -> Result<()>;
   async fn is_nickname_available(&self, nickname: String) -> Result<bool>;
   async fn get_player_by_nickname(&self, nickname: &str) -> Result<Option<Player>>;
   async fn get_game(&self, game_id: Uuid) -> Result<GameWithMoves>;
   async fn get_unfinished_games(&self) -> Result<Vec<UnfinishedGame>>;
-  /// Updates the ratings of two players atomically: `update` gets their
-  /// current state and returns their new ratings. Returns the updated players.
-  async fn update_ratings<F>(&self, player1_id: Uuid, player2_id: Uuid, update: F) -> Result<(Player, Player)>
+  /// Ends a game atomically: saves its last move if there is one, sets the
+  /// result and updates the ratings. `update` gets the current state of the
+  /// red and black players and returns their new ratings. Returns the updated
+  /// players. Fails without changing anything if the game already has a result.
+  async fn finish_game<F>(
+    &self,
+    game_id: Uuid,
+    finish_time: PrimitiveDateTime,
+    result: GameResult,
+    last_move: Option<Move>,
+    update: F,
+  ) -> Result<(Player, Player)>
   where
     F: FnOnce(&Player, &Player) -> (Rating, Rating) + Send;
 }

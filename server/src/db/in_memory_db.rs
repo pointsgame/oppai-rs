@@ -180,27 +180,6 @@ impl Db for InMemoryDb {
     Ok(())
   }
 
-  async fn create_move_and_set_result(&self, m: Move, result: GameResult) -> Result<()> {
-    let mut state = self.state.write().await;
-
-    if !state.games.contains_key(&m.game_id) {
-      return Err(anyhow!("Game ID {} not found", m.game_id));
-    }
-
-    state.moves.entry(m.game_id).or_default().push(m.clone());
-
-    let game = state.games.get_mut(&m.game_id).unwrap();
-
-    if game.result.is_none() {
-      game.finish_time = Some(m.timestamp);
-      game.result = Some(result);
-      Ok(())
-    } else {
-      state.moves.entry(m.game_id).or_default().pop();
-      Err(anyhow!("Game ID {} already has a result", m.game_id))
-    }
-  }
-
   async fn create_draw_offer(&self, draw_offer: DrawOffer) -> Result<()> {
     let mut state = self.state.write().await;
 
@@ -215,23 +194,6 @@ impl Db for InMemoryDb {
       .push(draw_offer);
 
     Ok(())
-  }
-
-  async fn set_result(&self, game_id: Uuid, finish_time: PrimitiveDateTime, result: GameResult) -> Result<()> {
-    let mut state = self.state.write().await;
-
-    if let Some(game) = state.games.get_mut(&game_id) {
-      if game.result.is_none() {
-        game.finish_time = Some(finish_time);
-        game.result = Some(result);
-
-        Ok(())
-      } else {
-        Err(anyhow!("Game ID {} already has a result", game_id))
-      }
-    } else {
-      Err(anyhow!("Game ID {} not found to set result", game_id))
-    }
   }
 
   async fn update_player_nickname(&self, player_id: Uuid, nickname: String) -> Result<()> {
@@ -296,13 +258,26 @@ impl Db for InMemoryDb {
     )
   }
 
-  async fn update_ratings<F>(&self, player1_id: Uuid, player2_id: Uuid, update: F) -> Result<(Player, Player)>
+  async fn finish_game<F>(
+    &self,
+    game_id: Uuid,
+    finish_time: PrimitiveDateTime,
+    result: GameResult,
+    last_move: Option<Move>,
+    update: F,
+  ) -> Result<(Player, Player)>
   where
     F: FnOnce(&Player, &Player) -> (Rating, Rating) + Send,
   {
     // Held from the read to the write, so concurrent updates can't interleave.
     let mut state = self.state.write().await;
 
+    // Everything that can fail comes before the first change.
+    let game = state
+      .games
+      .get(&game_id)
+      .filter(|game| game.result.is_none())
+      .ok_or_else(|| anyhow!("No unfinished game with ID {}", game_id))?;
     let player = |id: Uuid| {
       state
         .players
@@ -310,14 +285,21 @@ impl Db for InMemoryDb {
         .cloned()
         .ok_or_else(|| anyhow!("Player with ID {} not found", id))
     };
-    let (player1, player2) = (player(player1_id)?, player(player2_id)?);
+    let (red_player, black_player) = (player(game.red_player_id)?, player(game.black_player_id)?);
 
-    let (rating1, rating2) = update(&player1, &player2);
-    let player1 = player1.with_rating(rating1);
-    let player2 = player2.with_rating(rating2);
-    state.players.insert(player1_id, player1.clone());
-    state.players.insert(player2_id, player2.clone());
+    let (red_rating, black_rating) = update(&red_player, &black_player);
+    let red_player = red_player.with_rating(red_rating);
+    let black_player = black_player.with_rating(black_rating);
+    state.players.insert(red_player.id, red_player.clone());
+    state.players.insert(black_player.id, black_player.clone());
+    if let Some(m) = last_move {
+      state.moves.entry(game_id).or_default().push(m);
+    }
+    if let Some(game) = state.games.get_mut(&game_id) {
+      game.finish_time = Some(finish_time);
+      game.result = Some(result);
+    }
 
-    Ok((player1, player2))
+    Ok((red_player, black_player))
   }
 }

@@ -105,6 +105,8 @@ pub struct State {
   /// Sender is behind a lock since we need exclusive access to send a message.
   /// Also it's useful to make sure we don't send any updates before initial message is sent
   /// but at the same time don't lose that updates.
+  /// The channel must be closed when a connection is removed: the map drops removed
+  /// values some time later, and until then the receiver would keep waiting.
   pub connections: HashMap<ConnectionId, Arc<Mutex<Sender<Response>>>>,
   /// Immutable set allows to use CAS loop which is useful to avoid races when player is deleted.
   pub players: HashMap<PlayerId, ImHashSet<ConnectionId>>,
@@ -176,7 +178,10 @@ impl State {
     };
     let mut connection = connection.lock().await;
 
-    connection.try_send(response).map_err(From::from)
+    connection.try_send(response).map_err(|error| {
+      connection.close_channel();
+      error.into()
+    })
   }
 
   pub async fn send_to_player(&self, player_id: PlayerId, response: Response) {
@@ -206,6 +211,7 @@ impl State {
     for (connection_id, connection) in pin.iter() {
       let mut connection = connection.lock().await;
       if let Err(error) = connection.try_send(response.clone()) {
+        connection.close_channel();
         pin.remove(connection_id);
         log::warn!("failed to send message to connection {}: {}", connection_id, error);
       }
@@ -220,6 +226,7 @@ impl State {
       }
       let mut connection = connection.lock().await;
       if let Err(error) = connection.try_send(response.clone()) {
+        connection.close_channel();
         pin.remove(&connection_id);
         log::warn!("failed to send message to connection {}: {}", connection_id, error);
       }

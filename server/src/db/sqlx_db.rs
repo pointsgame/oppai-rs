@@ -3,13 +3,32 @@ use super::*;
 use anyhow::Result;
 use derive_more::{From, Into};
 use rand::Rng;
-use sqlx::{Pool, Postgres};
+use sqlx::{PgExecutor, Pool, Postgres};
 use time::PrimitiveDateTime;
 use uuid::Uuid;
 
 #[derive(From, Into)]
 pub struct SqlxDb {
   pool: Pool<Postgres>,
+}
+
+async fn insert_move<'e, E: PgExecutor<'e>>(executor: E, m: Move) -> Result<()> {
+  sqlx::query(
+    "
+INSERT INTO moves (game_id, player, \"number\", x, y, \"timestamp\")
+VALUES ($1, $2, $3, $4, $5, $6)
+",
+  )
+  .bind(m.game_id)
+  .bind(m.player)
+  .bind(m.number)
+  .bind(m.x)
+  .bind(m.y)
+  .bind(m.timestamp)
+  .execute(executor)
+  .await?;
+
+  Ok(())
 }
 
 impl Db for SqlxDb {
@@ -241,20 +260,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
     .await?;
 
     for m in opening_moves {
-      sqlx::query(
-        "
-INSERT INTO moves (game_id, player, \"number\", x, y, \"timestamp\")
-VALUES ($1, $2, $3, $4, $5, $6)
-",
-      )
-      .bind(m.game_id)
-      .bind(m.player)
-      .bind(m.number)
-      .bind(m.x)
-      .bind(m.y)
-      .bind(m.timestamp)
-      .execute(&mut *tx)
-      .await?;
+      insert_move(&mut *tx, m).await?;
     }
 
     tx.commit().await?;
@@ -262,58 +268,8 @@ VALUES ($1, $2, $3, $4, $5, $6)
     Ok(())
   }
 
-  async fn create_move_and_set_result(&self, m: Move, result: GameResult) -> Result<()> {
-    let mut tx = self.pool.begin().await?;
-
-    sqlx::query(
-      "
-INSERT INTO moves (game_id, player, \"number\", x, y, \"timestamp\")
-VALUES ($1, $2, $3, $4, $5, $6)
-",
-    )
-    .bind(m.game_id)
-    .bind(m.player)
-    .bind(m.number)
-    .bind(m.x)
-    .bind(m.y)
-    .bind(m.timestamp)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-      "
-UPDATE games SET \"result\" = $1, finish_time = $2
-WHERE id = $3 AND \"result\" IS NULL
-",
-    )
-    .bind(result)
-    .bind(m.timestamp)
-    .bind(m.game_id)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-
-    Ok(())
-  }
-
   async fn create_move(&self, m: Move) -> Result<()> {
-    sqlx::query(
-      "
-INSERT INTO moves (game_id, player, \"number\", x, y, \"timestamp\")
-VALUES ($1, $2, $3, $4, $5, $6)
-",
-    )
-    .bind(m.game_id)
-    .bind(m.player)
-    .bind(m.number)
-    .bind(m.x)
-    .bind(m.y)
-    .bind(m.timestamp)
-    .execute(&self.pool)
-    .await
-    .map_err(From::from)
-    .map(|_| ())
+    insert_move(&self.pool, m).await
   }
 
   async fn create_draw_offer(&self, draw_offer: DrawOffer) -> Result<()> {
@@ -327,22 +283,6 @@ VALUES ($1, $2, $3, $4)
     .bind(draw_offer.player)
     .bind(draw_offer.offer)
     .bind(draw_offer.timestamp)
-    .execute(&self.pool)
-    .await
-    .map_err(From::from)
-    .map(|_| ())
-  }
-
-  async fn set_result(&self, game_id: Uuid, finish_time: PrimitiveDateTime, result: GameResult) -> Result<()> {
-    sqlx::query(
-      "
-UPDATE games SET \"result\" = $1, finish_time = $2
-WHERE id = $3 AND \"result\" IS NULL
-",
-    )
-    .bind(result)
-    .bind(finish_time)
-    .bind(game_id)
     .execute(&self.pool)
     .await
     .map_err(From::from)
@@ -441,35 +381,62 @@ WHERE nickname = $1
     Ok(unfinished)
   }
 
-  async fn update_ratings<F>(&self, player1_id: Uuid, player2_id: Uuid, update: F) -> Result<(Player, Player)>
+  async fn finish_game<F>(
+    &self,
+    game_id: Uuid,
+    finish_time: PrimitiveDateTime,
+    result: GameResult,
+    last_move: Option<Move>,
+    update: F,
+  ) -> Result<(Player, Player)>
   where
     F: FnOnce(&Player, &Player) -> (Rating, Rating) + Send,
   {
     let mut tx = self.pool.begin().await?;
 
+    if let Some(m) = last_move {
+      insert_move(&mut *tx, m).await?;
+    }
+
+    let (red_player_id, black_player_id): (Uuid, Uuid) = sqlx::query_as(
+      "
+UPDATE games SET \"result\" = $1, finish_time = $2
+WHERE id = $3 AND \"result\" IS NULL
+RETURNING red_player_id, black_player_id
+",
+    )
+    .bind(result)
+    .bind(finish_time)
+    .bind(game_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("no unfinished game {}", game_id))?;
+
     // Locks both rows until the commit, so a concurrent update of either
     // player waits here and then reads the result of this one. Rows are locked
     // after sorting, so locking in id order keeps updates over the same
-    // players from deadlocking.
+    // players from deadlocking. A stronger FOR UPDATE would conflict with the
+    // locks that creating a game takes on its players for the foreign keys, in
+    // any order.
     let players: Vec<Player> = sqlx::query_as(
       "
 SELECT id, nickname, rating, deviation, volatility, is_bot
 FROM players
 WHERE id = ANY($1)
 ORDER BY id
-FOR UPDATE
+FOR NO KEY UPDATE
 ",
     )
-    .bind(&[player1_id, player2_id][..])
+    .bind(&[red_player_id, black_player_id][..])
     .fetch_all(&mut *tx)
     .await?;
     let [a, b]: [Player; 2] = players
       .try_into()
-      .map_err(|_| anyhow::anyhow!("can't find players {} and {}", player1_id, player2_id))?;
-    let (player1, player2) = if a.id == player1_id { (a, b) } else { (b, a) };
+      .map_err(|_| anyhow::anyhow!("can't find players {} and {}", red_player_id, black_player_id))?;
+    let (red_player, black_player) = if a.id == red_player_id { (a, b) } else { (b, a) };
 
-    let (rating1, rating2) = update(&player1, &player2);
-    for (id, rating) in [(player1_id, rating1), (player2_id, rating2)] {
+    let (red_rating, black_rating) = update(&red_player, &black_player);
+    for (id, rating) in [(red_player_id, red_rating), (black_player_id, black_rating)] {
       sqlx::query("UPDATE players SET rating = $1, deviation = $2, volatility = $3 WHERE id = $4")
         .bind(rating.rating)
         .bind(rating.deviation)
@@ -481,6 +448,9 @@ FOR UPDATE
 
     tx.commit().await?;
 
-    Ok((player1.with_rating(rating1), player2.with_rating(rating2)))
+    Ok((
+      red_player.with_rating(red_rating),
+      black_player.with_rating(black_rating),
+    ))
   }
 }

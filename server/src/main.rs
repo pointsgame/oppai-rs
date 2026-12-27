@@ -1,9 +1,12 @@
 use crate::db::Db;
-use anyhow::{Error, Result};
+use anyhow::Result;
 use cookie::time::{Duration as CookieDuration, OffsetDateTime};
 use cookie::{Cookie, CookieJar, Expiration, Key, SameSite};
-use futures::channel::mpsc::{self, Sender};
-use futures_util::{FutureExt, SinkExt, StreamExt, select};
+use futures::channel::mpsc::{self, Receiver, Sender};
+use futures_util::{
+  FutureExt, SinkExt, StreamExt,
+  stream::{SplitSink, SplitStream},
+};
 use ids::*;
 use itertools::Itertools;
 use openidconnect::{
@@ -31,10 +34,14 @@ use time::PrimitiveDateTime;
 use tokio::sync::Mutex;
 use tokio::{
   net::{TcpListener, TcpStream},
+  signal::unix::{SignalKind, signal},
   sync::RwLock,
 };
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::Request;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Builder;
 
 mod config;
@@ -173,6 +180,14 @@ struct CookieData {
 /// restart sends a message per player to every connection.
 const CONNECTION_BUFFER: usize = 4096;
 
+/// How long a closing connection may take to receive the messages it's still
+/// to be sent.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long connections and games may take to finish what they are doing when
+/// the server stops. Must be longer than `CLOSE_TIMEOUT`.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Generates a random bot token. Only its hash is stored, so it's shown once.
 fn generate_bot_token<R: Rng>(rng: &mut R) -> String {
   hex::encode(rng.random::<[u8; 32]>())
@@ -203,6 +218,11 @@ struct SessionShared {
   http_client: reqwest::Client,
   cookie_key: Key,
   oidc: config::OidcConfig,
+  /// Cancelled when the server stops. Whatever changes games must finish what
+  /// it has started, but not start anything new.
+  shutdown: CancellationToken,
+  /// Connections and game timers, to wait for them when the server stops.
+  tasks: TaskTracker,
 }
 
 impl SessionShared {
@@ -214,29 +234,30 @@ impl SessionShared {
     state: &State,
     game_id: GameId,
     game_state: &mut GameState,
-    result: &message::GameResult,
-  ) -> Result<message::TimeLeft> {
+    result: message::GameResult,
+  ) -> Result<FinishedGame> {
     let now = SystemTime::now();
     let time_left = game_state.time_left(now);
-    self.db.set_result(game_id.0, primitive(now), result.into()).await?;
+    let players = self.save_result(game_id, now, &result, None).await?;
     game_state.finished = true;
     game_state.timer.abort();
     state.games.pin().remove(&game_id);
-    Ok(time_left)
+    Ok(FinishedGame {
+      result,
+      time_left,
+      players: Some(players),
+    })
   }
 
-  /// Announces the result of a game and updates the ratings. The result is
-  /// already saved, so the players must learn about it even if the ratings
-  /// fail.
-  async fn announce_result(
+  /// Saves the result of a game together with the new ratings, and the move
+  /// that ended it if there is one. Returns the updated red and black players.
+  async fn save_result(
     &self,
-    state: &State,
     game_id: GameId,
-    game: &Game,
-    time_left: message::TimeLeft,
-    result: message::GameResult,
-    to_everyone: bool,
-  ) {
+    now: SystemTime,
+    result: &message::GameResult,
+    last_move: Option<db::Move>,
+  ) -> Result<(message::Player, message::Player)> {
     let outcome = match result {
       message::GameResult::Win {
         winner: Player::Red, ..
@@ -246,43 +267,6 @@ impl SessionShared {
       } => Outcomes::LOSS,
       message::GameResult::Draw { .. } => Outcomes::DRAW,
     };
-
-    let response = message::Response::GameResult {
-      game_id,
-      time_left,
-      result,
-    };
-    if to_everyone {
-      state.send_to_all(response).await;
-    } else {
-      state.send_to_watchers(game_id, response).await;
-    }
-
-    match self
-      .update_ratings(game.red_player_id, game.black_player_id, outcome)
-      .await
-    {
-      Ok((red_player, black_player)) => {
-        state
-          .send_to_all(message::Response::RatingsUpdated {
-            game_id,
-            red_player_id: game.red_player_id,
-            red_player,
-            black_player_id: game.black_player_id,
-            black_player,
-          })
-          .await;
-      }
-      Err(error) => log::error!("Failed to update ratings for game {}: {}", game_id, error),
-    }
-  }
-
-  async fn update_ratings(
-    &self,
-    red_player_id: PlayerId,
-    black_player_id: PlayerId,
-    outcome: Outcomes,
-  ) -> Result<(message::Player, message::Player)> {
     let glicko = |player: &db::Player| Glicko2Rating {
       rating: player.rating,
       deviation: player.deviation,
@@ -296,19 +280,59 @@ impl SessionShared {
 
     let (red_player, black_player) = self
       .db
-      .update_ratings(red_player_id.0, black_player_id.0, |red_player, black_player| {
-        let (new_red, new_black) = glicko2(
-          &glicko(red_player),
-          &glicko(black_player),
-          &outcome,
-          &Glicko2Config::default(),
-        );
-        (rating(new_red), rating(new_black))
-      })
+      .finish_game(
+        game_id.0,
+        primitive(now),
+        result.into(),
+        last_move,
+        |red_player, black_player| {
+          let (new_red, new_black) = glicko2(
+            &glicko(red_player),
+            &glicko(black_player),
+            &outcome,
+            &Glicko2Config::default(),
+          );
+          (rating(new_red), rating(new_black))
+        },
+      )
       .await?;
 
     Ok((red_player.into(), black_player.into()))
   }
+
+  /// Announces the result of a game and the new ratings.
+  async fn announce_result(state: &State, game_id: GameId, game: &Game, finished: FinishedGame, to_everyone: bool) {
+    let response = message::Response::GameResult {
+      game_id,
+      time_left: finished.time_left,
+      result: finished.result,
+    };
+    if to_everyone {
+      state.send_to_all(response).await;
+    } else {
+      state.send_to_watchers(game_id, response).await;
+    }
+
+    if let Some((red_player, black_player)) = finished.players {
+      state
+        .send_to_all(message::Response::RatingsUpdated {
+          game_id,
+          red_player_id: game.red_player_id,
+          red_player,
+          black_player_id: game.black_player_id,
+          black_player,
+        })
+        .await;
+    }
+  }
+}
+
+/// The end of a game to announce.
+struct FinishedGame {
+  result: message::GameResult,
+  time_left: message::TimeLeft,
+  /// The red and black players with their new ratings, unless saving failed.
+  players: Option<(message::Player, message::Player)>,
 }
 
 /// Ends the game by timeout after `duration`, unless a move is made before,
@@ -320,8 +344,13 @@ fn spawn_timeout_task(
   moves_count: usize,
   duration: Duration,
 ) -> tokio::task::JoinHandle<()> {
-  tokio::spawn(async move {
-    tokio::time::sleep(duration).await;
+  shared.tasks.clone().spawn(async move {
+    tokio::select! {
+      biased;
+      // The game continues after the restart.
+      _ = shared.shutdown.cancelled() => return,
+      _ = tokio::time::sleep(duration) => {}
+    }
 
     let Some(game) = state.games.pin().get(&game_id).cloned() else {
       return;
@@ -347,16 +376,21 @@ fn spawn_timeout_task(
     };
 
     // The time is out whether the result is saved or not.
-    if let Err(error) = shared.db.set_result(game_id.0, primitive(now), (&result).into()).await {
-      log::error!("Failed to set game result on timeout: {}", error);
-    }
+    let players = shared
+      .save_result(game_id, now, &result, None)
+      .await
+      .inspect_err(|error| log::error!("Failed to save the result of game {} on timeout: {}", game_id, error))
+      .ok();
     game_state.finished = true;
     state.games.pin().remove(&game_id);
     drop(game_state);
 
-    shared
-      .announce_result(&state, game_id, &game, time_left, result, true)
-      .await;
+    let finished = FinishedGame {
+      result,
+      time_left,
+      players,
+    };
+    SessionShared::announce_result(&state, game_id, &game, finished, true).await;
   })
 }
 
@@ -745,7 +779,10 @@ impl<R: Rng> Session<R> {
   }
 
   async fn finalize(&self, state: &State) {
-    state.connections.pin().remove(&self.connection_id);
+    let connection = state.connections.pin().remove(&self.connection_id).cloned();
+    if let Some(connection) = connection {
+      connection.lock().await.close_channel();
+    }
 
     for &game_id in &self.watching {
       state.unsubscribe(self.connection_id, game_id);
@@ -1357,13 +1394,20 @@ impl<R: Rng> Session<R> {
       timestamp: primitive(now),
     };
     let saved = match &result {
-      Some(result) => self.shared.db.create_move_and_set_result(db_move, result.into()).await,
-      None => self.shared.db.create_move(db_move).await,
+      Some(result) => self
+        .shared
+        .save_result(game_id, now, result, Some(db_move))
+        .await
+        .map(Some),
+      None => self.shared.db.create_move(db_move).await.map(|()| None),
     };
-    if let Err(error) = saved {
-      game_state.field.undo();
-      return Err(error);
-    }
+    let players = match saved {
+      Ok(players) => players,
+      Err(error) => {
+        game_state.field.undo();
+        return Err(error);
+      }
+    };
 
     game_state.timer.abort();
     let time = time - elapsed + game.config.time.increment;
@@ -1410,10 +1454,12 @@ impl<R: Rng> Session<R> {
       .await;
 
     if let Some(result) = result {
-      self
-        .shared
-        .announce_result(state, game_id, &game, time_left, result, false)
-        .await;
+      let finished = FinishedGame {
+        result,
+        time_left,
+        players,
+      };
+      SessionShared::announce_result(state, game_id, &game, finished, false).await;
     }
 
     Ok(())
@@ -1446,13 +1492,10 @@ impl<R: Rng> Session<R> {
       winner: player.next(),
       reason: message::WinReason::Resigned,
     };
-    let time_left = self.shared.finish(state, game_id, &mut game_state, &result).await?;
+    let finished = self.shared.finish(state, game_id, &mut game_state, result).await?;
     drop(game_state);
 
-    self
-      .shared
-      .announce_result(state, game_id, &game, time_left, result, false)
-      .await;
+    SessionShared::announce_result(state, game_id, &game, finished, false).await;
 
     Ok(())
   }
@@ -1485,13 +1528,10 @@ impl<R: Rng> Session<R> {
       let result = message::GameResult::Draw {
         reason: message::DrawReason::Agreement,
       };
-      let time_left = self.shared.finish(state, game_id, &mut game_state, &result).await?;
+      let finished = self.shared.finish(state, game_id, &mut game_state, result).await?;
       drop(game_state);
 
-      self
-        .shared
-        .announce_result(state, game_id, &game, time_left, result, false)
-        .await;
+      SessionShared::announce_result(state, game_id, &game, finished, false).await;
     } else {
       // Make an offer or cancel own one.
       let offer = game_state.draw_offer.is_none();
@@ -1576,8 +1616,9 @@ impl<R: Rng> Session<R> {
   }
 
   async fn accept_connection(mut self, state: Arc<State>, stream: TcpStream) -> Result<()> {
+    let shutdown = self.shared.shutdown.clone();
     let mut bot_token = None;
-    let ws_stream = tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response| {
+    let handshake = tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response| {
       bot_token = request
         .headers()
         .get("Authorization")
@@ -1605,8 +1646,11 @@ impl<R: Rng> Session<R> {
         .filter(|data: &CookieData| data.expires_at >= SystemTime::now())
         .map(|data| data.player_id);
       Ok(response)
-    })
-    .await?;
+    });
+    let Some(ws_stream) = shutdown.run_until_cancelled(handshake).await else {
+      return Ok(());
+    };
+    let ws_stream = ws_stream?;
 
     // A token takes precedence over a cookie. An invalid token leaves the
     // connection unauthenticated, so the bot sees it in the init message.
@@ -1625,62 +1669,97 @@ impl<R: Rng> Session<R> {
       }
     }
 
-    let (mut tx_ws, mut rx_ws) = ws_stream.split();
+    let (tx_ws, rx_ws) = ws_stream.split();
+    let (tx, rx) = mpsc::channel::<message::Response>(CONNECTION_BUFFER);
 
-    let (tx, mut rx) = mpsc::channel::<message::Response>(CONNECTION_BUFFER);
+    // Requests are never interrupted halfway: when the connection has to be
+    // closed, `stop` makes the session finish the current one and end.
+    let stop = shutdown.child_token();
+    let mut writer = tokio::spawn(send_responses(tx_ws, rx, shutdown, stop.clone()));
 
-    self.init(&state, tx).await?;
+    let result = match self.init(&state, tx).await {
+      Ok(()) => self.handle_requests(&state, rx_ws, &stop).await,
+      Err(error) => Err(error),
+    };
+    let stopped = stop.is_cancelled();
 
-    let future1 = async {
-      while let Some(message) = rx.next().await {
-        tx_ws
-          .send(Message::Text(serde_json::to_string(&message)?.into()))
-          .await?;
+    // Closes the channel, so the writer ends after sending what is left there.
+    self.finalize(&state).await;
+    let sent = match tokio::time::timeout(CLOSE_TIMEOUT, &mut writer).await {
+      Ok(sent) => sent?,
+      Err(_) => {
+        writer.abort();
+        Err(anyhow::anyhow!("timed out sending the last messages"))
       }
-
-      Ok::<(), Error>(())
     };
 
-    let future2 = async {
-      while let Some(message) = rx_ws.next().await {
-        if let Message::Text(message) = message? {
-          let message: message::Request = serde_json::from_str(message.as_str())?;
-          match message {
-            message::Request::GetAuthUrl { remember_me } => self.get_auth_url(&state, remember_me).await?,
-            message::Request::Auth {
-              code: oidc_code,
-              state: oidc_state,
-              auth_cookie,
-            } => self.auth(&state, oidc_code, oidc_state, auth_cookie).await?,
-            #[cfg(feature = "test")]
-            message::Request::AuthTest { name } => self.auth_test(&state, name).await?,
-            message::Request::SignOut => self.sign_out(&state).await,
-            message::Request::Create { config, opponent } => self.create(&state, config, opponent).await?,
-            message::Request::Close { game_id } => self.close(&state, game_id).await?,
-            message::Request::Join { game_id } => self.join(&state, game_id).await?,
-            message::Request::Subscribe { game_id } => self.subscribe(&state, game_id).await?,
-            message::Request::Unsubscribe { game_id } => self.unsubscribe(&state, game_id)?,
-            message::Request::PutPoint { game_id, coordinate } => self.put_point(&state, game_id, coordinate).await?,
-            message::Request::Resign { game_id } => self.resign(&state, game_id).await?,
-            message::Request::Draw { game_id } => self.draw(&state, game_id).await?,
-            message::Request::ChangeNickname { nickname } => self.change_nickname(&state, nickname).await?,
-            message::Request::CheckNickname { nickname } => self.check_nickname(&state, nickname).await?,
-          }
+    // If the client has disconnected itself, the rest can't be sent to it.
+    if stopped { result.and(sent) } else { result }
+  }
+
+  /// Handles requests until the client disconnects or `stop` is cancelled.
+  async fn handle_requests(
+    &mut self,
+    state: &Arc<State>,
+    mut rx_ws: SplitStream<WebSocketStream<TcpStream>>,
+    stop: &CancellationToken,
+  ) -> Result<()> {
+    while let Some(Some(message)) = stop.run_until_cancelled(rx_ws.next()).await {
+      if let Message::Text(message) = message? {
+        let message: message::Request = serde_json::from_str(message.as_str())?;
+        match message {
+          message::Request::GetAuthUrl { remember_me } => self.get_auth_url(state, remember_me).await?,
+          message::Request::Auth {
+            code: oidc_code,
+            state: oidc_state,
+            auth_cookie,
+          } => self.auth(state, oidc_code, oidc_state, auth_cookie).await?,
+          #[cfg(feature = "test")]
+          message::Request::AuthTest { name } => self.auth_test(state, name).await?,
+          message::Request::SignOut => self.sign_out(state).await,
+          message::Request::Create { config, opponent } => self.create(state, config, opponent).await?,
+          message::Request::Close { game_id } => self.close(state, game_id).await?,
+          message::Request::Join { game_id } => self.join(state, game_id).await?,
+          message::Request::Subscribe { game_id } => self.subscribe(state, game_id).await?,
+          message::Request::Unsubscribe { game_id } => self.unsubscribe(state, game_id)?,
+          message::Request::PutPoint { game_id, coordinate } => self.put_point(state, game_id, coordinate).await?,
+          message::Request::Resign { game_id } => self.resign(state, game_id).await?,
+          message::Request::Draw { game_id } => self.draw(state, game_id).await?,
+          message::Request::ChangeNickname { nickname } => self.change_nickname(state, nickname).await?,
+          message::Request::CheckNickname { nickname } => self.check_nickname(state, nickname).await?,
         }
       }
+    }
 
-      Ok::<(), Error>(())
-    };
-
-    let result = select! {
-      r = future1.fuse() => r,
-      r = future2.fuse() => r,
-    };
-
-    self.finalize(&state).await;
-
-    result
+    Ok(())
   }
+}
+
+/// Sends responses to a client until the channel is closed. Cancels `stop` at
+/// the end, since the session is useless without it.
+async fn send_responses(
+  mut tx_ws: SplitSink<WebSocketStream<TcpStream>, Message>,
+  mut rx: Receiver<message::Response>,
+  shutdown: CancellationToken,
+  stop: CancellationToken,
+) -> Result<()> {
+  let _guard = stop.drop_guard();
+
+  while let Some(message) = rx.next().await {
+    tx_ws
+      .send(Message::Text(serde_json::to_string(&message)?.into()))
+      .await?;
+  }
+
+  if shutdown.is_cancelled() {
+    let frame = CloseFrame {
+      code: CloseCode::Restart,
+      reason: "server restart".into(),
+    };
+    tx_ws.send(Message::Close(Some(frame))).await?;
+  }
+
+  Ok(())
 }
 
 /// How long after its clock would have run out an unfinished game is still
@@ -1860,6 +1939,8 @@ async fn main() -> Result<()> {
     http_client,
     cookie_key: config.cookie_key,
     oidc: config.oidc,
+    shutdown: CancellationToken::new(),
+    tasks: TaskTracker::new(),
   });
 
   restore_games(&state, &session_shared, &mut rng).await?;
@@ -1878,18 +1959,38 @@ async fn main() -> Result<()> {
     loop {
       let (stream, addr) = listener.accept().await?;
       let session = Session::new(session_shared.clone(), StdRng::from_rng(&mut rng));
-      tokio::spawn(session.accept_connection(state.clone(), stream).map(move |result| {
-        if let Err(error) = result {
-          log::warn!("Closed a connection from {} with an error: {}", addr, error);
-        }
-      }));
+      session_shared
+        .tasks
+        .spawn(session.accept_connection(state.clone(), stream).map(move |result| {
+          if let Err(error) = result {
+            log::warn!("Closed a connection from {} with an error: {}", addr, error);
+          }
+        }));
     }
   };
 
   let future_2 = close_open_games(&state);
 
-  select! {
-    r = future_1.fuse() => r  ,
-    _ = future_2.fuse() => Ok(()),
+  let mut sigterm = signal(SignalKind::terminate())?;
+  let mut sigint = signal(SignalKind::interrupt())?;
+
+  let result = tokio::select! {
+    r = future_1 => r,
+    _ = future_2 => Ok(()),
+    _ = sigterm.recv() => Ok(()),
+    _ = sigint.recv() => Ok(()),
+  };
+
+  log::info!("Shutting down");
+  drop(listener);
+  session_shared.shutdown.cancel();
+  session_shared.tasks.close();
+  if tokio::time::timeout(SHUTDOWN_TIMEOUT, session_shared.tasks.wait())
+    .await
+    .is_err()
+  {
+    log::warn!("{} tasks didn't finish in time", session_shared.tasks.len());
   }
+
+  result
 }
