@@ -1,6 +1,6 @@
 use crate::{
   ids::*,
-  message::{Opening, Response, TimeLeft},
+  message::{Opening, Response, TimeControl, TimeLeft},
 };
 use anyhow::Result;
 use futures::channel::mpsc::Sender;
@@ -26,6 +26,46 @@ pub struct FieldSize {
 pub struct GameTime {
   pub total: Duration,
   pub increment: Duration,
+  pub control: TimeControl,
+}
+
+impl GameTime {
+  /// The time of each move that isn't charged.
+  pub fn delay(&self) -> Duration {
+    match self.control {
+      TimeControl::Fischer => Duration::ZERO,
+      TimeControl::Delay => self.increment,
+    }
+  }
+
+  /// The clock with `left` time after `elapsed` was spent on a move that isn't
+  /// made yet.
+  pub fn charge(&self, left: Duration, elapsed: Duration) -> Duration {
+    left.saturating_sub(elapsed.saturating_sub(self.delay()))
+  }
+
+  /// The clock with `left` time after a move that took `elapsed`.
+  pub fn complete_move(&self, left: Duration, elapsed: Duration) -> Duration {
+    let left = self.charge(left, elapsed);
+    match self.control {
+      TimeControl::Fischer => left + self.increment,
+      TimeControl::Delay => left,
+    }
+  }
+
+  /// The clocks after `elapsed` since the last move, given the clocks as of
+  /// that move.
+  pub fn time_left(&self, red: Duration, black: Duration, turn: Player, elapsed: Duration) -> TimeLeft {
+    let (red, black) = match turn {
+      Player::Red => (self.charge(red, elapsed), black),
+      Player::Black => (red, self.charge(black, elapsed)),
+    };
+    TimeLeft {
+      red,
+      black,
+      delay: self.delay().saturating_sub(elapsed),
+    }
+  }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -76,18 +116,9 @@ impl GameState {
 
   /// The clocks at `now`: the player to move is charged for the time since
   /// the last move.
-  pub fn time_left(&self, now: Instant) -> TimeLeft {
+  pub fn time_left(&self, time: &GameTime, now: Instant) -> TimeLeft {
     let elapsed = now.duration_since(self.last_move_time);
-    match self.turn() {
-      Player::Red => TimeLeft {
-        red: self.red_time.saturating_sub(elapsed),
-        black: self.black_time,
-      },
-      Player::Black => TimeLeft {
-        red: self.red_time,
-        black: self.black_time.saturating_sub(elapsed),
-      },
-    }
+    time.time_left(self.red_time, self.black_time, self.turn(), elapsed)
   }
 }
 

@@ -9,7 +9,7 @@ use oppai_zero_burn::{
 };
 use std::time::Duration;
 
-use crate::message::{FieldSize, GameConfig, GameTime, Opening};
+use crate::message::{FieldSize, GameConfig, GameTime, Opening, TimeControl};
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Config {
@@ -81,10 +81,21 @@ pub fn cli_parse() -> Config {
     .arg(
       Arg::new("increment")
         .long("increment")
-        .help("Time added to a player's clock after each move")
+        .help("Time added to a player's clock after each move, or the delay for the delay time control")
         .num_args(1)
         .value_parser(value_parser!(humantime::Duration))
         .default_value("5s"),
+    )
+    .arg(
+      Arg::new("time-control")
+        .long("time-control")
+        .help(
+          "With fischer the increment is added to the clock after each move. With delay the clock starts running \
+           only after the increment has passed, and what is not used of it is lost",
+        )
+        .num_args(1)
+        .value_parser(["fischer", "delay"])
+        .default_value("fischer"),
     )
     .arg(
       Arg::new("opening")
@@ -185,6 +196,11 @@ pub fn cli_parse() -> Config {
     "quadruple-cross" => Opening::QuadrupleCross,
     _ => unreachable!(),
   };
+  let control = match matches.get_one::<String>("time-control").unwrap().as_str() {
+    "fischer" => TimeControl::Fischer,
+    "delay" => TimeControl::Delay,
+    _ => unreachable!(),
+  };
   let width = matches.get_one::<u32>("width").copied().unwrap();
   let height = matches.get_one::<u32>("height").copied().unwrap();
   let total = duration("total-time");
@@ -222,6 +238,7 @@ pub fn cli_parse() -> Config {
       time: GameTime {
         total: total.as_secs(),
         increment: increment.as_secs(),
+        control,
       },
       opening,
     },

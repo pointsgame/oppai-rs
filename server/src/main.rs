@@ -73,6 +73,24 @@ impl From<db::Opening> for message::Opening {
   }
 }
 
+impl From<message::TimeControl> for db::TimeControl {
+  fn from(control: message::TimeControl) -> Self {
+    match control {
+      message::TimeControl::Fischer => db::TimeControl::Fischer,
+      message::TimeControl::Delay => db::TimeControl::Delay,
+    }
+  }
+}
+
+impl From<db::TimeControl> for message::TimeControl {
+  fn from(control: db::TimeControl) -> Self {
+    match control {
+      db::TimeControl::Fischer => message::TimeControl::Fischer,
+      db::TimeControl::Delay => message::TimeControl::Delay,
+    }
+  }
+}
+
 impl From<db::Player> for message::Player {
   fn from(player: db::Player) -> Self {
     message::Player {
@@ -138,14 +156,43 @@ fn primitive(time: SystemTime) -> PrimitiveDateTime {
   PrimitiveDateTime::new(offset.date(), offset.time())
 }
 
+impl From<&db::Game> for GameTime {
+  fn from(game: &db::Game) -> Self {
+    GameTime {
+      total: Duration::from_millis(game.total_time_ms as u64),
+      increment: Duration::from_millis(game.increment_ms as u64),
+      control: game.time_control.into(),
+    }
+  }
+}
+
+impl From<GameTime> for message::GameTime {
+  fn from(time: GameTime) -> Self {
+    message::GameTime {
+      total: time.total,
+      increment: time.increment,
+      control: time.control,
+    }
+  }
+}
+
+impl From<message::GameTime> for GameTime {
+  fn from(time: message::GameTime) -> Self {
+    GameTime {
+      total: time.total,
+      increment: time.increment,
+      control: time.control,
+    }
+  }
+}
+
 /// Replays the clocks from the move timestamps. Returns the clocks as of the
 /// last move and the time of that move.
-fn replay_clocks(game: &db::Game, moves: &[db::Move]) -> (time::Duration, time::Duration, PrimitiveDateTime) {
-  let start_total = time::Duration::milliseconds(game.total_time_ms);
-  let increment = time::Duration::milliseconds(game.increment_ms);
+fn replay_clocks(game: &db::Game, moves: &[db::Move]) -> (Duration, Duration, PrimitiveDateTime) {
+  let time = GameTime::from(game);
 
-  let mut red_time = start_total;
-  let mut black_time = start_total;
+  let mut red_time = time.total;
+  let mut black_time = time.total;
   let mut last_move_timestamp = game.start_time;
 
   // Opening moves are pre-placed before the clocks start; skip them.
@@ -156,14 +203,14 @@ fn replay_clocks(game: &db::Game, moves: &[db::Move]) -> (time::Duration, time::
   };
 
   for (i, m) in moves.iter().enumerate() {
-    let elapsed = m.timestamp - last_move_timestamp;
+    let elapsed = Duration::try_from(m.timestamp - last_move_timestamp).unwrap_or_default();
     last_move_timestamp = m.timestamp;
     if i < opening_moves_count {
       continue;
     }
     match m.player {
-      db::Color::Red => red_time = (red_time - elapsed).max(time::Duration::ZERO) + increment,
-      db::Color::Black => black_time = (black_time - elapsed).max(time::Duration::ZERO) + increment,
+      db::Color::Red => red_time = time.complete_move(red_time, elapsed),
+      db::Color::Black => black_time = time.complete_move(black_time, elapsed),
     }
   }
 
@@ -259,11 +306,12 @@ impl SessionShared {
     &self,
     state: &State,
     game_id: GameId,
+    game: &Game,
     game_state: &mut GameState,
     result: message::GameResult,
   ) -> Result<FinishedGame> {
     let now = Instant::now();
-    let time_left = game_state.time_left(now);
+    let time_left = game_state.time_left(&game.config.time, now);
     let players = self
       .save_result(game_id, game_state.timestamp(now), &result, None)
       .await?;
@@ -391,7 +439,7 @@ fn spawn_timeout_task(
     log::info!("Game {} timed out for {:?}", game_id, player);
 
     let now = Instant::now();
-    let mut time_left = game_state.time_left(now);
+    let mut time_left = game_state.time_left(&game.config.time, now);
     match player {
       Player::Red => time_left.red = Duration::ZERO,
       Player::Black => time_left.black = Duration::ZERO,
@@ -743,10 +791,7 @@ impl<R: Rng> Session<R> {
                     width: open_game.config.size.width,
                     height: open_game.config.size.height,
                   },
-                  time: message::GameTime {
-                    total: open_game.config.time.total,
-                    increment: open_game.config.time.increment,
-                  },
+                  time: open_game.config.time.clone().into(),
                   opening: open_game.config.opening,
                 },
               },
@@ -776,10 +821,7 @@ impl<R: Rng> Session<R> {
                     width: game.config.size.width,
                     height: game.config.size.height,
                   },
-                  time: message::GameTime {
-                    total: game.config.time.total,
-                    increment: game.config.time.increment,
-                  },
+                  time: game.config.time.clone().into(),
                   opening: game.config.opening,
                 },
               },
@@ -893,10 +935,7 @@ impl<R: Rng> Session<R> {
           width: config.size.width,
           height: config.size.height,
         },
-        time: GameTime {
-          total: config.time.total,
-          increment: config.time.increment,
-        },
+        time: config.time.clone().into(),
         opening: config.opening,
       },
       opponent_id,
@@ -1067,6 +1106,7 @@ impl<R: Rng> Session<R> {
           height: open_game.config.size.height as i32,
           total_time_ms: open_game.config.time.total.as_millis() as i64,
           increment_ms: open_game.config.time.increment.as_millis() as i64,
+          time_control: open_game.config.time.control.into(),
           opening: open_game.config.opening.into(),
           finish_time: None,
           result: None,
@@ -1080,7 +1120,7 @@ impl<R: Rng> Session<R> {
       self.shared.clone(),
       game_id,
       field.moves_count(),
-      open_game.config.time.total,
+      open_game.config.time.total + open_game.config.time.delay(),
     );
 
     let game_state = GameState {
@@ -1115,10 +1155,7 @@ impl<R: Rng> Session<R> {
               width: open_game.config.size.width,
               height: open_game.config.size.height,
             },
-            time: message::GameTime {
-              total: open_game.config.time.total,
-              increment: open_game.config.time.increment,
-            },
+            time: open_game.config.time.clone().into(),
             opening: open_game.config.opening,
           },
         },
@@ -1171,7 +1208,7 @@ impl<R: Rng> Session<R> {
             moves,
             game_state.draw_offer,
             now,
-            game_state.time_left(Instant::now()),
+            game_state.time_left(&config.time, Instant::now()),
             red_player_id,
             black_player_id,
             config,
@@ -1208,10 +1245,7 @@ impl<R: Rng> Session<R> {
               width: config.size.width,
               height: config.size.height,
             },
-            time: message::GameTime {
-              total: config.time.total,
-              increment: config.time.increment,
-            },
+            time: config.time.clone().into(),
             opening: config.opening,
           },
         },
@@ -1261,26 +1295,15 @@ impl<R: Rng> Session<R> {
       let now = SystemTime::now();
       let now_epoch = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
 
-      let (mut red_time, mut black_time, last_move_timestamp) =
-        replay_clocks(&game_with_moves.game, &game_with_moves.moves);
-
-      if let Some(finish_time) = game_with_moves.game.finish_time {
-        let player = game_with_moves
-          .moves
-          .last()
-          .map(|m| m.player.next())
-          .unwrap_or(db::Color::Red);
-        let elapsed = finish_time - last_move_timestamp;
-        match player {
-          db::Color::Red => red_time = (red_time - elapsed).max(time::Duration::ZERO),
-          db::Color::Black => black_time = (black_time - elapsed).max(time::Duration::ZERO),
-        }
-      }
-
-      let time_left = message::TimeLeft {
-        red: red_time.try_into().unwrap_or(Duration::ZERO),
-        black: black_time.try_into().unwrap_or(Duration::ZERO),
-      };
+      let time = GameTime::from(&game_with_moves.game);
+      let (red_time, black_time, last_move_timestamp) = replay_clocks(&game_with_moves.game, &game_with_moves.moves);
+      let turn = moves.last().map_or(Player::Red, |m| m.player.next());
+      let elapsed = game_with_moves
+        .game
+        .finish_time
+        .and_then(|finish_time| Duration::try_from(finish_time - last_move_timestamp).ok())
+        .unwrap_or_default();
+      let time_left = time.time_left(red_time, black_time, turn, elapsed);
 
       message::Response::GameInit {
         game_id,
@@ -1294,10 +1317,7 @@ impl<R: Rng> Session<R> {
               width: game_with_moves.game.width as u32,
               height: game_with_moves.game.height as u32,
             },
-            time: message::GameTime {
-              total: Duration::from_millis(game_with_moves.game.total_time_ms as u64),
-              increment: Duration::from_millis(game_with_moves.game.increment_ms as u64),
-            },
+            time: time.into(),
             opening: game_with_moves.game.opening.into(),
           },
         },
@@ -1380,7 +1400,7 @@ impl<R: Rng> Session<R> {
       Player::Red => game_state.red_time,
       Player::Black => game_state.black_time,
     };
-    if elapsed >= time {
+    if elapsed >= time + game.config.time.delay() {
       // The timer is about to end the game.
       log::warn!(
         "player {} attempted to put point after the time ran out in game {}",
@@ -1446,7 +1466,7 @@ impl<R: Rng> Session<R> {
     };
 
     game_state.timer.abort();
-    let time = time - elapsed + game.config.time.increment;
+    let time = game.config.time.complete_move(time, elapsed);
     match player {
       Player::Red => game_state.red_time = time,
       Player::Black => game_state.black_time = time,
@@ -1469,14 +1489,11 @@ impl<R: Rng> Session<R> {
         self.shared.clone(),
         game_id,
         game_state.field.moves_count(),
-        opponent_time,
+        opponent_time + game.config.time.delay(),
       );
     }
 
-    let time_left = message::TimeLeft {
-      red: game_state.red_time,
-      black: game_state.black_time,
-    };
+    let time_left = game_state.time_left(&game.config.time, now);
 
     drop(game_state);
 
@@ -1533,7 +1550,10 @@ impl<R: Rng> Session<R> {
       winner: player.next(),
       reason: message::WinReason::Resigned,
     };
-    let finished = self.shared.finish(state, game_id, &mut game_state, result).await?;
+    let finished = self
+      .shared
+      .finish(state, game_id, &game, &mut game_state, result)
+      .await?;
     drop(game_state);
 
     SessionShared::announce_result(state, game_id, &game, finished).await;
@@ -1569,7 +1589,10 @@ impl<R: Rng> Session<R> {
       let result = message::GameResult::Draw {
         reason: message::DrawReason::Agreement,
       };
-      let finished = self.shared.finish(state, game_id, &mut game_state, result).await?;
+      let finished = self
+        .shared
+        .finish(state, game_id, &game, &mut game_state, result)
+        .await?;
       drop(game_state);
 
       SessionShared::announce_result(state, game_id, &game, finished).await;
@@ -1831,13 +1854,13 @@ async fn restore_games<R: Rng>(state: &Arc<State>, shared: &Arc<SessionShared>, 
     }
 
     let (red_time, black_time, last_move_timestamp) = replay_clocks(game, &unfinished.moves);
-    let red_time = Duration::try_from(red_time).unwrap_or_default();
-    let black_time = Duration::try_from(black_time).unwrap_or_default();
     let turn = field.last_player().map_or(Player::Red, |player| player.next());
-    let time = match turn {
-      Player::Red => red_time,
-      Player::Black => black_time,
-    };
+    let game_time = GameTime::from(game);
+    let time = game_time.delay()
+      + match turn {
+        Player::Red => red_time,
+        Player::Black => black_time,
+      };
     let last_move_timestamp = SystemTime::from(last_move_timestamp.assume_utc());
     if last_move_timestamp + time + RESTORE_GRACE < now {
       log::info!("Not continuing game {} abandoned long ago", game_id);
@@ -1865,10 +1888,7 @@ async fn restore_games<R: Rng>(state: &Arc<State>, shared: &Arc<SessionShared>, 
             width: game.width as u32,
             height: game.height as u32,
           },
-          time: GameTime {
-            total: Duration::from_millis(game.total_time_ms as u64),
-            increment: Duration::from_millis(game.increment_ms as u64),
-          },
+          time: game_time,
           opening: game.opening.into(),
         },
         state: Arc::new(RwLock::new(game_state)),

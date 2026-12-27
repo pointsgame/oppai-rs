@@ -31,12 +31,22 @@ pub struct FieldSize {
   pub height: u32,
 }
 
-/// Both values are in seconds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum TimeControl {
+  /// The increment is added to the clock after each move.
+  Fischer,
+  /// The clock starts running only after the increment has passed since the
+  /// previous move.
+  Delay,
+}
+
+/// The durations are in seconds.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameTime {
   pub total: u64,
   pub increment: u64,
+  pub control: TimeControl,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -59,11 +69,13 @@ pub struct Move {
   pub player: Player,
 }
 
-/// Both values are in milliseconds.
+/// The values are in milliseconds.
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
 pub struct TimeLeft {
   pub red: u64,
   pub black: u64,
+  /// What is left of the delay for the player to move.
+  pub delay: u64,
 }
 
 impl TimeLeft {

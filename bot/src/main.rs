@@ -7,7 +7,7 @@ mod message;
 use crate::{
   ai::{AiHandle, Command},
   config::{Config, cli_parse},
-  message::{Coordinate, Game, Request, Response},
+  message::{Coordinate, Game, Request, Response, TimeControl},
 };
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
@@ -64,11 +64,14 @@ enum Phase {
 struct Play {
   game_id: Uuid,
   color: Player,
+  /// What the server adds to the clock after each move.
   increment: Duration,
   /// The player to move.
   next: Player,
   /// Our clock as of `time_received`.
   time_left: Duration,
+  /// What is left of the delay for the player to move as of `time_received`.
+  delay_left: Duration,
   time_received: Instant,
   /// Our move was sent, but the server hasn't confirmed it yet.
   awaiting_move: bool,
@@ -381,9 +384,13 @@ impl Bot {
           play = Some(Play {
             game_id,
             color,
-            increment: Duration::from_secs(game.config.time.increment),
+            increment: match game.config.time.control {
+              TimeControl::Fischer => Duration::from_secs(game.config.time.increment),
+              TimeControl::Delay => Duration::ZERO,
+            },
             next,
             time_left: Duration::from_millis(time_left.of(color)),
+            delay_left: Duration::from_millis(time_left.delay),
             time_received: Instant::now(),
             awaiting_move: false,
           });
@@ -408,6 +415,7 @@ impl Bot {
           }
           play.next = _move.player.next();
           play.time_left = Duration::from_millis(time_left.of(play.color));
+          play.delay_left = Duration::from_millis(time_left.delay);
           play.time_received = Instant::now();
         }
         Response::GameResult { game_id, result } => {
@@ -445,12 +453,14 @@ impl Bot {
   }
 
   /// A fixed share of the remaining time plus the increment, which the
-  /// server adds after the move, so it's safe to spend it. The time gap
-  /// covers the network latency.
+  /// server adds after the move, so it's safe to spend it, and the delay,
+  /// which isn't charged at all. The time gap covers the network latency.
   fn move_time(&self, play: &Play) -> Duration {
-    let left = play.time_left.saturating_sub(play.time_received.elapsed());
-    let time = (left / self.config.time_divisor + play.increment)
-      .min(left)
+    let elapsed = play.time_received.elapsed();
+    let delay = play.delay_left.saturating_sub(elapsed);
+    let left = play.time_left.saturating_sub(elapsed.saturating_sub(play.delay_left));
+    let time = (left / self.config.time_divisor + play.increment + delay)
+      .min(left + delay)
       .saturating_sub(self.config.time_gap);
     self.config.max_move_time.map_or(time, |max| time.min(max))
   }

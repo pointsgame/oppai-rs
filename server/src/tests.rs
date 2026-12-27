@@ -29,14 +29,31 @@ const RED_WINS: message::GameResult = message::GameResult::Win {
   reason: message::WinReason::Resigned,
 };
 
-/// Saves a 16x16 game with a cross opening started `age` ago, with the given
-/// moves after the opening, each `(x, y, milliseconds after the start)`.
+/// Saves a game without an increment.
 async fn save_game(
   shared: &SessionShared,
   red: Uuid,
   black: Uuid,
   age: Duration,
   total: Duration,
+  moves: &[(u32, u32, u64)],
+) -> Uuid {
+  let time = GameTime {
+    total,
+    increment: Duration::ZERO,
+    control: message::TimeControl::Fischer,
+  };
+  save_game_with_time(shared, red, black, age, time, moves).await
+}
+
+/// Saves a 16x16 game with a cross opening started `age` ago, with the given
+/// moves after the opening, each `(x, y, milliseconds after the start)`.
+async fn save_game_with_time(
+  shared: &SessionShared,
+  red: Uuid,
+  black: Uuid,
+  age: Duration,
+  time: GameTime,
   moves: &[(u32, u32, u64)],
 ) -> Uuid {
   let id = Uuid::new_v4();
@@ -48,14 +65,14 @@ async fn save_game(
   let rest = moves
     .iter()
     .map(|&(x, y, after)| ((x, y), start + Duration::from_millis(after)));
-  for (i, ((x, y), time)) in opening.into_iter().map(|m| (m, start)).chain(rest).enumerate() {
+  for (i, ((x, y), timestamp)) in opening.into_iter().map(|m| (m, start)).chain(rest).enumerate() {
     db_moves.push(db::Move {
       game_id: id,
       player: player.into(),
       number: i as i16,
       x: x as i16,
       y: y as i16,
-      timestamp: primitive(time),
+      timestamp: primitive(timestamp),
     });
     player = player.next();
   }
@@ -69,8 +86,9 @@ async fn save_game(
         start_time: primitive(start),
         width: 16,
         height: 16,
-        total_time_ms: total.as_millis() as i64,
-        increment_ms: 0,
+        total_time_ms: time.total.as_millis() as i64,
+        increment_ms: time.increment.as_millis() as i64,
+        time_control: time.control.into(),
         opening: db::Opening::Cross,
         finish_time: None,
         result: None,
@@ -343,7 +361,7 @@ async fn put_point(shared: &Arc<SessionShared>, state: &Arc<State>, id: Uuid, pl
 async fn replayed_clocks(shared: &SessionShared, id: Uuid) -> (f64, f64) {
   let game = shared.db.get_game(id).await.unwrap();
   let (red_time, black_time, _) = replay_clocks(&game.game, &game.moves);
-  (red_time.as_seconds_f64(), black_time.as_seconds_f64())
+  (red_time.as_secs_f64(), black_time.as_secs_f64())
 }
 
 fn assert_clocks(actual: (f64, f64), expected: (f64, f64)) {
@@ -506,4 +524,100 @@ async fn draw_offer_is_valid_until_the_next_move() {
   draw(black).await;
   assert_eq!(pending(&state).await, Some(Player::Black));
   assert_eq!(restored().await, Some(Player::Black));
+}
+
+#[test]
+fn time_control_is_fischer_by_default() {
+  let parse = |json| serde_json::from_str::<message::GameTime>(json).unwrap().control;
+  assert_eq!(parse(r#"{"total":60,"increment":5}"#), message::TimeControl::Fischer);
+  assert_eq!(
+    parse(r#"{"total":60,"increment":5,"control":"Delay"}"#),
+    message::TimeControl::Delay
+  );
+}
+
+#[test]
+fn clocks_follow_the_time_control() {
+  let secs = Duration::from_secs;
+  let fischer = GameTime {
+    total: secs(60),
+    increment: secs(10),
+    control: message::TimeControl::Fischer,
+  };
+  let delay = GameTime {
+    control: message::TimeControl::Delay,
+    ..fischer.clone()
+  };
+
+  // A move within the delay is free, but what's left of the delay is lost.
+  assert_eq!(fischer.complete_move(secs(60), secs(4)), secs(66));
+  assert_eq!(delay.complete_move(secs(60), secs(4)), secs(60));
+  assert_eq!(fischer.complete_move(secs(60), secs(25)), secs(45));
+  assert_eq!(delay.complete_move(secs(60), secs(25)), secs(45));
+
+  let left = |time: &GameTime, elapsed| {
+    let left = time.time_left(secs(60), secs(50), Player::Black, secs(elapsed));
+    (left.red.as_secs(), left.black.as_secs(), left.delay.as_secs())
+  };
+  assert_eq!(left(&fischer, 4), (60, 46, 0));
+  assert_eq!(left(&delay, 4), (60, 50, 6));
+  assert_eq!(left(&delay, 25), (60, 35, 0));
+  assert_eq!(left(&delay, 100), (60, 0, 0));
+}
+
+#[tokio::test]
+async fn delay_is_not_charged() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let red = shared.db.create_bot("red".to_string(), vec![1]).await.unwrap().id;
+  let black = shared.db.create_bot("black".to_string(), vec![2]).await.unwrap().id;
+  let time = GameTime {
+    total: Duration::from_secs(60),
+    increment: Duration::from_secs(10),
+    control: message::TimeControl::Delay,
+  };
+  let id = save_game_with_time(&shared, red, black, Duration::ZERO, time, &[]).await;
+  restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
+  let game = state.games.pin().get(&GameId(id)).cloned().unwrap();
+  let think = async |secs| game.state.write().await.last_move_time -= Duration::from_secs(secs);
+
+  think(5).await;
+  assert_clocks(put_point(&shared, &state, id, red, 0).await, (60.0, 60.0));
+  think(30).await;
+  assert_clocks(put_point(&shared, &state, id, black, 1).await, (60.0, 40.0));
+  // More than the clock has, but not together with the delay.
+  think(65).await;
+  let clocks = put_point(&shared, &state, id, red, 2).await;
+  assert_clocks(clocks, (5.0, 40.0));
+  assert_clocks(replayed_clocks(&shared, id).await, clocks);
+}
+
+#[tokio::test]
+async fn game_with_delay_times_out_after_the_delay() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let red = shared.db.create_bot("red".to_string(), vec![1]).await.unwrap().id;
+  let black = shared.db.create_bot("black".to_string(), vec![2]).await.unwrap().id;
+  let time = GameTime {
+    total: Duration::from_millis(200),
+    increment: Duration::from_millis(800),
+    control: message::TimeControl::Delay,
+  };
+  let id = save_game_with_time(&shared, red, black, Duration::ZERO, time, &[]).await;
+  restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
+
+  // The timer is set again by the move.
+  for player in [red, black] {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(state.games.pin().contains_key(&GameId(id)));
+    if player == red {
+      put_point(&shared, &state, id, red, 0).await;
+    }
+  }
+  tokio::time::sleep(Duration::from_millis(1000)).await;
+  assert!(!state.games.pin().contains_key(&GameId(id)));
+  assert_eq!(
+    shared.db.get_game(id).await.unwrap().game.result,
+    Some(db::GameResult::TimeOutBlack)
+  );
 }

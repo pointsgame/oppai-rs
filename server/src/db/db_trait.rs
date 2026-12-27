@@ -14,6 +14,14 @@ pub enum Opening {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "time_control")]
+#[sqlx(rename_all = "snake_case")]
+pub enum TimeControl {
+  Fischer,
+  Delay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(type_name = "color")]
 #[sqlx(rename_all = "lowercase")]
 pub enum Color {
@@ -148,7 +156,9 @@ pub struct Game {
   pub width: i32,
   pub height: i32,
   pub total_time_ms: i64,
+  /// The delay for `TimeControl::Delay`.
   pub increment_ms: i64,
+  pub time_control: TimeControl,
   pub opening: Opening,
   pub finish_time: Option<PrimitiveDateTime>,
   pub result: Option<GameResult>,

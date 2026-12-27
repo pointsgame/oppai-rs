@@ -25,6 +25,17 @@ impl FieldSize {
   }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Serialize, Deserialize)]
+pub enum TimeControl {
+  /// The increment is added to the clock after each move.
+  #[default]
+  Fischer,
+  /// Simple delay, also known as US delay: the clock starts running only after
+  /// the increment has passed since the previous move. What is not used is
+  /// lost, so the clock never goes up.
+  Delay,
+}
+
 #[serde_as]
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +44,9 @@ pub struct GameTime {
   pub total: Duration,
   #[serde_as(as = "DurationSeconds")]
   pub increment: Duration,
+  /// Clients that don't know about time controls mean Fischer.
+  #[serde(default)]
+  pub control: TimeControl,
 }
 
 #[serde_as]
@@ -43,6 +57,10 @@ pub struct TimeLeft {
   pub red: Duration,
   #[serde_as(as = "DurationMilliSeconds")]
   pub black: Duration,
+  /// What is left of the delay for the player to move. Their clock doesn't run
+  /// until it's over. Always zero without a delay.
+  #[serde_as(as = "DurationMilliSeconds")]
+  pub delay: Duration,
 }
 
 impl GameTime {
