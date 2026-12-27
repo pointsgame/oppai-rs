@@ -11,7 +11,7 @@ use ids::*;
 use itertools::Itertools;
 use openidconnect::{
   AccessTokenHash, AuthorizationCode, CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, Nonce,
-  OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
+  OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, Scope, TokenResponse,
   core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
 };
 use oppai_field::{field::Field, player::Player};
@@ -426,7 +426,6 @@ impl<R: Rng> Session<R> {
   }
 
   async fn oidc_client(&self) -> Result<OidcClient> {
-    let redirect_url = RedirectUrl::new("https://kropki.org/".to_string())?;
     let provider_metadata =
       CoreProviderMetadata::discover_async(self.shared.oidc.issuer_url.clone(), &self.shared.http_client).await?;
     let client = CoreClient::from_provider_metadata(
@@ -434,7 +433,7 @@ impl<R: Rng> Session<R> {
       self.shared.oidc.client_id.clone(),
       self.shared.oidc.client_secret.clone(),
     )
-    .set_redirect_uri(redirect_url);
+    .set_redirect_uri(self.shared.oidc.redirect_url.clone());
     Ok(client)
   }
 
@@ -1925,7 +1924,8 @@ async fn main() -> Result<()> {
     } => return bot_admin(&postgres_socket, command, nickname).await,
   };
 
-  let listener = TcpListener::bind("127.0.0.1:8080").await?;
+  let listener = TcpListener::bind(config.bind_address).await?;
+  log::info!("Listening on {}", listener.local_addr()?);
   let state = Arc::new(State::default());
 
   let mut rng = make_rng::<StdRng>();

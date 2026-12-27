@@ -12,6 +12,7 @@ fn shared() -> Arc<SessionShared> {
       issuer_url: openidconnect::IssuerUrl::new("https://example.invalid".to_string()).unwrap(),
       client_id: openidconnect::ClientId::new("test".to_string()),
       client_secret: None,
+      redirect_url: openidconnect::RedirectUrl::new("https://example.invalid/".to_string()).unwrap(),
     },
     shutdown: CancellationToken::new(),
     tasks: TaskTracker::new(),
