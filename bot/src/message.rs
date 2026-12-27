@@ -115,6 +115,8 @@ pub enum Request {
   Create {
     config: GameConfig,
     opponent: Option<String>,
+    /// The color of the bot.
+    color: Player,
   },
   Close {
     game_id: Uuid,

@@ -786,6 +786,7 @@ impl<R: Rng> Session<R> {
                 player_id: open_game.player_id,
                 player: player.clone(),
                 opponent_id: open_game.opponent_id,
+                color: open_game.color,
                 config: message::GameConfig {
                   size: message::FieldSize {
                     width: open_game.config.size.width,
@@ -880,7 +881,13 @@ impl<R: Rng> Session<R> {
     }
   }
 
-  async fn create(&mut self, state: &State, config: message::GameConfig, opponent: Option<String>) -> Result<()> {
+  async fn create(
+    &mut self,
+    state: &State,
+    config: message::GameConfig,
+    opponent: Option<String>,
+    color: Player,
+  ) -> Result<()> {
     if !config.is_valid() {
       anyhow::bail!(
         "invalid game config {:?} from connection {}",
@@ -939,6 +946,7 @@ impl<R: Rng> Session<R> {
         opening: config.opening,
       },
       opponent_id,
+      color,
     };
 
     state.open_games.pin().insert(game_id, open_game);
@@ -953,6 +961,7 @@ impl<R: Rng> Session<R> {
           player: player.into(),
           config,
           opponent_id,
+          color,
         },
       })
       .await;
@@ -1051,14 +1060,18 @@ impl<R: Rng> Session<R> {
     open_game: &OpenGame,
     player_id: PlayerId,
   ) -> Result<()> {
+    let (red_player_id, black_player_id) = match open_game.color {
+      Player::Red => (open_game.player_id, player_id),
+      Player::Black => (player_id, open_game.player_id),
+    };
     let [player_1, player_2] = self
       .shared
       .db
-      .get_players(&[open_game.player_id.0, player_id.0])
+      .get_players(&[red_player_id.0, black_player_id.0])
       .await?
       .try_into()
-      .map_err(|_| anyhow::anyhow!("can't find players {} and {}", open_game.player_id.0, player_id.0))?;
-    let [red_player, black_player] = if player_1.id == open_game.player_id.0 {
+      .map_err(|_| anyhow::anyhow!("can't find players {} and {}", red_player_id.0, black_player_id.0))?;
+    let [red_player, black_player] = if player_1.id == red_player_id.0 {
       [player_1, player_2]
     } else {
       [player_2, player_1]
@@ -1099,8 +1112,8 @@ impl<R: Rng> Session<R> {
       .create_game(
         db::Game {
           id: game_id.0,
-          red_player_id: open_game.player_id.0,
-          black_player_id: player_id.0,
+          red_player_id: red_player_id.0,
+          black_player_id: black_player_id.0,
           start_time: now_primitive,
           width: open_game.config.size.width as i32,
           height: open_game.config.size.height as i32,
@@ -1134,8 +1147,8 @@ impl<R: Rng> Session<R> {
       finished: false,
     };
     let game = Game {
-      red_player_id: open_game.player_id,
-      black_player_id: player_id,
+      red_player_id,
+      black_player_id,
       config: open_game.config.clone(),
       state: Arc::new(RwLock::new(game_state)),
     };
@@ -1146,8 +1159,8 @@ impl<R: Rng> Session<R> {
       .send_to_all(message::Response::Start {
         game_id,
         game: message::Game {
-          red_player_id: PlayerId(red_player.id),
-          black_player_id: PlayerId(black_player.id),
+          red_player_id,
+          black_player_id,
           red_player: red_player.into(),
           black_player: black_player.into(),
           config: message::GameConfig {
@@ -1782,7 +1795,11 @@ impl<R: Rng> Session<R> {
           #[cfg(feature = "test")]
           message::Request::AuthTest { name } => self.auth_test(state, name).await?,
           message::Request::SignOut => self.sign_out(state).await,
-          message::Request::Create { config, opponent } => self.create(state, config, opponent).await?,
+          message::Request::Create {
+            config,
+            opponent,
+            color,
+          } => self.create(state, config, opponent, color).await?,
           message::Request::Close { game_id } => self.close(state, game_id).await?,
           message::Request::Join { game_id } => self.join(state, game_id).await?,
           message::Request::Subscribe { game_id } => self.subscribe(state, game_id).await?,

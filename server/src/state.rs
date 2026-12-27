@@ -81,6 +81,8 @@ pub struct OpenGame {
   pub config: GameConfig,
   /// The only player allowed to join, if set.
   pub opponent_id: Option<PlayerId>,
+  /// The color of the creator.
+  pub color: Player,
 }
 
 #[derive(Debug)]

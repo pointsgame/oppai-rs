@@ -154,6 +154,7 @@ impl Bot {
     Request::Create {
       config: self.config.game.clone(),
       opponent: self.config.opponent.clone(),
+      color: self.config.color,
     }
   }
 

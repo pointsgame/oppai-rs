@@ -137,6 +137,12 @@ pub struct OpenGame {
   pub config: GameConfig,
   /// The only player allowed to join, if set.
   pub opponent_id: Option<PlayerId>,
+  /// The color of the creator.
+  pub color: Color,
+}
+
+fn default_color() -> Color {
+  Color::Red
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -193,6 +199,9 @@ pub enum Request {
     /// Nickname of the only player allowed to join.
     #[serde(default)]
     opponent: Option<String>,
+    /// The color of the creator. Red moves first.
+    #[serde(default = "default_color")]
+    color: Color,
   },
   /// Close an open game.
   Close {

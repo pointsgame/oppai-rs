@@ -621,3 +621,43 @@ async fn game_with_delay_times_out_after_the_delay() {
     Some(db::GameResult::TimeOutBlack)
   );
 }
+
+#[tokio::test]
+async fn creator_plays_the_chosen_color() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let creator = PlayerId(shared.db.create_bot("creator".to_string(), vec![1]).await.unwrap().id);
+  let joiner = PlayerId(shared.db.create_bot("joiner".to_string(), vec![2]).await.unwrap().id);
+  let session = |player_id| {
+    let mut session = Session::new(shared.clone(), make_rng::<StdRng>());
+    session.player_id = Some(player_id);
+    session
+  };
+
+  // Clients that don't choose move first.
+  for (color, red, black) in [
+    ("", creator, joiner),
+    (r#","color":"Red""#, creator, joiner),
+    (r#","color":"Black""#, joiner, creator),
+  ] {
+    let request = format!(
+      r#"{{"command":"Create","config":{{"size":{{"width":16,"height":16}},"time":{{"total":60,"increment":5}},"opening":"Cross"}}{color}}}"#
+    );
+    let message::Request::Create {
+      config,
+      opponent,
+      color,
+    } = serde_json::from_str(&request).unwrap()
+    else {
+      unreachable!()
+    };
+    session(creator).create(&state, config, opponent, color).await.unwrap();
+    let game_id = *state.open_games.pin().keys().next().unwrap();
+    session(joiner).join(&state, game_id).await.unwrap();
+
+    let game = state.games.pin().get(&game_id).cloned().unwrap();
+    assert_eq!((game.red_player_id, game.black_player_id), (red, black));
+    let saved = shared.db.get_game(game_id.0).await.unwrap().game;
+    assert_eq!((saved.red_player_id, saved.black_player_id), (red.0, black.0));
+  }
+}

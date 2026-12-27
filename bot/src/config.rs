@@ -2,6 +2,7 @@ use burn::tensor::Device;
 use clap::{Arg, Command, value_parser};
 use oppai_ais::cli::*;
 use oppai_ais::oppai::Config as AIConfig;
+use oppai_field::player::Player;
 use oppai_initial::initial::InitialPosition;
 use oppai_zero_burn::{
   device::{DEVICE_HELP, parse_device},
@@ -17,6 +18,7 @@ pub struct Config {
   pub token: String,
   pub game: GameConfig,
   pub opponent: Option<String>,
+  pub color: Player,
   pub time_divisor: u32,
   pub time_gap: Duration,
   pub max_move_time: Option<Duration>,
@@ -110,6 +112,14 @@ pub fn cli_parse() -> Config {
         .long("opponent")
         .help("Nickname of the only player allowed to join the game")
         .num_args(1),
+    )
+    .arg(
+      Arg::new("color")
+        .long("color")
+        .help("Color the bot plays. Red moves first")
+        .num_args(1)
+        .value_parser(["red", "black"])
+        .default_value("red"),
     )
     .arg(
       Arg::new("time-divisor")
@@ -243,6 +253,11 @@ pub fn cli_parse() -> Config {
       opening,
     },
     opponent: matches.get_one::<String>("opponent").cloned(),
+    color: match matches.get_one::<String>("color").unwrap().as_str() {
+      "red" => Player::Red,
+      "black" => Player::Black,
+      _ => unreachable!(),
+    },
     time_divisor: matches.get_one("time-divisor").copied().unwrap(),
     time_gap: duration("time-gap"),
     max_move_time: matches
