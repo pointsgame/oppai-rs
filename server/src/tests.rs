@@ -4,16 +4,21 @@ use std::time::Duration;
 use uuid::Uuid;
 
 fn shared() -> Arc<SessionShared> {
+  shared_with_issuer("https://example.invalid".to_string())
+}
+
+fn shared_with_issuer(issuer_url: String) -> Arc<SessionShared> {
   Arc::new(SessionShared {
     db: db::InMemoryDb::default(),
     http_client: reqwest::Client::new(),
     cookie_key: Key::generate(),
     oidc: config::OidcConfig {
-      issuer_url: openidconnect::IssuerUrl::new("https://example.invalid".to_string()).unwrap(),
+      issuer_url: openidconnect::IssuerUrl::new(issuer_url).unwrap(),
       client_id: openidconnect::ClientId::new("test".to_string()),
       client_secret: None,
       redirect_url: openidconnect::RedirectUrl::new("https://example.invalid/".to_string()).unwrap(),
     },
+    provider_metadata: std::sync::Mutex::new(None),
     shutdown: CancellationToken::new(),
     tasks: TaskTracker::new(),
   })
@@ -409,4 +414,57 @@ async fn downtime_is_never_charged() {
     assert_clocks(clocks, (50.0, 60.0));
     assert_clocks(replayed_clocks(&shared, id).await, clocks);
   }
+}
+
+#[tokio::test]
+async fn provider_metadata_is_cached_for_a_while() {
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  // An OIDC provider that counts discoveries.
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let issuer = format!("http://{}", listener.local_addr().unwrap());
+  let shared = shared_with_issuer(issuer.clone());
+  let discoveries = Arc::new(AtomicUsize::new(0));
+  let counter = discoveries.clone();
+  tokio::spawn(async move {
+    loop {
+      let (mut stream, _) = listener.accept().await.unwrap();
+      let mut request = [0; 4096];
+      let length = stream.read(&mut request).await.unwrap();
+      let body = if request[..length].starts_with(b"GET /jwks") {
+        r#"{"keys":[]}"#.to_string()
+      } else {
+        counter.fetch_add(1, Ordering::SeqCst);
+        serde_json::json!({
+          "issuer": issuer,
+          "authorization_endpoint": format!("{issuer}/auth"),
+          "jwks_uri": format!("{issuer}/jwks"),
+          "response_types_supported": ["code"],
+          "subject_types_supported": ["public"],
+          "id_token_signing_alg_values_supported": ["RS256"],
+        })
+        .to_string()
+      };
+      let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+      );
+      stream.write_all(response.as_bytes()).await.unwrap();
+    }
+  });
+  let discoveries = || discoveries.load(Ordering::SeqCst);
+
+  shared.provider_metadata(false).await.unwrap();
+  shared.provider_metadata(false).await.unwrap();
+  assert_eq!(discoveries(), 1);
+
+  shared.provider_metadata(true).await.unwrap();
+  shared.provider_metadata(false).await.unwrap();
+  assert_eq!(discoveries(), 2);
+
+  shared.provider_metadata.lock().unwrap().as_mut().unwrap().0 -= PROVIDER_METADATA_TTL;
+  shared.provider_metadata(false).await.unwrap();
+  shared.provider_metadata(false).await.unwrap();
+  assert_eq!(discoveries(), 3);
 }

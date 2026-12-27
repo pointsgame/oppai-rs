@@ -10,8 +10,9 @@ use futures_util::{
 use ids::*;
 use itertools::Itertools;
 use openidconnect::{
-  AccessTokenHash, AuthorizationCode, CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, Nonce,
-  OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, Scope, TokenResponse,
+  AccessTokenHash, AuthorizationCode, ClaimsVerificationError, CsrfToken, EndpointMaybeSet, EndpointNotSet,
+  EndpointSet, Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, Scope, SignatureVerificationError,
+  TokenResponse,
   core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
 };
 use oppai_field::{field::Field, player::Player};
@@ -188,6 +189,10 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// the server stops. Must be longer than `CLOSE_TIMEOUT`.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the metadata of the OIDC provider is used before asking for it
+/// again.
+const PROVIDER_METADATA_TTL: Duration = Duration::from_secs(5 * 60);
+
 /// Generates a random bot token. Only its hash is stored, so it's shown once.
 fn generate_bot_token<R: Rng>(rng: &mut R) -> String {
   hex::encode(rng.random::<[u8; 32]>())
@@ -218,6 +223,9 @@ struct SessionShared {
   http_client: reqwest::Client,
   cookie_key: Key,
   oidc: config::OidcConfig,
+  /// The metadata of the OIDC provider with its signing keys, and when it was
+  /// requested.
+  provider_metadata: std::sync::Mutex<Option<(Instant, CoreProviderMetadata)>>,
   /// Cancelled when the server stops. Whatever changes games must finish what
   /// it has started, but not start anything new.
   shutdown: CancellationToken,
@@ -226,6 +234,24 @@ struct SessionShared {
 }
 
 impl SessionShared {
+  /// The metadata of the OIDC provider, cached for a short time. `refresh`
+  /// requests it again even if it's cached.
+  async fn provider_metadata(&self, refresh: bool) -> Result<CoreProviderMetadata> {
+    if !refresh
+      && let Some((requested_at, metadata)) = &*self.provider_metadata.lock().unwrap()
+      && requested_at.elapsed() < PROVIDER_METADATA_TTL
+    {
+      return Ok(metadata.clone());
+    }
+
+    // Not under the lock, so that a slow request doesn't hold up others. At
+    // worst a few of them are made at once.
+    let requested_at = Instant::now();
+    let metadata = CoreProviderMetadata::discover_async(self.oidc.issuer_url.clone(), &self.http_client).await?;
+    *self.provider_metadata.lock().unwrap() = Some((requested_at, metadata.clone()));
+    Ok(metadata)
+  }
+
   /// Ends a game by resignation or agreement. Must be called under the
   /// game's lock, so that no move or other result comes in between. The
   /// result is saved first, so if that fails the game goes on.
@@ -425,11 +451,9 @@ impl<R: Rng> Session<R> {
       .ok_or_else(|| anyhow::anyhow!("unauthorized connection {}", self.connection_id))
   }
 
-  async fn oidc_client(&self) -> Result<OidcClient> {
-    let provider_metadata =
-      CoreProviderMetadata::discover_async(self.shared.oidc.issuer_url.clone(), &self.shared.http_client).await?;
+  async fn oidc_client(&self, refresh: bool) -> Result<OidcClient> {
     let client = CoreClient::from_provider_metadata(
-      provider_metadata,
+      self.shared.provider_metadata(refresh).await?,
       self.shared.oidc.client_id.clone(),
       self.shared.oidc.client_secret.clone(),
     )
@@ -439,7 +463,7 @@ impl<R: Rng> Session<R> {
 
   async fn get_auth_url(&mut self, state: &State, remember_me: bool) -> Result<()> {
     let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-    let oidc_client = self.oidc_client().await?;
+    let oidc_client = self.oidc_client(false).await?;
     let (auth_url, csrf_state, nonce) = oidc_client
       .authorize_url(
         CoreAuthenticationFlow::AuthorizationCode,
@@ -491,7 +515,7 @@ impl<R: Rng> Session<R> {
       anyhow::bail!("invalid csrf token for connection {}", self.connection_id);
     }
 
-    let oidc_client = self.oidc_client().await?;
+    let mut oidc_client = self.oidc_client(false).await?;
 
     let token_response = oidc_client
       .exchange_code(AuthorizationCode::new(oidc_code))?
@@ -505,6 +529,16 @@ impl<R: Rng> Session<R> {
         self.connection_id
       )
     })?;
+    // The provider might have changed its keys since they were cached.
+    let unknown_key = matches!(
+      id_token.claims(&oidc_client.id_token_verifier(), &auth_state.nonce),
+      Err(ClaimsVerificationError::SignatureVerification(
+        SignatureVerificationError::NoMatchingKey
+      ))
+    );
+    if unknown_key {
+      oidc_client = self.oidc_client(true).await?;
+    }
     let id_token_verifier = oidc_client.id_token_verifier();
     let claims = id_token.claims(&id_token_verifier, &auth_state.nonce)?;
 
@@ -1949,6 +1983,7 @@ async fn main() -> Result<()> {
     http_client,
     cookie_key: config.cookie_key,
     oidc: config.oidc,
+    provider_metadata: std::sync::Mutex::new(None),
     shutdown: CancellationToken::new(),
     tasks: TaskTracker::new(),
   });
