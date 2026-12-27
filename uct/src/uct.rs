@@ -6,17 +6,22 @@ use rand::distr::{Distribution, StandardUniform};
 use rand::seq::SliceRandom;
 use rand::{Rng, RngExt, SeedableRng};
 use std::{
-  mem::{self, ManuallyDrop},
-  ptr,
-  sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, Ordering},
+  iter,
+  sync::{
+    OnceLock,
+    atomic::{AtomicI32, AtomicU32, Ordering},
+  },
 };
 use strum::{EnumString, VariantNames};
-use thin_vec::ThinVec;
 
 /// Value stored in `visits`/`wins` to mark a node as decided (lost or won).
 /// Sits below `u32::MAX` so concurrent additions on an already-decided
 /// node can't wrap around to a small number.
 const VISITS_LIMIT: u32 = u32::MAX - 64;
+
+/// How many children a node gets at first. Every next batch doubles their
+/// number.
+const BATCH_SIZE: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumString, VariantNames)]
 pub enum UcbType {
@@ -70,18 +75,30 @@ impl Default for UctConfig {
   }
 }
 
-struct UctNode {
+/// A part of a node's children.
+///
+/// Nearly all nodes are visited only a few times, so creating a child for every
+/// possible move at once would leave nearly all of them unused. Instead they are
+/// created in batches of random moves, a new one only when the search is about to
+/// try a move that has no child yet, see [`UctRoot::uct_select`]. Since unvisited
+/// children differ by nothing but their random order, the search is the same as
+/// if all of them existed from the beginning.
+///
+/// Batches are linked rather than kept in one growing list because other threads
+/// may be using the nodes, so they can't be moved.
+#[derive(Clone)]
+struct Batch {
+  /// Empty in the last batch when there are no possible moves left.
+  nodes: Box<[UctNode]>,
+  next: OnceLock<Box<Batch>>,
+}
+
+pub(crate) struct UctNode {
   wins: AtomicU32,
   draws: AtomicU32,
   visits: AtomicU32,
   pos: u32,
-  children: AtomicPtr<()>,
-}
-
-impl Drop for UctNode {
-  fn drop(&mut self) {
-    self.clear_children();
-  }
+  children: OnceLock<Box<Batch>>,
 }
 
 impl Clone for UctNode {
@@ -91,12 +108,7 @@ impl Clone for UctNode {
       draws: AtomicU32::new(self.draws.load(Ordering::SeqCst)),
       visits: AtomicU32::new(self.visits.load(Ordering::SeqCst)),
       pos: self.pos,
-      children: unsafe {
-        self.get_children().map_or(AtomicPtr::default(), |children| {
-          let children = ManuallyDrop::new(ThinVec::from(children));
-          AtomicPtr::new(mem::transmute::<ManuallyDrop<ThinVec<UctNode>>, *mut ()>(children))
-        })
-      },
+      children: self.children.clone(),
     }
   }
 }
@@ -108,7 +120,7 @@ impl UctNode {
       draws: AtomicU32::new(0),
       visits: AtomicU32::new(0),
       pos: pos as u32,
-      children: AtomicPtr::default(),
+      children: OnceLock::new(),
     }
   }
 
@@ -116,37 +128,25 @@ impl UctNode {
     self.pos as Pos
   }
 
-  unsafe fn get_children<'a>(&'a self) -> Option<&'a [UctNode]> {
-    let ptr = self.children.load(Ordering::Relaxed);
-    if ptr.is_null() {
-      None
-    } else {
-      unsafe {
-        let children = mem::transmute::<*mut (), ManuallyDrop<ThinVec<UctNode>>>(ptr);
-        Some(mem::transmute::<&[UctNode], &'a [UctNode]>(children.as_slice()))
-      }
-    }
+  fn batches(&self) -> impl Iterator<Item = &Batch> {
+    iter::successors(self.children.get(), |batch| batch.next.get()).map(Box::as_ref)
   }
 
-  fn clear_children(&self) -> Option<ThinVec<UctNode>> {
-    let ptr = self.children.swap(ptr::null_mut(), Ordering::Relaxed);
-    if ptr.is_null() {
-      None
-    } else {
-      Some(unsafe { mem::transmute::<*mut (), ThinVec<UctNode>>(ptr) })
-    }
+  /// The children created so far.
+  pub fn children(&self) -> impl Iterator<Item = &UctNode> {
+    self.batches().flat_map(|batch| batch.nodes.iter())
   }
 
-  pub fn set_children(&self, children: ThinVec<UctNode>) {
-    let ptr = unsafe { mem::transmute::<ThinVec<UctNode>, *mut ()>(children) };
-    let result = self
-      .children
-      .compare_exchange(ptr::null_mut(), ptr, Ordering::Relaxed, Ordering::Relaxed);
-    if result.is_err() {
-      unsafe {
-        mem::transmute::<*mut (), ThinVec<UctNode>>(ptr);
+  /// Takes the child with the given move out of the node.
+  fn into_child(mut self, pos: Pos) -> Option<UctNode> {
+    let mut batch = self.children.take();
+    while let Some(Batch { nodes, mut next }) = batch.map(|batch| *batch) {
+      if let Some(node) = nodes.into_iter().find(|node| node.get_pos() == pos) {
+        return Some(node);
       }
+      batch = next.take();
     }
+    None
   }
 
   pub fn get_visits(&self) -> u32 {
@@ -188,7 +188,7 @@ impl UctNode {
 
 pub struct UctRoot {
   config: UctConfig,
-  node: Option<UctNode>,
+  pub(crate) node: Option<UctNode>,
   player: Player,
   moves_count: usize,
   hash: Hash,
@@ -241,22 +241,22 @@ impl UctRoot {
     self.wave_pruning.init(field, self.config.radius);
   }
 
-  fn expand_node<R: Rng>(node: &mut UctNode, moves: &mut Vec<Pos>, rng: &mut R) {
-    if let Some(mut children) = node.clear_children() {
-      for child in children.iter_mut() {
-        UctRoot::expand_node(child, moves, rng);
-      }
-      moves.shuffle(rng);
-      // Extending alone would double the capacity of the list.
-      children.reserve_exact(moves.len());
-      children.extend(moves.iter().copied().map(UctNode::new));
-      node.set_children(children);
-    } else if node.get_visits() >= VISITS_LIMIT {
+  /// Prepares a reused tree for the moves that have become possible since it was
+  /// built: nodes that had a child for every possible move may get more.
+  fn reopen_node(node: &mut UctNode) {
+    let mut link = &mut node.children;
+    while link.get().is_some_and(|batch| !batch.nodes.is_empty()) {
+      let batch = link.get_mut().unwrap();
+      batch.nodes.iter_mut().for_each(UctRoot::reopen_node);
+      link = &mut batch.next;
+    }
+    link.take();
+    if node.children.get().is_none() && node.get_visits() >= VISITS_LIMIT {
       node.clear_stats();
     }
   }
 
-  fn update<R: Rng>(&mut self, field: &mut Field, player: Player, rng: &mut R) {
+  fn update(&mut self, field: &mut Field, player: Player) {
     if self.node.is_some() && field.hash_at(self.moves_count) != Some(self.hash) {
       self.clear();
     }
@@ -272,7 +272,7 @@ impl UctRoot {
             self.clear();
             self.init(field, player);
           } else if let Some(node) = self.node.as_mut() {
-            let mut added_moves = self.wave_pruning.update(field, last_moves_count, self.config.radius);
+            let added_moves = self.wave_pruning.update(field, last_moves_count, self.config.radius);
             debug!(
               "Added into consideration moves: {:?}.",
               added_moves
@@ -280,7 +280,7 @@ impl UctRoot {
                 .map(|&pos| (field.to_x(pos), field.to_y(pos)))
                 .collect::<Vec<(u32, u32)>>()
             );
-            UctRoot::expand_node(node, &mut added_moves, rng);
+            UctRoot::reopen_node(node);
             match self.config.komi_type {
               UctKomiType::Static => self.komi = AtomicI32::new(field.score(self.player)),
               UctKomiType::Dynamic => {
@@ -305,24 +305,18 @@ impl UctRoot {
           self.init(field, player);
           break;
         }
-        if let Some(children) = self.node.take().and_then(|node| node.clear_children()) {
-          if let Some(node) = children.into_iter().find(|node| node.get_pos() == next_pos) {
-            debug!(
-              "Node found for move ({}, {}).",
-              field.to_x(node.get_pos()),
-              field.to_y(node.get_pos())
-            );
-            self.node = Some(node);
-            self.moves_count += 1;
-            self.player = self.player.next();
-            self.hash = field.hash();
-            if self.config.komi_type == UctKomiType::Dynamic {
-              self.komi = AtomicI32::new(-self.komi.load(Ordering::Relaxed));
-            }
-          } else {
-            self.clear();
-            self.init(field, player);
-            break;
+        if let Some(node) = self.node.take().and_then(|node| node.into_child(next_pos)) {
+          debug!(
+            "Node found for move ({}, {}).",
+            field.to_x(node.get_pos()),
+            field.to_y(node.get_pos())
+          );
+          self.node = Some(node);
+          self.moves_count += 1;
+          self.player = self.player.next();
+          self.hash = field.hash();
+          if self.config.komi_type == UctKomiType::Dynamic {
+            self.komi = AtomicI32::new(-self.komi.load(Ordering::Relaxed));
           }
         } else {
           self.clear();
@@ -409,48 +403,78 @@ impl UctRoot {
     win_rate + uct
   }
 
-  fn create_children<R: Rng>(field: &Field, possible_moves: &mut [Pos], node: &UctNode, rng: &mut R) {
-    possible_moves.shuffle(rng);
-    let mut moves = possible_moves
-      .iter()
-      .copied()
-      .filter(|&pos| field.cell(pos).is_putting_allowed())
-      .peekable();
-    if moves.peek().is_none() {
-      return;
+  /// Creates one more batch of children for random possible moves that don't have
+  /// them yet, an empty one if there are no such moves.
+  fn add_children<R: Rng>(field: &Field, possible_moves: &mut [Pos], node: &UctNode, rng: &mut R) {
+    let mut link = &node.children;
+    let mut present = Vec::new();
+    while let Some(batch) = link.get() {
+      present.extend(batch.nodes.iter().map(|child| child.pos));
+      link = &batch.next;
     }
-    let mut children = moves.map(UctNode::new).collect::<ThinVec<UctNode>>();
-    // The number of moves isn't known in advance, so collecting them leaves up
-    // to a half of the list unused, and nearly all of the tree's memory is these
-    // lists.
-    children.shrink_to_fit();
-    node.set_children(children);
-  }
-
-  fn uct_select<'a>(&self, node: &'a UctNode) -> Option<&'a UctNode> {
-    let node_visits_ln = (node.get_visits() as f64).ln();
-    let mut best_uct = 0f64;
-    let mut result = None;
-    let children = unsafe { node.get_children() };
-    for child in children.iter().flat_map(|children| children.iter()) {
-      let visits = child.get_visits();
-      let wins = child.get_wins();
-      let uct_value = if visits >= VISITS_LIMIT {
-        if wins >= VISITS_LIMIT {
-          return Some(child);
-        }
-        -1f64
-      } else if visits == 0 {
-        self.config.fpu
-      } else {
-        self.ucb(node_visits_ln, child, self.config.ucb_type)
-      };
-      if uct_value > best_uct {
-        best_uct = uct_value;
-        result = Some(child);
+    present.sort_unstable();
+    let size = present.len().max(BATCH_SIZE);
+    let mut nodes = Vec::with_capacity(size.min(possible_moves.len()));
+    // Shuffle only as many moves as it takes to fill the batch.
+    for i in 0..possible_moves.len() {
+      if nodes.len() == size {
+        break;
+      }
+      possible_moves.swap(i, rng.random_range(i..possible_moves.len()));
+      let pos = possible_moves[i];
+      if field.cell(pos).is_putting_allowed() && present.binary_search(&(pos as u32)).is_err() {
+        nodes.push(UctNode::new(pos));
       }
     }
-    result
+    // If another thread has added a batch in the meantime, this one is dropped.
+    let _ = link.set(Box::new(Batch {
+      nodes: nodes.into_boxed_slice(),
+      next: OnceLock::new(),
+    }));
+  }
+
+  /// Selects the child to descend into, creating more children when it's the turn
+  /// of a move that doesn't have one yet: when no existing child is better than
+  /// an unvisited one. In particular `None`, which means that every move loses,
+  /// is only returned when all possible moves have been tried.
+  fn uct_select<'a, R: Rng>(
+    &self,
+    field: &Field,
+    node: &'a UctNode,
+    possible_moves: &mut [Pos],
+    rng: &mut R,
+  ) -> Option<&'a UctNode> {
+    loop {
+      let node_visits_ln = (node.get_visits() as f64).ln();
+      let mut best_uct = 0f64;
+      let mut result = None;
+      let mut complete = false;
+      for batch in node.batches() {
+        for child in &batch.nodes {
+          let visits = child.get_visits();
+          let wins = child.get_wins();
+          let uct_value = if visits >= VISITS_LIMIT {
+            if wins >= VISITS_LIMIT {
+              return Some(child);
+            }
+            -1f64
+          } else if visits == 0 {
+            self.config.fpu
+          } else {
+            self.ucb(node_visits_ln, child, self.config.ucb_type)
+          };
+          if uct_value > best_uct {
+            best_uct = uct_value;
+            result = Some(child);
+          }
+        }
+        complete = batch.nodes.is_empty();
+      }
+      if complete || best_uct >= self.config.fpu {
+        return result;
+      }
+      UctRoot::add_children(field, possible_moves, node, rng);
+    }
   }
 
   fn play_simulation_rec<R: Rng>(
@@ -467,10 +491,7 @@ impl UctRoot {
       node.add_visits();
       UctRoot::play_random_game(field, player, rng, possible_moves, komi)
     } else {
-      if unsafe { node.get_children() }.is_none() {
-        UctRoot::create_children(field, possible_moves, node, rng)
-      }
-      if let Some(next) = self.uct_select(node) {
+      if let Some(next) = self.uct_select(field, node, possible_moves, rng) {
         let pos = next.get_pos();
         field.put_point(pos, player);
         if common::is_last_move_stupid(field, pos, player) {
@@ -586,7 +607,7 @@ impl UctRoot {
         .collect::<Vec<(u32, u32, Player)>>()
     );
     debug!("Next random u64: {}.", rng.random::<u64>());
-    self.update(field, player, rng);
+    self.update(field, player);
     info!(
       "Komi is {}, type is {:?}.",
       self.komi.load(Ordering::Relaxed),
@@ -635,8 +656,7 @@ impl UctRoot {
     let mut moves = Vec::new();
     let winrate = if let Some(ref root) = self.node {
       let root_visits_ln = (root.get_visits() as f64).ln();
-      let children = unsafe { root.get_children() };
-      for child in children.iter().flat_map(|children| children.iter()) {
+      for child in root.children() {
         let uct_value = if child.get_visits() > 0 {
           self.ucb(root_visits_ln, child, UcbType::Winrate)
         } else {

@@ -7299,7 +7299,6 @@ dependencies = [
  "rand 0.10.3",
  "rand_xoshiro 0.8.1",
  "strum 0.28.0",
- "thin-vec",
 ]
 
 [[package]]
@@ -10274,12 +10273,6 @@ name = "textdistance"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa672c55ab69f787dbc9126cc387dbe57fdd595f585e4524cf89018fa44ab819"
-
-[[package]]
-name = "thin-vec"
-version = "0.2.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6a4b9ba8738cb4a4f399d37e266becfd475e75eb73425b87a05a2f2039ba63e"
 
 [[package]]
 name = "thiserror"
