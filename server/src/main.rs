@@ -329,17 +329,15 @@ impl SessionShared {
   }
 
   /// Announces the result of a game and the new ratings.
-  async fn announce_result(state: &State, game_id: GameId, game: &Game, finished: FinishedGame, to_everyone: bool) {
-    let response = message::Response::GameResult {
-      game_id,
-      time_left: finished.time_left,
-      result: finished.result,
-    };
-    if to_everyone {
-      state.send_to_all(response).await;
-    } else {
-      state.send_to_watchers(game_id, response).await;
-    }
+  async fn announce_result(state: &State, game_id: GameId, game: &Game, finished: FinishedGame) {
+    // Not only to the watchers, since everyone has the game in the list.
+    state
+      .send_to_all(message::Response::GameResult {
+        game_id,
+        time_left: finished.time_left,
+        result: finished.result,
+      })
+      .await;
 
     if let Some((red_player, black_player)) = finished.players {
       state
@@ -418,7 +416,7 @@ fn spawn_timeout_task(
       time_left,
       players,
     };
-    SessionShared::announce_result(&state, game_id, &game, finished, true).await;
+    SessionShared::announce_result(&state, game_id, &game, finished).await;
   })
 }
 
@@ -1455,6 +1453,8 @@ impl<R: Rng> Session<R> {
     }
     game_state.last_move_time = now;
     game_state.last_move_timestamp = timestamp;
+    // An offer is valid until the next move. The clients drop it on their own.
+    game_state.draw_offer = None;
 
     if result.is_some() {
       game_state.finished = true;
@@ -1500,7 +1500,7 @@ impl<R: Rng> Session<R> {
         time_left,
         players,
       };
-      SessionShared::announce_result(state, game_id, &game, finished, false).await;
+      SessionShared::announce_result(state, game_id, &game, finished).await;
     }
 
     Ok(())
@@ -1536,7 +1536,7 @@ impl<R: Rng> Session<R> {
     let finished = self.shared.finish(state, game_id, &mut game_state, result).await?;
     drop(game_state);
 
-    SessionShared::announce_result(state, game_id, &game, finished, false).await;
+    SessionShared::announce_result(state, game_id, &game, finished).await;
 
     Ok(())
   }
@@ -1572,7 +1572,7 @@ impl<R: Rng> Session<R> {
       let finished = self.shared.finish(state, game_id, &mut game_state, result).await?;
       drop(game_state);
 
-      SessionShared::announce_result(state, game_id, &game, finished, false).await;
+      SessionShared::announce_result(state, game_id, &game, finished).await;
     } else {
       // Make an offer or cancel own one.
       let offer = game_state.draw_offer.is_none();
@@ -1583,6 +1583,7 @@ impl<R: Rng> Session<R> {
           game_id: game_id.0,
           player: player.into(),
           offer,
+          moves_count: game_state.field.moves_count() as i16,
           timestamp: primitive(SystemTime::now()),
         })
         .await?;

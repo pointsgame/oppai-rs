@@ -275,13 +275,14 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
   async fn create_draw_offer(&self, draw_offer: DrawOffer) -> Result<()> {
     sqlx::query(
       "
-INSERT INTO draw_offers (game_id, player, offer, \"timestamp\")
-VALUES ($1, $2, $3, $4)
+INSERT INTO draw_offers (game_id, player, offer, moves_count, \"timestamp\")
+VALUES ($1, $2, $3, $4, $5)
 ",
     )
     .bind(draw_offer.game_id)
     .bind(draw_offer.player)
     .bind(draw_offer.offer)
+    .bind(draw_offer.moves_count)
     .bind(draw_offer.timestamp)
     .execute(&self.pool)
     .await
@@ -364,10 +365,12 @@ WHERE nickname = $1
       .fetch_all(&self.pool)
       .await?;
 
-      // The last offer or cancellation tells whether an offer is pending.
+      // The last offer or cancellation after the last move tells whether an
+      // offer is pending.
       let last_offer: Option<(Color, Option<bool>)> =
-        sqlx::query_as("SELECT player, offer FROM draw_offers WHERE game_id = $1 ORDER BY \"timestamp\" DESC LIMIT 1")
+        sqlx::query_as("SELECT player, offer FROM draw_offers WHERE game_id = $1 AND moves_count = $2 ORDER BY \"timestamp\" DESC LIMIT 1")
           .bind(game.id)
+          .bind(moves.len() as i16)
           .fetch_optional(&self.pool)
           .await?;
 

@@ -252,6 +252,7 @@ impl Db for InMemoryDb {
             .draw_offers
             .get(&game.id)
             .and_then(|offers| offers.last())
+            .filter(|offer| offer.moves_count as usize == state.moves.get(&game.id).map_or(0, Vec::len))
             .and_then(|offer| offer.offer.then_some(offer.player)),
         })
         .collect(),

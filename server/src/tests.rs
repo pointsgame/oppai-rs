@@ -132,6 +132,7 @@ async fn restores_unfinished_games() {
       game_id: recent,
       player: db::Color::Black,
       offer: true,
+      moves_count: 5,
       timestamp: primitive(SystemTime::now()),
     })
     .await
@@ -467,4 +468,42 @@ async fn provider_metadata_is_cached_for_a_while() {
   shared.provider_metadata(false).await.unwrap();
   shared.provider_metadata(false).await.unwrap();
   assert_eq!(discoveries(), 3);
+}
+
+#[tokio::test]
+async fn draw_offer_is_valid_until_the_next_move() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let red = shared.db.create_bot("red".to_string(), vec![1]).await.unwrap().id;
+  let black = shared.db.create_bot("black".to_string(), vec![2]).await.unwrap().id;
+  let minute = Duration::from_secs(60);
+  let id = save_game(&shared, red, black, Duration::ZERO, minute, &[]).await;
+  restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
+  let pending = async |state: &State| {
+    let game = state.games.pin().get(&GameId(id)).cloned().unwrap();
+    game.state.read().await.draw_offer
+  };
+  let draw = async |player| {
+    let mut session = Session::new(shared.clone(), make_rng::<StdRng>());
+    session.player_id = Some(PlayerId(player));
+    session.draw(&state, GameId(id)).await.unwrap();
+  };
+  let restored = async || {
+    let state = Arc::new(State::default());
+    restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
+    pending(&state).await
+  };
+
+  draw(red).await;
+  assert_eq!(pending(&state).await, Some(Player::Red));
+  assert_eq!(restored().await, Some(Player::Red));
+
+  put_point(&shared, &state, id, red, 0).await;
+  assert_eq!(pending(&state).await, None);
+  assert_eq!(restored().await, None);
+
+  // This is a new offer rather than an agreement to the old one.
+  draw(black).await;
+  assert_eq!(pending(&state).await, Some(Player::Black));
+  assert_eq!(restored().await, Some(Player::Black));
 }

@@ -169,6 +169,8 @@ pub struct DrawOffer {
   pub game_id: Uuid,
   pub player: Color,
   pub offer: bool,
+  /// How many moves the game had. The offer is valid until the next move.
+  pub moves_count: i16,
   pub timestamp: PrimitiveDateTime,
 }
 
@@ -183,7 +185,7 @@ pub struct GameWithMoves {
 pub struct UnfinishedGame {
   pub game: Game,
   pub moves: Vec<Move>,
-  /// The player whose draw offer is pending.
+  /// The player whose draw offer is pending, made after the last move.
   pub draw_offer: Option<Color>,
 }
 
