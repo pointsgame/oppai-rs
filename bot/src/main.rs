@@ -18,13 +18,14 @@ use std::{
   fs::File,
   io::Read,
   path::Path,
+  process::ExitCode,
   sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
   },
   time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_tungstenite::{
   connect_async,
   tungstenite::{Message, client::IntoClientRequest, http::header::AUTHORIZATION},
@@ -91,6 +92,20 @@ struct Bot {
   config: Config,
   ai: AiHandle,
   phase: Phase,
+  /// Becomes true on Ctrl-C.
+  stop: watch::Receiver<bool>,
+}
+
+/// Waits for Ctrl-C. Returns immediately if it was already pressed.
+async fn stop_requested(stop: &mut watch::Receiver<bool>) {
+  let _ = stop.wait_for(|&stop| stop).await;
+}
+
+/// The exit code of the bot stopped by Ctrl-C before its game ended, the one a
+/// process killed by SIGINT reports.
+fn stopped() -> ExitCode {
+  log::info!("Stopped");
+  ExitCode::from(130)
 }
 
 type WsSink = futures_util::stream::SplitSink<
@@ -106,12 +121,12 @@ async fn send(sink: &mut WsSink, request: &Request) -> Result<()> {
 }
 
 impl Bot {
-  async fn run(&mut self) -> Result<()> {
+  async fn run(&mut self) -> Result<ExitCode> {
     let mut failures = 0;
     loop {
       let mut progressed = false;
       match self.session(&mut progressed).await {
-        Ok(()) => return Ok(()),
+        Ok(code) => return Ok(code),
         Err(error) if error.is::<Fatal>() => return Err(error),
         Err(error) => {
           if progressed {
@@ -122,7 +137,11 @@ impl Bot {
             return Err(error.context("giving up reconnecting"));
           }
           log::warn!("Connection lost: {:#}. Reconnecting in {:?}", error, RECONNECT_DELAY);
-          tokio::time::sleep(RECONNECT_DELAY).await;
+          // The server itself closes open games of disconnected players.
+          tokio::select! {
+            _ = tokio::time::sleep(RECONNECT_DELAY) => {}
+            _ = stop_requested(&mut self.stop) => return Ok(stopped()),
+          }
         }
       }
     }
@@ -135,10 +154,12 @@ impl Bot {
     }
   }
 
-  /// Serves a single connection until the game ends (`Ok`) or the connection
-  /// breaks (`Err`). `progressed` is set once the server accepts the game, so
+  /// Serves a single connection until the game ends or the bot is stopped
+  /// (`Ok`), or the connection breaks (`Err`). On Ctrl-C an open game is closed
+  /// first, while a started one is left to be resumed by the next run.
+  /// `progressed` is set once the server accepts the game, so
   /// that only failures in a row count against the reconnect attempts.
-  async fn session(&mut self, progressed: &mut bool) -> Result<()> {
+  async fn session(&mut self, progressed: &mut bool) -> Result<ExitCode> {
     let mut request = self
       .config
       .url
@@ -149,7 +170,10 @@ impl Bot {
       .parse()
       .map_err(|_| Fatal("invalid characters in the bot token".to_string()))?;
     request.headers_mut().insert(AUTHORIZATION, authorization);
-    let (ws, _) = connect_async(request).await?;
+    let (ws, _) = tokio::select! {
+      connection = connect_async(request) => connection?,
+      _ = stop_requested(&mut self.stop) => return Ok(stopped()),
+    };
     let (mut sink, mut stream) = ws.split();
 
     let mut player_id = None;
@@ -158,6 +182,8 @@ impl Bot {
     let mut ping = tokio::time::interval(PING_INTERVAL);
     // The server answers invalid requests by closing the connection.
     let mut creating = false;
+    // Ctrl-C was pressed, only the open game has to be closed before exiting.
+    let mut stopping = false;
     let lost = |creating: bool, error: anyhow::Error| {
       if creating {
         error.context("the server rejected the game, check the --opponent nickname")
@@ -176,6 +202,25 @@ impl Bot {
       let response = tokio::select! {
         _ = ping.tick() => {
           sink.send(Message::Ping(Default::default())).await?;
+          continue;
+        }
+        _ = stop_requested(&mut self.stop), if !stopping => {
+          stopping = true;
+          match self.phase {
+            // `Init` will tell if there is an open game.
+            _ if player_id.is_none() => {}
+            // The game is being created, it's closed once the server confirms it.
+            Phase::Idle => {}
+            Phase::Open(game_id) => {
+              log::info!("Closing game {}", game_id);
+              send(&mut sink, &Request::Close { game_id }).await?;
+            }
+            Phase::Playing(game_id) => {
+              log::info!("Leaving game {} unfinished", game_id);
+              let _ = sink.close().await;
+              return Ok(stopped());
+            }
+          }
           continue;
         }
         reply = reply => {
@@ -229,6 +274,17 @@ impl Bot {
               self.phase = Phase::Open(game_id);
             }
           }
+          if stopping {
+            if let Phase::Open(game_id) = self.phase
+              && open_games.contains_key(&game_id)
+            {
+              log::info!("Closing game {}", game_id);
+              send(&mut sink, &Request::Close { game_id }).await?;
+              continue;
+            }
+            let _ = sink.close().await;
+            return Ok(stopped());
+          }
           match self.phase {
             Phase::Idle => {
               send(&mut sink, &self.create_request()).await?;
@@ -258,10 +314,19 @@ impl Bot {
             creating = false;
             *progressed = true;
             self.phase = Phase::Open(game_id);
+            if stopping {
+              log::info!("Closing game {}", game_id);
+              send(&mut sink, &Request::Close { game_id }).await?;
+            }
           }
         }
         Response::Close { game_id } => {
           if self.phase == Phase::Open(game_id) {
+            if stopping {
+              log::info!("Game {} was closed", game_id);
+              let _ = sink.close().await;
+              return Ok(stopped());
+            }
             log::info!("Game {} was closed, creating a new one", game_id);
             self.phase = Phase::Idle;
             send(&mut sink, &self.create_request()).await?;
@@ -277,6 +342,12 @@ impl Bot {
               game.black_player.nickname
             );
             self.phase = Phase::Playing(game_id);
+            // The opponent joined before the server got the request to close.
+            if stopping {
+              log::info!("Leaving game {} unfinished", game_id);
+              let _ = sink.close().await;
+              return Ok(stopped());
+            }
             send(&mut sink, &Request::Subscribe { game_id }).await?;
           }
         }
@@ -294,7 +365,7 @@ impl Bot {
           if let Some(result) = result {
             log::info!("Game {} is over: {}", game_id, result);
             let _ = sink.close().await;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
           }
           let color = color(&game, player_id)?;
           let next = moves.last().map_or(Player::Red, |m| m.player.next());
@@ -343,7 +414,7 @@ impl Bot {
           if self.phase == Phase::Playing(game_id) {
             log::info!("Game {} is over: {}", game_id, result);
             let _ = sink.close().await;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
           }
         }
         Response::Other => {}
@@ -420,12 +491,20 @@ fn load_patterns(config: &Config) -> Result<Patterns> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
   let env = env_logger::Env::default().filter_or("RUST_LOG", "info");
   env_logger::Builder::from_env(env).init();
   rustls::crypto::ring::default_provider()
     .install_default()
     .map_err(|_| anyhow::anyhow!("failed to install the TLS crypto provider"))?;
+
+  let (stop_sender, stop) = watch::channel(false);
+  ctrlc::set_handler(move || {
+    if stop_sender.send_replace(true) {
+      log::info!("Stopping immediately");
+      std::process::exit(1);
+    }
+  })?;
 
   let config = cli_parse();
   let patterns = Arc::new(load_patterns(&config)?);
@@ -435,6 +514,7 @@ async fn main() -> Result<()> {
     config,
     ai,
     phase: Phase::Idle,
+    stop,
   }
   .run()
   .await

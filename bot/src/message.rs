@@ -104,6 +104,9 @@ pub enum Request {
     config: GameConfig,
     opponent: Option<String>,
   },
+  Close {
+    game_id: Uuid,
+  },
   Subscribe {
     game_id: Uuid,
   },

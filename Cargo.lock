@@ -7025,6 +7025,7 @@ dependencies = [
  "anyhow",
  "burn",
  "clap",
+ "ctrlc",
  "either",
  "env_logger",
  "futures",
