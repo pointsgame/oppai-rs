@@ -1,6 +1,7 @@
 use super::*;
 use crate::db::Db;
 use std::time::Duration;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use uuid::Uuid;
 
 fn shared() -> Arc<SessionShared> {
@@ -699,4 +700,51 @@ async fn creator_plays_the_chosen_color() {
     let saved = shared.db.get_game(game_id.0).await.unwrap().game;
     assert_eq!((saved.red_player_id, saved.black_player_id), (red.0, black.0));
   }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn simultaneous_connections_do_not_block_each_other() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let address = listener.local_addr().unwrap();
+
+  const CLIENTS: usize = 20;
+  for i in 0..CLIENTS {
+    let token = format!("token{i}");
+    shared
+      .db
+      .create_bot(format!("bot{i}"), hash_bot_token(&token))
+      .await
+      .unwrap();
+  }
+  let serve = tokio::spawn({
+    let state = state.clone();
+    async move {
+      loop {
+        let session = Session::new(shared.clone(), make_rng::<StdRng>());
+        tokio::spawn(session.accept_connection(state.clone(), listener.accept().await.unwrap().0));
+      }
+    }
+  });
+
+  for round in 0..50 {
+    let connections = (0..CLIENTS).map(|i| async move {
+      let mut request = format!("ws://{address}").into_client_request().unwrap();
+      let token = format!("Bearer token{i}").parse().unwrap();
+      request.headers_mut().insert("Authorization", token);
+      let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+      while let Some(Ok(message)) = client.next().await {
+        if let Message::Text(text) = message
+          && text.contains(r#""command":"Init""#)
+        {
+          return client;
+        }
+      }
+      panic!("no init message");
+    });
+    let clients = tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(connections)).await;
+    assert!(clients.is_ok(), "connections are blocked in round {round}");
+  }
+  serve.abort();
 }

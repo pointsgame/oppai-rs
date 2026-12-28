@@ -744,18 +744,8 @@ impl<R: Rng> Session<R> {
 
     state.connections.pin().insert(self.connection_id, connection);
 
-    if let Some(player) = player {
-      let player_id = PlayerId(player.id);
+    if let Some(player_id) = self.player_id {
       state.insert_players_connection(player_id, self.connection_id);
-      state
-        .send_to_all_except(
-          self.connection_id,
-          message::Response::PlayerJoined {
-            player_id,
-            player: player.into(),
-          },
-        )
-        .await;
     }
 
     let player_ids = state
@@ -860,6 +850,22 @@ impl<R: Rng> Session<R> {
       games,
     };
     connection_c_lock.send(init).await?;
+
+    // Sending to others takes their locks, so it can't be done under our own:
+    // two connections initialized at once would wait for each other forever,
+    // and so would everyone sending something to all.
+    drop(connection_c_lock);
+    if let Some(player) = player {
+      state
+        .send_to_all_except(
+          self.connection_id,
+          message::Response::PlayerJoined {
+            player_id: PlayerId(player.id),
+            player: player.into(),
+          },
+        )
+        .await;
+    }
 
     Ok(())
   }
