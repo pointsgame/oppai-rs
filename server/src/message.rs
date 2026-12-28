@@ -254,6 +254,9 @@ pub enum Response {
     open_games: HashMap<GameId, OpenGame>,
     games: HashMap<GameId, Game>,
   },
+  /// Sent regularly, so that a client can tell a lost connection from a quiet
+  /// one.
+  Ping,
   /// First message after subscription.
   GameInit {
     game_id: GameId,

@@ -344,6 +344,45 @@ async fn shutdown_closes_connections() {
   assert!(state.connections.pin().is_empty());
 }
 
+#[tokio::test]
+async fn silent_clients_are_disconnected() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let address = listener.local_addr().unwrap();
+
+  let connect = async || {
+    let (client, session) = tokio::join!(
+      tokio_tungstenite::connect_async(format!("ws://{address}")),
+      listener.accept().map(|accepted| {
+        let session = Session::new(shared.clone(), make_rng::<StdRng>());
+        tokio::spawn(session.accept_connection(state.clone(), accepted.unwrap().0))
+      }),
+    );
+    let (mut client, _) = client.unwrap();
+    assert!(matches!(client.next().await, Some(Ok(Message::Text(_)))));
+    (client, session)
+  };
+  let (mut responding, responding_session) = connect().await;
+  // Its connection stays open, but nobody reads from it.
+  let (_silent, silent_session) = connect().await;
+
+  let start = Instant::now();
+  let mut pings = 0;
+  while start.elapsed() < CLIENT_TIMEOUT * 3 {
+    if let Message::Text(message) = responding.next().await.unwrap().unwrap() {
+      assert_eq!(message.as_str(), r#"{"command":"Ping"}"#);
+      pings += 1;
+    }
+  }
+
+  assert!(pings > 5);
+  assert!(!responding_session.is_finished());
+  assert!(silent_session.is_finished());
+  assert!(silent_session.await.unwrap().is_err());
+  assert_eq!(state.connections.pin().len(), 1);
+}
+
 /// Makes a move and returns the live clocks after it.
 async fn put_point(shared: &Arc<SessionShared>, state: &Arc<State>, id: Uuid, player: Uuid, x: u32) -> (f64, f64) {
   let mut session = Session::new(shared.clone(), make_rng::<StdRng>());

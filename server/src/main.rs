@@ -37,6 +37,7 @@ use tokio::{
   net::{TcpListener, TcpStream},
   signal::unix::{SignalKind, signal},
   sync::RwLock,
+  time::MissedTickBehavior,
 };
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -231,6 +232,15 @@ const CONNECTION_BUFFER: usize = 4096;
 /// How long a closing connection may take to receive the messages it's still
 /// to be sent.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often connections are checked and kept from being closed by proxies as
+/// idle ones.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 25_000 });
+
+/// How long a client may stay silent. It answers every heartbeat, so a longer
+/// silence means that the connection is lost, even if it wasn't closed. Must
+/// be longer than `HEARTBEAT_INTERVAL`.
+const CLIENT_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 80_000 });
 
 /// How long connections and games may take to finish what they are doing when
 /// the server stops. Must be longer than `CLOSE_TIMEOUT`.
@@ -1775,14 +1785,21 @@ impl<R: Rng> Session<R> {
     if stopped { result.and(sent) } else { result }
   }
 
-  /// Handles requests until the client disconnects or `stop` is cancelled.
+  /// Handles requests until the client disconnects, goes silent or `stop` is
+  /// cancelled.
   async fn handle_requests(
     &mut self,
     state: &Arc<State>,
     mut rx_ws: SplitStream<WebSocketStream<TcpStream>>,
     stop: &CancellationToken,
   ) -> Result<()> {
-    while let Some(Some(message)) = stop.run_until_cancelled(rx_ws.next()).await {
+    while let Some(message) = stop
+      .run_until_cancelled(tokio::time::timeout(CLIENT_TIMEOUT, rx_ws.next()))
+      .await
+    {
+      let Some(message) = message.map_err(|_| anyhow::anyhow!("the client is not responding"))? else {
+        break;
+      };
       if let Message::Text(message) = message? {
         let message: message::Request = serde_json::from_str(message.as_str())?;
         match message {
@@ -1817,8 +1834,8 @@ impl<R: Rng> Session<R> {
   }
 }
 
-/// Sends responses to a client until the channel is closed. Cancels `stop` at
-/// the end, since the session is useless without it.
+/// Sends responses and heartbeats to a client until the channel is closed.
+/// Cancels `stop` at the end, since the session is useless without it.
 async fn send_responses(
   mut tx_ws: SplitSink<WebSocketStream<TcpStream>, Message>,
   mut rx: Receiver<message::Response>,
@@ -1827,7 +1844,22 @@ async fn send_responses(
 ) -> Result<()> {
   let _guard = stop.drop_guard();
 
-  while let Some(message) = rx.next().await {
+  let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+  heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+  loop {
+    let message = tokio::select! {
+      message = rx.next() => match message {
+        Some(message) => message,
+        None => break,
+      },
+      _ = heartbeat.tick() => {
+        // Clients answer this one on their own, but scripts in a browser don't
+        // see it, so there is also a message for them.
+        tx_ws.send(Message::Ping(Default::default())).await?;
+        message::Response::Ping
+      }
+    };
     tx_ws
       .send(Message::Text(serde_json::to_string(&message)?.into()))
       .await?;
