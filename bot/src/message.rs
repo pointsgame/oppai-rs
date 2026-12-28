@@ -96,6 +96,11 @@ pub struct PlayerInfo {
 #[serde(rename_all = "camelCase")]
 pub struct OpenGame {
   pub player_id: Uuid,
+  pub config: GameConfig,
+  /// The only player allowed to join, if set.
+  pub opponent_id: Option<Uuid>,
+  /// The color of the creator.
+  pub color: Player,
 }
 
 #[derive(Clone, PartialEq, Debug, Deserialize)]
@@ -139,6 +144,8 @@ pub enum Request {
 pub enum Response {
   Init {
     player_id: Option<Uuid>,
+    /// Only the players that are online.
+    players: HashMap<Uuid, PlayerInfo>,
     open_games: HashMap<Uuid, OpenGame>,
     games: HashMap<Uuid, Game>,
   },
