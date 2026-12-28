@@ -25,6 +25,8 @@ pub struct Config {
   /// How long to think on each opponent's turn at most, if at all.
   pub ponder_time: Option<Duration>,
   pub reconnect_attempts: u32,
+  /// Whether to create a new game after the previous one is over.
+  pub continuous: bool,
   pub ai: AIConfig,
   pub patterns: Vec<String>,
   pub patterns_cache: Option<String>,
@@ -38,7 +40,7 @@ pub fn cli_parse() -> Config {
   let matches = Command::new(clap::crate_name!())
     .version(clap::crate_version!())
     .author(clap::crate_authors!("\n"))
-    .about("Plays a single game on a kropki server as a bot")
+    .about("Plays on a kropki server as a bot")
     .groups(groups())
     .args(args())
     .arg(
@@ -165,6 +167,12 @@ pub fn cli_parse() -> Config {
         .default_value("1m"),
     )
     .arg(
+      Arg::new("continuous")
+        .long("continuous")
+        .help("Keep creating and playing games one after another instead of exiting after a single one")
+        .action(clap::ArgAction::SetTrue),
+    )
+    .arg(
       Arg::new("reconnect-attempts")
         .long("reconnect-attempts")
         .help("How many times in a row to try reconnecting after the connection is lost")
@@ -284,6 +292,7 @@ pub fn cli_parse() -> Config {
       .map(|&duration| duration.into()),
     ponder_time: matches.get_flag("ponder").then(|| duration("max-ponder-time")),
     reconnect_attempts: matches.get_one("reconnect-attempts").copied().unwrap(),
+    continuous: matches.get_flag("continuous"),
     ai: parse_config(&matches),
     patterns: matches
       .get_many("patterns-file")

@@ -124,6 +124,9 @@ pub enum Request {
   Subscribe {
     game_id: Uuid,
   },
+  Unsubscribe {
+    game_id: Uuid,
+  },
   PutPoint {
     game_id: Uuid,
     coordinate: Coordinate,

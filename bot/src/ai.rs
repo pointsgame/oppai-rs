@@ -43,6 +43,8 @@ pub enum Command {
     y: u32,
     player: Player,
   },
+  /// Free the memory of the finished game.
+  Clear,
   /// Find a move. The reply is `None` only if there are no legal moves.
   Analyze {
     player: Player,
@@ -150,6 +152,7 @@ fn run(config: AIConfig, patterns: Arc<Patterns>, predictor: Option<Predictor>, 
           log::debug!("Can't put a point at ({}, {}) for {:?}", x, y, player);
         }
       }
+      Command::Clear => state = None,
       Command::Analyze {
         player,
         time,

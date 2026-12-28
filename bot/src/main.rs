@@ -162,11 +162,11 @@ impl Bot {
     }
   }
 
-  /// Serves a single connection until the game ends or the bot is stopped
-  /// (`Ok`), or the connection breaks (`Err`). On Ctrl-C an open game is closed
-  /// first, while a started one is left to be resumed by the next run.
-  /// `progressed` is set once the server accepts the game, so
-  /// that only failures in a row count against the reconnect attempts.
+  /// Serves a single connection until the bot is stopped or, unless it plays
+  /// continuously, the game ends (`Ok`), or the connection breaks (`Err`). On
+  /// Ctrl-C an open game is closed first, while a started one is left to be
+  /// resumed by the next run. `progressed` is set once the server accepts the
+  /// game, so that only failures in a row count against the reconnect attempts.
   async fn session(&mut self, progressed: &mut bool) -> Result<ExitCode> {
     let mut request = self
       .config
@@ -262,6 +262,7 @@ impl Bot {
         },
       };
 
+      let mut finished = None;
       match response {
         Response::Init {
           player_id: id,
@@ -374,35 +375,34 @@ impl Bot {
           }
           *progressed = true;
           if let Some(result) = result {
-            log::info!("Game {} is over: {}", game_id, result);
-            let _ = sink.close().await;
-            return Ok(ExitCode::SUCCESS);
+            finished = Some((game_id, result));
+          } else {
+            let color = color(&game, player_id)?;
+            let next = moves.last().map_or(Player::Red, |m| m.player.next());
+            self.ai.send(Command::Reset {
+              width: game.config.size.width,
+              height: game.config.size.height,
+              moves: moves
+                .iter()
+                .map(|m| (m.coordinate.x, m.coordinate.y, m.player))
+                .collect(),
+            })?;
+            thinking = None;
+            pondering = None;
+            play = Some(Play {
+              game_id,
+              color,
+              increment: match game.config.time.control {
+                TimeControl::Fischer => Duration::from_secs(game.config.time.increment),
+                TimeControl::Delay => Duration::ZERO,
+              },
+              next,
+              time_left: Duration::from_millis(time_left.of(color)),
+              delay_left: Duration::from_millis(time_left.delay),
+              time_received: Instant::now(),
+              awaiting_move: false,
+            });
           }
-          let color = color(&game, player_id)?;
-          let next = moves.last().map_or(Player::Red, |m| m.player.next());
-          self.ai.send(Command::Reset {
-            width: game.config.size.width,
-            height: game.config.size.height,
-            moves: moves
-              .iter()
-              .map(|m| (m.coordinate.x, m.coordinate.y, m.player))
-              .collect(),
-          })?;
-          thinking = None;
-          pondering = None;
-          play = Some(Play {
-            game_id,
-            color,
-            increment: match game.config.time.control {
-              TimeControl::Fischer => Duration::from_secs(game.config.time.increment),
-              TimeControl::Delay => Duration::ZERO,
-            },
-            next,
-            time_left: Duration::from_millis(time_left.of(color)),
-            delay_left: Duration::from_millis(time_left.delay),
-            time_received: Instant::now(),
-            awaiting_move: false,
-          });
         }
         Response::PutPoint {
           game_id,
@@ -430,12 +430,29 @@ impl Bot {
         }
         Response::GameResult { game_id, result } => {
           if self.phase == Phase::Playing(game_id) {
-            log::info!("Game {} is over: {}", game_id, result);
-            let _ = sink.close().await;
-            return Ok(ExitCode::SUCCESS);
+            finished = Some((game_id, result));
           }
         }
         Response::Other => {}
+      }
+
+      if let Some((game_id, result)) = finished {
+        log::info!("Game {} is over: {}", game_id, result);
+        if !self.config.continuous {
+          let _ = sink.close().await;
+          return Ok(ExitCode::SUCCESS);
+        }
+        play = None;
+        thinking = None;
+        pondering = None;
+        self.ai.send(Command::Clear)?;
+        self.phase = Phase::Idle;
+        // The server limits the number of subscriptions of a connection and
+        // keeps the ones for finished games.
+        send(&mut sink, &Request::Unsubscribe { game_id }).await?;
+        send(&mut sink, &self.create_request()).await?;
+        creating = true;
+        continue;
       }
 
       if let Some(play) = play.as_ref()
