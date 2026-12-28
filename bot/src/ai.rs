@@ -22,7 +22,7 @@ use std::{
     atomic::{AtomicBool, Ordering},
     mpsc,
   },
-  thread,
+  thread::{self, JoinHandle},
   time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
@@ -66,14 +66,32 @@ struct State {
   oppai: Oppai<f32, BotModel>,
 }
 
-pub struct AiHandle(mpsc::Sender<Command>);
+/// Waits for the AI thread to finish when dropped: exiting the process while it
+/// evaluates the network crashes, as GPU runtimes free their state on exit. All
+/// running searches have to be told to stop before that.
+pub struct AiHandle {
+  /// `None` only while being dropped.
+  sender: Option<mpsc::Sender<Command>>,
+  thread: Option<JoinHandle<()>>,
+}
 
 impl AiHandle {
   pub fn send(&self, command: Command) -> Result<()> {
     self
-      .0
-      .send(command)
-      .map_err(|_| anyhow::anyhow!("the AI thread has stopped"))
+      .sender
+      .as_ref()
+      .and_then(|sender| sender.send(command).ok())
+      .ok_or_else(|| anyhow::anyhow!("the AI thread has stopped"))
+  }
+}
+
+impl Drop for AiHandle {
+  fn drop(&mut self) {
+    // The thread runs until the channel is closed.
+    self.sender = None;
+    if let Some(thread) = self.thread.take() {
+      let _ = thread.join();
+    }
   }
 }
 
@@ -81,7 +99,7 @@ impl AiHandle {
 pub fn spawn(config: Config, patterns: Arc<Patterns>) -> Result<AiHandle> {
   let (sender, receiver) = mpsc::channel::<Command>();
   let (ready_sender, ready_receiver) = mpsc::channel::<Result<()>>();
-  thread::spawn(move || {
+  let thread = thread::spawn(move || {
     let mut device = config.device.clone();
     if config.half
       && let Err(error) = device.configure(DeviceConfig::default().float_dtype(FloatDType::F16))
@@ -112,7 +130,10 @@ pub fn spawn(config: Config, patterns: Arc<Patterns>) -> Result<AiHandle> {
   ready_receiver
     .recv()
     .map_err(|_| anyhow::anyhow!("the AI thread has stopped"))??;
-  Ok(AiHandle(sender))
+  Ok(AiHandle {
+    sender: Some(sender),
+    thread: Some(thread),
+  })
 }
 
 fn run(config: AIConfig, patterns: Arc<Patterns>, predictor: Option<Predictor>, receiver: mpsc::Receiver<Command>) {
