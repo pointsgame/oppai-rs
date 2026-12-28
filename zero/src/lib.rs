@@ -19,3 +19,5 @@ pub mod pit;
 pub mod random_model;
 pub mod tactics;
 pub mod zero;
+#[cfg(test)]
+pub mod zero_test;

@@ -23,7 +23,7 @@ use std::{
     mpsc,
   },
   thread,
-  time::Duration,
+  time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
 
@@ -49,6 +49,13 @@ pub enum Command {
     time: Duration,
     stop: Arc<AtomicBool>,
     reply: oneshot::Sender<Option<(u32, u32)>>,
+  },
+  /// Think on the opponent's turn for the next `Analyze` to go on from.
+  Ponder {
+    /// The opponent, who is to move.
+    player: Player,
+    time: Duration,
+    stop: Arc<AtomicBool>,
   },
 }
 
@@ -167,6 +174,17 @@ fn run(config: AIConfig, patterns: Arc<Patterns>, predictor: Option<Predictor>, 
             (field.min_pos()..=field.max_pos()).find(|&pos| field.is_putting_allowed(pos))
           });
         let _ = reply.send(pos.map(|pos| (field.to_x(pos), field.to_y(pos))));
+      }
+      Command::Ponder { player, time, stop } => {
+        let Some(state) = state.as_mut() else {
+          log::error!("Asked to ponder before the game started");
+          continue;
+        };
+        let start = Instant::now();
+        futures::executor::block_on(state.oppai.ponder(&mut rng, &mut state.field, player, &|| {
+          stop.load(Ordering::Relaxed) || start.elapsed() >= time
+        }));
+        log::info!("Pondered for {:?}", start.elapsed());
       }
     }
   }

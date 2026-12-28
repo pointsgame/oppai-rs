@@ -193,19 +193,42 @@ pub type PlaySelectionWeight<N> = Either<(N, N), N>;
 type Child<N> = (usize, N, N, N);
 
 /// Represents an edge from a parent to a child in the graph.
+///
+/// Every node holds one for each of its legal moves, so nearly all of the
+/// graph's memory is edges, and the fields are kept narrow.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Edge<N: Float> {
-  pub pos: Pos,
+  /// The move, see [`Self::pos`].
+  pub pos: u32,
   /// Zobrist hash of the child state
   pub hash: Hash,
   /// Number of playouts this specific edge was traversed by (N(n, a)). Those
   /// that stopped at it count, see [`PathEnd::CatchUp`], so it can fall behind
   /// the visits of the child but never exceed them.
-  pub visits: u64,
+  pub visits: u32,
   /// The raw policy prediction P(a)
   pub prior: N,
   /// Virtual losses to reduce parallelization conflicts
-  pub virtual_losses: u64,
+  pub virtual_losses: u32,
+}
+
+impl<N: Float> Edge<N> {
+  /// An edge no playout has traversed yet.
+  pub fn new(pos: Pos, hash: Hash, prior: N) -> Self {
+    Edge {
+      // The number of cells of any field fits by far.
+      pos: pos as u32,
+      hash,
+      visits: 0,
+      prior,
+      virtual_losses: 0,
+    }
+  }
+
+  /// The move this edge makes.
+  pub fn pos(&self) -> Pos {
+    self.pos as Pos
+  }
 }
 
 /// How a path selected by [`Search::select_path`] ends.
@@ -591,8 +614,8 @@ pub struct Params {
   /// The same for the other player, the one to move at odd depths of the
   /// tree. With both equal, as in self-play, both sides avoid draws alike and
   /// the root may be moved to either side's turn with the tree kept; in play
-  /// it models how much the opponent cares, and a search that keeps its tree
-  /// must keep the root on its own side's turn.
+  /// it models how much the opponent cares, and a search that moves its root
+  /// to the opponent's turn must swap the two.
   pub opponent_draw_contempt: f64,
   /// How many paths one [`Search::mcgs`] call selects and sends to the net
   /// together, each later one steered away from the earlier ones by a virtual
@@ -946,7 +969,7 @@ impl<N: Float + Sum + Copy> Search<N> {
         sum_weights = sum_weights + edge_weight;
         children.push((child_idx, edge_weight, -child.value, edge.prior));
       }
-      sum_visits += edge.visits;
+      sum_visits += u64::from(edge.visits);
     }
 
     // ChildWeight(n) = W(n) - weight(n), the weight of all the search below this
@@ -1105,7 +1128,7 @@ impl<N: Float + Sum + Copy> Search<N> {
   /// through several transpositions lends its weight to each of the edges in
   /// proportion to their visits - more than its whole weight in total, once
   /// playouts stop at an edge into it, see [`PathEnd::CatchUp`].
-  fn child_weight(child: &Node<N>, edge_visits: u64) -> N {
+  fn child_weight(child: &Node<N>, edge_visits: u32) -> N {
     if child.visits == 0 {
       return N::zero();
     }
@@ -1119,7 +1142,7 @@ impl<N: Float + Sum + Copy> Search<N> {
   /// size `weight_sum² / weight_sq_sum` at the child's own: the value the edge
   /// stands for is the child's full average, which is no less certain for
   /// having been reached through other paths too.
-  fn child_weight_sq(child: &Node<N>, edge_visits: u64) -> N {
+  fn child_weight_sq(child: &Node<N>, edge_visits: u32) -> N {
     if child.visits == 0 {
       return N::zero();
     }
@@ -1556,7 +1579,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       let hash = edge.hash;
       let edge_visits = edge.visits;
       if let Some(&child_idx) = self.map.get(&hash) {
-        if edge_visits < self.nodes[child_idx].visits {
+        if u64::from(edge_visits) < self.nodes[child_idx].visits {
           end = PathEnd::CatchUp;
           break;
         }
@@ -1823,7 +1846,7 @@ impl<N: Float + Sum + Copy> Search<N> {
   /// to.
   fn make_moves(nodes: &[Node<N>], field: &mut Field, path: &[(usize, usize)], mut player: Player) {
     for &(node_idx, edge_idx) in path {
-      let pos = nodes[node_idx].children[edge_idx].pos;
+      let pos = nodes[node_idx].children[edge_idx].pos();
       assert!(field.put_point(pos, player), "can't put point, likely a collision");
       field.update_grounded();
       player = player.next();
@@ -1869,13 +1892,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       let y = to_y(stride, pos);
       let p = policy[(y as usize, x as usize)];
 
-      children.push(Edge {
-        pos,
-        hash,
-        visits: 0,
-        prior: p,
-        virtual_losses: 0,
-      });
+      children.push(Edge::new(pos, hash, p));
     }
 
     if all_bad {
@@ -1895,6 +1912,9 @@ impl<N: Float + Sum + Copy> Search<N> {
       }
     }
 
+    // The list never grows again, and the room left by pushing would be up to a
+    // half of it.
+    children.shrink_to_fit();
     children.shuffle(rng);
 
     children
@@ -1950,8 +1970,8 @@ impl<N: Float + Sum + Copy> Search<N> {
     let stride = field.stride;
     let children = &mut self.nodes[self.root_idx].children;
     for edge in children.iter_mut() {
-      let x = to_x(stride, edge.pos);
-      let y = to_y(stride, edge.pos);
+      let x = to_x(stride, edge.pos());
+      let y = to_y(stride, edge.pos());
       edge.prior = policy[(y as usize, x as usize)];
     }
     // Renormalize over the moves the root actually has, as expansion did.
@@ -2364,7 +2384,7 @@ impl<N: Float + Sum + Copy> Search<N> {
 
   /// Get the best move based on LCB selection
   pub fn best_move(&self) -> Option<NonZeroPos> {
-    self.best_edge().and_then(|edge| NonZeroPos::new(edge.pos))
+    self.best_edge().and_then(|edge| NonZeroPos::new(edge.pos()))
   }
 
   /// Takes the node that has just become the root out of the subtree value bias
@@ -2399,7 +2419,7 @@ impl<N: Float + Sum + Copy> Search<N> {
   /// Move the root to the best child
   pub fn next_best_root(&mut self) -> Option<NonZeroPos> {
     self.dirichlet_noise = false;
-    if let Some((edge_hash, edge_pos)) = self.best_edge().map(|edge| (edge.hash, edge.pos)) {
+    if let Some((edge_hash, edge_pos)) = self.best_edge().map(|edge| (edge.hash, edge.pos())) {
       self.root_idx = self.add_node(edge_hash);
       self.detach_root_bias();
       self.stats_stale = true;
@@ -2421,7 +2441,7 @@ impl<N: Float + Sum + Copy> Search<N> {
     if let Some(edge_hash) = self.nodes[self.root_idx]
       .children
       .iter()
-      .find(|edge| edge.pos == pos)
+      .find(|edge| edge.pos() == pos)
       .map(|edge| edge.hash)
     {
       self.root_idx = self.add_node(edge_hash);
@@ -2575,7 +2595,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       let weight = Self::child_weight(child, edge.visits);
       if weight > N::zero() {
         let q = (-child.winloss).min(N::one()).max(-N::one());
-        Some((edge.pos, weight, q, -child.score))
+        Some((edge.pos(), weight, q, -child.score))
       } else {
         None
       }
@@ -2587,7 +2607,7 @@ impl<N: Float + Sum + Copy> Search<N> {
     self.nodes[self.root_idx]
       .children
       .iter()
-      .map(|edge| (edge.pos, (self.edge_child_weight(edge), edge.prior)))
+      .map(|edge| (edge.pos(), (self.edge_child_weight(edge), edge.prior)))
   }
 
   /// Get the play selection weight for each child of the root node: the LCB
@@ -2598,7 +2618,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       .children
       .iter()
       .zip(self.play_selection_weights())
-      .map(|(edge, weight)| (edge.pos, weight))
+      .map(|(edge, weight)| (edge.pos(), weight))
       .collect()
   }
 
@@ -2726,7 +2746,7 @@ impl<N: Float + Sum + Copy> Search<N> {
       .into_iter()
       .enumerate()
       .filter(|&(_, weight)| weight > N::zero() && weight >= prune_below)
-      .map(|(idx, weight)| (idx, children[idx].pos, weight))
+      .map(|(idx, weight)| (idx, children[idx].pos(), weight))
       .collect()
   }
 
@@ -2823,7 +2843,7 @@ impl<N: Float + Sum + Copy> Search<N> {
     let children = &self.nodes[self.root_idx].children;
     priors.fill(N::zero());
     for edge in children {
-      priors[edge.pos] = edge.prior;
+      priors[edge.pos()] = edge.prior;
     }
   }
 

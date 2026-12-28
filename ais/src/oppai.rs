@@ -236,6 +236,38 @@ impl<N: Float + Sum + Display + Debug + 'static, M: Model<N> + 'static> AI for O
 }
 
 impl<N: Float + Sum + Display + Debug + 'static, M: Model<N> + 'static> Oppai<N, M> {
+  /// Thinks on the opponent's turn until told to stop: `player` is the
+  /// opponent, who is to move. There is no result, but the next analysis reuses
+  /// what the solver has found: the tree below the opponent's move or the hash
+  /// table. Returns immediately for the solvers that don't keep anything.
+  ///
+  /// The initial moves and the patterns are skipped, since they tell nothing
+  /// about our answer.
+  pub async fn ponder<S, R, SS>(&mut self, rng: &mut R, field: &mut Field, player: Player, should_stop: &SS)
+  where
+    R: Rng + SeedableRng<Seed = S> + Send,
+    StandardUniform: Distribution<S>,
+    SS: Fn() -> bool + Sync,
+  {
+    match &mut self.ai {
+      Either::Left(Either::Left(Heuristic)) => {}
+      Either::Left(Either::Right(Either::Left((minimax, _)))) => {
+        minimax.analyze(rng, field, player, None, should_stop).await;
+      }
+      Either::Left(Either::Right(Either::Right(wide_minimax))) => {
+        wide_minimax.analyze(rng, field, player, None, should_stop).await;
+      }
+      Either::Right(Either::Left(uct)) => {
+        uct.analyze(rng, field, player, None, should_stop).await;
+      }
+      Either::Right(Either::Right(Either::Left(zero))) => {
+        // A failed prediction only costs the rest of the pondering.
+        let _ = zero.0.ponder(field, player, rng, should_stop).await;
+      }
+      Either::Right(Either::Right(Either::Right(_))) => {}
+    }
+  }
+
   pub fn new(width: u32, height: u32, config: Config, patterns: Arc<InnerPatterns>, model: M) -> Self {
     let ai = match config.solver {
       Solver::Heuristic => Either::Left(Either::Left(Heuristic)),

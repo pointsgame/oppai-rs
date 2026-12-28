@@ -16,7 +16,7 @@ use oppai_ais::{
   oppai::{Config as AIConfig, InConfidence, Oppai},
   time_limited_ai::TimeLimitedAI,
 };
-use oppai_field::field::Field;
+use oppai_field::{field::Field, player::Player};
 use oppai_patterns::patterns::Patterns;
 use oppai_protocol::{Constraint, Coords, Move, Request, Response};
 use oppai_zero_burn::model::{Model as BurnModel, Predictor};
@@ -32,6 +32,7 @@ use std::{
     mpsc,
   },
   thread,
+  time::Instant,
 };
 
 type CliModel = Either<(), Predictor>;
@@ -40,6 +41,8 @@ struct State {
   field: Field,
   rng: SmallRng,
   oppai: Oppai<f32, CliModel>,
+  /// The player of the last analysis.
+  analyzed: Option<Player>,
 }
 
 fn run(config: Config, patterns: Arc<Patterns>) -> Result<()> {
@@ -54,27 +57,27 @@ fn run(config: Config, patterns: Arc<Patterns>) -> Result<()> {
       .expect("Failed to load model file.")
   });
   // Requests are read on a separate thread, so that `Stop` takes effect while
-  // an analysis is running rather than after it. Analyses are numbered in the
-  // order they are read, and `Stop` marks all of them up to the last one read
-  // as stopped - this way it's never lost or applied to a later analysis,
-  // however the requests and the responses interleave.
+  // an analysis is running rather than after it. Requests are numbered in the
+  // order they are read, and `Stop` marks all of them up to itself as stopped -
+  // this way it's never lost or applied to a later analysis, however the
+  // requests and the responses interleave. Pondering goes on only while the
+  // request it follows is the last one read.
   let stopped = Arc::new(AtomicU64::new(0));
+  let last_read = Arc::new(AtomicU64::new(0));
   let (sender, receiver) = mpsc::channel::<Result<(Request, u64)>>();
   thread::spawn({
     let stopped = stopped.clone();
+    let last_read = last_read.clone();
     move || {
-      let mut requested = 0;
-      for line in io::stdin().lock().lines() {
+      for (line, id) in io::stdin().lock().lines().zip(1..) {
+        last_read.store(id, Ordering::Relaxed);
         let request = line
           .map_err(anyhow::Error::from)
           .and_then(|line| serde_json::from_str::<Request>(&line).map_err(anyhow::Error::from));
         match request {
-          Ok(Request::Stop) => stopped.store(requested, Ordering::Relaxed),
+          Ok(Request::Stop) => stopped.store(id, Ordering::Relaxed),
           Ok(request) => {
-            if let Request::Analyze { .. } = request {
-              requested += 1;
-            }
-            if sender.send(Ok((request, requested))).is_err() {
+            if sender.send(Ok((request, id))).is_err() {
               return;
             }
           }
@@ -86,13 +89,16 @@ fn run(config: Config, patterns: Arc<Patterns>) -> Result<()> {
       }
       // Stdin is closed, so nobody is waiting for the running analysis.
       stopped.store(u64::MAX, Ordering::Relaxed);
+      last_read.store(u64::MAX, Ordering::Relaxed);
     }
   });
   let mut output = io::stdout();
   let mut state_option = None;
   for request in receiver {
-    let (request, analysis_id) = request?;
-    let should_stop = || stopped.load(Ordering::Relaxed) >= analysis_id;
+    let (request, id) = request?;
+    let should_stop = || stopped.load(Ordering::Relaxed) >= id;
+    // The player to move after the point put by this request.
+    let mut next_player = None;
 
     let response = match request {
       Request::Init {
@@ -121,6 +127,7 @@ fn run(config: Config, patterns: Arc<Patterns>) -> Result<()> {
             patterns.clone(),
             model,
           ),
+          analyzed: None,
         });
         Response::Init
       }
@@ -130,6 +137,7 @@ fn run(config: Config, patterns: Arc<Patterns>) -> Result<()> {
         let put = state.field.put_point(pos, player);
         if put {
           state.field.update_grounded();
+          next_player = Some(player.next());
         }
         Response::PutPoint { put }
       }
@@ -143,6 +151,7 @@ fn run(config: Config, patterns: Arc<Patterns>) -> Result<()> {
         constraint: Constraint::Time(time),
       } => {
         let state = state_option.as_mut().ok_or(anyhow::anyhow!("Not initialized"))?;
+        state.analyzed = Some(player);
         let mut oppai = TimeLimitedAI(time, &mut state.oppai);
         let analysis =
           futures::executor::block_on(oppai.analyze(&mut state.rng, &mut state.field, player, None, &should_stop));
@@ -164,6 +173,7 @@ fn run(config: Config, patterns: Arc<Patterns>) -> Result<()> {
         constraint: Constraint::Complexity(complexity),
       } => {
         let state = state_option.as_mut().ok_or(anyhow::anyhow!("Not initialized"))?;
+        state.analyzed = Some(player);
         let confidence = InConfidence {
           minimax_depth: (8.0 * complexity).round() as u32,
           wide_minimax_depth: (4.0 * complexity).round() as u32,
@@ -196,6 +206,21 @@ fn run(config: Config, patterns: Arc<Patterns>) -> Result<()> {
 
     writeln!(&mut output, "{}", serde_json::to_string(&response)?)?;
     output.flush()?;
+
+    // The player analyzed last is taken for ours. There is no pondering on our
+    // own turn: the request to analyze is about to come, and dropping the part
+    // of the tree that isn't needed anymore, which can't be interrupted, would
+    // delay it.
+    if let Some(time) = config.ponder_time
+      && let Some(player) = next_player
+      && let Some(state) = state_option.as_mut()
+      && state.analyzed != Some(player)
+    {
+      let start = Instant::now();
+      futures::executor::block_on(state.oppai.ponder(&mut state.rng, &mut state.field, player, &|| {
+        last_read.load(Ordering::Relaxed) != id || start.elapsed() >= time
+      }));
+    }
   }
   Ok(())
 }

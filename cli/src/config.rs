@@ -20,6 +20,8 @@ pub struct Config {
   pub uct_iterations: usize,
   pub minimax_depth: u32,
   pub time_gap: Duration,
+  /// How long to think on each opponent's turn at most, if at all.
+  pub ponder_time: Option<Duration>,
 }
 
 pub fn cli_parse() -> Config {
@@ -104,6 +106,26 @@ pub fn cli_parse() -> Config {
         .value_parser(value_parser!(humantime::Duration))
         .default_value("100ms"),
     )
+    .arg(
+      Arg::new("ponder")
+        .long("ponder")
+        .help(
+          "Think on the opponent's turn until the next request. The player analyzed last is taken for ours. Has no \
+           effect with the Heuristic and ZeroPolicy solvers",
+        )
+        .action(clap::ArgAction::SetTrue),
+    )
+    .arg(
+      Arg::new("max-ponder-time")
+        .long("max-ponder-time")
+        .help(
+          "Upper limit of time spent thinking on a single opponent's turn. The search tree grows all that time, so \
+           it limits the memory usage",
+        )
+        .num_args(1)
+        .value_parser(value_parser!(humantime::Duration))
+        .default_value("1m"),
+    )
     .get_matches();
   Config {
     ai: parse_config(&matches),
@@ -126,5 +148,12 @@ pub fn cli_parse() -> Config {
       .copied()
       .unwrap()
       .into(),
+    ponder_time: matches.get_flag("ponder").then(|| {
+      matches
+        .get_one::<humantime::Duration>("max-ponder-time")
+        .copied()
+        .unwrap()
+        .into()
+    }),
   }
 }

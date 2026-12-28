@@ -107,7 +107,14 @@ fn mcts_first_iterations() {
   // Every child agrees, so the value is 1 up to the rounding that value
   // downweighting's renormalization introduces even when it is a no-op.
   assert!((search.nodes[0].value - 1.0).abs() < 1e-12);
-  assert_eq!(search.nodes[0].children.iter().map(|edge| edge.visits).sum::<u64>(), 8);
+  assert_eq!(
+    search.nodes[0]
+      .children
+      .iter()
+      .map(|edge| u64::from(edge.visits))
+      .sum::<u64>(),
+    8
+  );
   assert_eq!(
     search.nodes[0]
       .children
@@ -143,11 +150,22 @@ fn mcts_first_iterations() {
   assert!((search.nodes[0].value_sq - 1.0).abs() < 1e-12);
 }
 
+/// The edges are nearly all of the graph's memory, so a node holds no more of
+/// them than it has moves, and an edge is no bigger than it has to be.
+#[test]
+fn edges_are_compact() {
+  assert_eq!(size_of::<Edge<f32>>(), 24);
+  let (search, _) = run_search(depth_uncertainty_value, 40);
+  for node in &search.nodes {
+    assert_eq!(node.children.capacity(), node.children.len());
+  }
+}
+
 /// Adds a root child whose node accumulated `visits` observations with mean
 /// value `value` and mean squared value `value_sq`. Every observation is given
 /// unit weight, so the child's weight and squared-weight totals both equal its
 /// visit count and its effective sample size is exactly that count.
-fn add_root_child(search: &mut Search<f64>, pos: Pos, edge_visits: u64, visits: u64, value: f64, value_sq: f64) {
+fn add_root_child(search: &mut Search<f64>, pos: Pos, edge_visits: u32, visits: u64, value: f64, value_sq: f64) {
   let hash = pos as Hash;
   let node_idx = search.nodes.len();
   search.nodes.push(Node {
@@ -164,11 +182,8 @@ fn add_root_child(search: &mut Search<f64>, pos: Pos, edge_visits: u64, visits: 
   });
   search.map.insert(hash, node_idx);
   search.nodes[search.root_idx].children.push(Edge {
-    pos,
-    hash,
     visits: edge_visits,
-    prior: 0.1,
-    virtual_losses: 0,
+    ..Edge::new(pos, hash, 0.1)
   });
 }
 
@@ -256,11 +271,8 @@ fn lcb_falls_back_to_the_prior() {
   // the highest one wins.
   for (pos, prior) in [(10, 0.2), (11, 0.3)] {
     search.nodes[0].children.push(Edge {
-      pos,
-      hash: pos as Hash,
       visits: 1,
-      prior,
-      virtual_losses: 0,
+      ..Edge::new(pos, pos as Hash, prior)
     });
   }
   search.nodes[0].visits = 3;
@@ -392,7 +404,7 @@ fn subtree_value_bias_correction() {
     if node.children.is_empty() || node.visits <= 1 {
       continue;
     }
-    let sum_visits: u64 = node.children.iter().map(|edge| edge.visits).sum();
+    let sum_visits: u64 = node.children.iter().map(|edge| u64::from(edge.visits)).sum();
     assert_eq!(
       node.visits,
       node.own_visits + sum_visits,
@@ -461,7 +473,7 @@ fn the_promoted_root_leaves_the_bias_table() {
   let hash = search.nodes[search.root_idx]
     .children
     .iter()
-    .find(|edge| edge.pos == pos)
+    .find(|edge| edge.pos() == pos)
     .expect("the played move should be a root child")
     .hash;
   let idx = search.map[&hash];
@@ -899,7 +911,7 @@ fn policy_target_is_weight_based() {
     .children
     .iter()
     .filter(|edge| edge.visits > 0)
-    .map(|edge| (edge.pos, edge.visits))
+    .map(|edge| (edge.pos(), edge.visits))
     .collect::<std::collections::HashMap<_, _>>();
   let weights = search.weights().collect::<Vec<_>>();
   assert!(weights.len() > 1, "expected several searched moves");
@@ -907,7 +919,7 @@ fn policy_target_is_weight_based() {
   // Every recorded weight is the child's weight, which with a confidence that
   // varies across the board is not proportional to the edge's visits.
   let total_weight = weights.iter().map(|&(_, w)| w).sum::<f64>();
-  let total_visits = visits.values().sum::<u64>() as f64;
+  let total_visits = f64::from(visits.values().sum::<u32>());
   let diverges = weights.iter().any(|&(pos, weight)| {
     let visit_share = visits[&pos] as f64 / total_visits;
     (weight / total_weight - visit_share).abs() > 1e-6
@@ -923,9 +935,9 @@ fn policy_target_is_weight_based() {
   let weights = search.weights().collect::<Vec<_>>();
   let total_weight = weights.iter().map(|&(_, w)| w).sum::<f64>();
   let root = &search.nodes[search.root_idx];
-  let total_visits = root.children.iter().map(|edge| edge.visits).sum::<u64>() as f64;
+  let total_visits = root.children.iter().map(|edge| u64::from(edge.visits)).sum::<u64>() as f64;
   for &(pos, weight) in &weights {
-    let edge = root.children.iter().find(|edge| edge.pos == pos).unwrap();
+    let edge = root.children.iter().find(|edge| edge.pos() == pos).unwrap();
     assert!(
       (weight / total_weight - edge.visits as f64 / total_visits).abs() < 1e-9,
       "with equal weights the target should match the visit distribution"
@@ -973,11 +985,8 @@ fn squared_weight_sum_accumulates_over_the_children() {
   root.weight_sq = 9.0;
   root.raw_value = 0.0;
   root.children.push(Edge {
-    pos: 10,
-    hash: 1 as Hash,
     visits: 2,
-    prior: 1.0,
-    virtual_losses: 0,
+    ..Edge::new(10, 1 as Hash, 1.0)
   });
 
   let Search { map, nodes, bias, .. } = &mut search;
@@ -1064,7 +1073,7 @@ fn re_evaluated_nodes_accumulate_their_playouts() {
       if node.visits == 0 {
         continue;
       }
-      let edge_visits = node.children.iter().map(|edge| edge.visits).sum::<u64>();
+      let edge_visits = node.children.iter().map(|edge| u64::from(edge.visits)).sum::<u64>();
       assert_eq!(
         node.visits,
         node.own_visits + edge_visits,
@@ -1078,7 +1087,7 @@ fn re_evaluated_nodes_accumulate_their_playouts() {
           let child = &search.nodes[child_idx];
           if child.visits > 0 {
             assert!(
-              edge.visits <= child.visits,
+              u64::from(edge.visits) <= child.visits,
               "edge of node {idx} claims {} of the child's {} visits",
               edge.visits,
               child.visits
@@ -1196,12 +1205,12 @@ fn self_play_counts_every_playout_once() {
   }
 
   let root = &search.nodes[search.root_idx];
-  let total_visits = root.children.iter().map(|edge| edge.visits).sum::<u64>() as f64;
+  let total_visits = root.children.iter().map(|edge| u64::from(edge.visits)).sum::<u64>() as f64;
   let weights = search.weights().collect::<Vec<_>>();
   let total_weight = weights.iter().map(|&(_, w)| w).sum::<f64>();
   assert!(weights.len() > 1);
   for &(pos, weight) in &weights {
-    let edge = root.children.iter().find(|edge| edge.pos == pos).unwrap();
+    let edge = root.children.iter().find(|edge| edge.pos() == pos).unwrap();
     assert!(
       (weight / total_weight - edge.visits as f64 / total_visits).abs() < 1e-9,
       "the target should match the visit distribution when playouts weigh the same"
@@ -1219,11 +1228,11 @@ fn self_play_counts_every_playout_once() {
 
 /// Adds a root child with an arbitrary weight, decoupled from its visit count so
 /// that the heaviest child and the most stably explored one can differ.
-fn add_weighted_root_child(search: &mut Search<f64>, pos: Pos, visits: u64, weight: f64, prior: f64) {
+fn add_weighted_root_child(search: &mut Search<f64>, pos: Pos, visits: u32, weight: f64, prior: f64) {
   let hash = pos as Hash;
   let node_idx = search.nodes.len();
   search.nodes.push(Node {
-    visits,
+    visits: u64::from(visits),
     own_visits: 1,
     value: -0.5,
     raw_value: -0.5,
@@ -1236,11 +1245,8 @@ fn add_weighted_root_child(search: &mut Search<f64>, pos: Pos, visits: u64, weig
   });
   search.map.insert(hash, node_idx);
   search.nodes[search.root_idx].children.push(Edge {
-    pos,
-    hash,
     visits,
-    prior,
-    virtual_losses: 0,
+    ..Edge::new(pos, hash, prior)
   });
 }
 
@@ -1289,13 +1295,7 @@ fn reference_child_ignores_unexplored_edges() {
   // leaves its stability resting on its low prior alone.
   add_weighted_root_child(&mut search, 10, 1, 10.0, 0.01);
   // Never explored: no weight at all, but enough prior to out-score that.
-  search.nodes[0].children.push(Edge {
-    pos: 11,
-    hash: 11 as Hash,
-    visits: 0,
-    prior: 0.5,
-    virtual_losses: 0,
-  });
+  search.nodes[0].children.push(Edge::new(11, 11 as Hash, 0.5));
   search.nodes[0].visits = 2;
 
   let (idx, weight) = search.reference_child().unwrap();
@@ -1307,13 +1307,7 @@ fn reference_child_ignores_unexplored_edges() {
 
   // With nothing explored there is no reference at all, and no target to record.
   let mut search = Search::<f64>::new(PARAMS);
-  search.nodes[0].children.push(Edge {
-    pos: 11,
-    hash: 11 as Hash,
-    visits: 0,
-    prior: 0.5,
-    virtual_losses: 0,
-  });
+  search.nodes[0].children.push(Edge::new(11, 11 as Hash, 0.5));
   assert_eq!(search.reference_child(), None);
   assert!(search.pruned_weights().next().is_none());
 }
@@ -2110,7 +2104,7 @@ fn a_reused_root_gets_its_priors_re_predicted_at_root_optimism() {
   assert!(field.put_point(pos.get(), Player::Red));
   let root = &search.nodes[search.root_idx];
   assert!(!root.children.is_empty(), "the new root should come expanded");
-  let inherited: Vec<u64> = root.children.iter().map(|edge| edge.visits).collect();
+  let inherited: Vec<u32> = root.children.iter().map(|edge| edge.visits).collect();
   // Expanded as an inner node, so its priors are the uniform optimistic policy.
   let priors: Vec<f64> = root.children.iter().map(|edge| edge.prior).collect();
   assert!(priors.iter().all(|&prior| (prior - priors[0]).abs() < 1e-9));
@@ -2191,7 +2185,7 @@ fn transposing_paths_of_one_batch_are_evaluated_once() {
 
   let mut expanded = 0;
   for (idx, node) in search.nodes.iter().enumerate() {
-    let edge_visits = node.children.iter().map(|edge| edge.visits).sum::<u64>();
+    let edge_visits = node.children.iter().map(|edge| u64::from(edge.visits)).sum::<u64>();
     assert_eq!(
       node.visits,
       node.own_visits + edge_visits,
@@ -2265,7 +2259,7 @@ fn playouts_stop_at_transpositions_ahead_of_their_edge() {
         if edge.visits > 0 {
           let child = &search.nodes[search.map[&edge.hash]];
           assert!(
-            edge.visits <= child.visits,
+            u64::from(edge.visits) <= child.visits,
             "with {readouts} readouts an edge of node {idx} claims {} visits of a node holding {}",
             edge.visits,
             child.visits
@@ -2393,7 +2387,7 @@ fn childless_nodes_keep_their_playout_count_through_a_recompute() {
   futures::executor::block_on(search.mcgs(&mut field, Player::Black, &model, 0, &mut rng)).unwrap();
 
   for (idx, node) in search.nodes.iter().enumerate() {
-    let edge_visits = node.children.iter().map(|edge| edge.visits).sum::<u64>();
+    let edge_visits = node.children.iter().map(|edge| u64::from(edge.visits)).sum::<u64>();
     assert_eq!(
       node.visits,
       node.own_visits + edge_visits,
@@ -2581,7 +2575,7 @@ fn expanded_nodes(search: &Search<f64>) -> std::collections::HashMap<Hash, Expan
       let mut priors = node
         .children
         .iter()
-        .map(|edge| (edge.pos, edge.prior))
+        .map(|edge| (edge.pos(), edge.prior))
         .collect::<Vec<_>>();
       priors.sort_by_key(|&(pos, _)| pos);
       (hash, (node.raw_winloss, node.raw_score, node.weight, priors))
@@ -2717,7 +2711,7 @@ fn edge_priors(node: &Node<f64>) -> Vec<(Pos, f64)> {
   let mut priors = node
     .children
     .iter()
-    .map(|edge| (edge.pos, edge.prior))
+    .map(|edge| (edge.pos(), edge.prior))
     .collect::<Vec<_>>();
   priors.sort_by_key(|&(pos, _)| pos);
   priors
@@ -2778,7 +2772,7 @@ fn random_symmetries_read_the_policy_back_into_the_field() {
     if let Some(&child_idx) = search.map.get(&edge.hash)
       && !search.nodes[child_idx].children.is_empty()
     {
-      assert!(field.put_point(edge.pos, Player::Red));
+      assert!(field.put_point(edge.pos(), Player::Red));
       assert_priors_eq(
         &edge_priors(&search.nodes[child_idx]),
         &neighbour_priors(&field, Player::Black),

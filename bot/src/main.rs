@@ -77,18 +77,22 @@ struct Play {
   awaiting_move: bool,
 }
 
+/// Tells the AI to stop thinking when dropped.
+#[derive(Default)]
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+  fn drop(&mut self) {
+    self.0.store(true, Ordering::Relaxed);
+  }
+}
+
 /// A running analysis.
 struct Thinking {
   game_id: Uuid,
-  stop: Arc<AtomicBool>,
   reply: oneshot::Receiver<Option<(u32, u32)>>,
-}
-
-impl Drop for Thinking {
-  fn drop(&mut self) {
-    // Nobody will wait for the move anymore.
-    self.stop.store(true, Ordering::Relaxed);
-  }
+  /// Nobody will wait for the move after this is dropped.
+  _stop: StopOnDrop,
 }
 
 struct Bot {
@@ -183,6 +187,9 @@ impl Bot {
     let mut player_id = None;
     let mut play: Option<Play> = None;
     let mut thinking: Option<Thinking> = None;
+    // Thinking on the opponent's turn. Stays set until the turn ends, even if
+    // the time for it runs out earlier.
+    let mut pondering: Option<StopOnDrop> = None;
     let mut ping = tokio::time::interval(PING_INTERVAL);
     // The server answers invalid requests by closing the connection.
     let mut creating = false;
@@ -382,6 +389,7 @@ impl Bot {
               .collect(),
           })?;
           thinking = None;
+          pondering = None;
           play = Some(Play {
             game_id,
             color,
@@ -404,6 +412,7 @@ impl Bot {
           let Some(play) = play.as_mut().filter(|play| play.game_id == game_id) else {
             continue;
           };
+          pondering = None;
           self.ai.send(Command::Put {
             x: _move.coordinate.x,
             y: _move.coordinate.y,
@@ -436,19 +445,33 @@ impl Bot {
       {
         let time = self.move_time(play);
         log::info!("Thinking for {:?}", time);
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = StopOnDrop::default();
         let (reply_sender, reply) = oneshot::channel();
         self.ai.send(Command::Analyze {
           player: play.color,
           time,
-          stop: stop.clone(),
+          stop: stop.0.clone(),
           reply: reply_sender,
         })?;
         thinking = Some(Thinking {
           game_id: play.game_id,
-          stop,
           reply,
+          _stop: stop,
         });
+      }
+
+      if let Some(time) = self.config.ponder_time
+        && let Some(play) = play.as_ref()
+        && play.next != play.color
+        && pondering.is_none()
+      {
+        let stop = StopOnDrop::default();
+        self.ai.send(Command::Ponder {
+          player: play.next,
+          time,
+          stop: stop.0.clone(),
+        })?;
+        pondering = Some(stop);
       }
     }
   }

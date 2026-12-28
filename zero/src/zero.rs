@@ -23,7 +23,7 @@ type PolicyAnalysis<N> = (Vec<(Pos, N)>, N);
 #[derive(Clone)]
 pub struct Zero<N: Float, M: Model<N>> {
   model: M,
-  search: Search<N>,
+  pub(crate) search: Search<N>,
   /// Player to move at the search root.
   player: Player,
   /// Number of moves played on the field when the root was set.
@@ -32,7 +32,7 @@ pub struct Zero<N: Float, M: Model<N>> {
   hash: Hash,
   /// Komi multiplied by 2 from Red's perspective.
   komi_x_2: i32,
-  /// The parameters every search starts with.
+  /// The parameters of the searches on our own turn.
   params: Params,
 }
 
@@ -52,8 +52,6 @@ where
   /// counts a draw, see [`Params::draw_contempt`]. The opponent is taken to
   /// count it as an even game.
   pub fn new(model: M, komi_x_2: i32, draw_contempt: f64) -> Self {
-    // The tree is only kept while the same player is to move at the root, see
-    // `update`, so the root is always the searching player.
     let params = Params {
       draw_contempt,
       opponent_draw_contempt: 0.0,
@@ -80,7 +78,7 @@ where
   }
 
   fn init(&mut self, field: &Field, player: Player) {
-    self.search = Search::new(self.params);
+    self.search = Search::new(self.search.params);
     self.player = player;
     self.moves_count = field.moves_count();
     self.hash = field.hash();
@@ -120,14 +118,16 @@ where
     self.search.compact();
   }
 
-  pub async fn best_moves<SS: Fn() -> bool, R: Rng>(
+  /// Grows the graph from the current `field`/`player` and returns the number of
+  /// iterations made.
+  async fn search<SS: Fn() -> bool, R: Rng>(
     &mut self,
     field: &Field,
     player: Player,
     rng: &mut R,
     should_stop: &SS,
     max_iterations_count: u32,
-  ) -> Result<Analysis<N>, <M as Model<N>>::E> {
+  ) -> Result<u32, <M as Model<N>>::E> {
     self.update(field, player);
 
     // TODO: check if game is over
@@ -140,7 +140,44 @@ where
     }
     info!("Iterations count: {}.", iterations);
 
+    Ok(iterations)
+  }
+
+  pub async fn best_moves<SS: Fn() -> bool, R: Rng>(
+    &mut self,
+    field: &Field,
+    player: Player,
+    rng: &mut R,
+    should_stop: &SS,
+    max_iterations_count: u32,
+  ) -> Result<Analysis<N>, <M as Model<N>>::E> {
+    self.search.params = self.params;
+    let iterations = self
+      .search(field, player, rng, should_stop, max_iterations_count)
+      .await?;
+
     Ok((self.search.play_selection(), iterations, self.search.winloss()))
+  }
+
+  /// Searches on the opponent's turn: `player` is the opponent, who is to move.
+  /// The next [`Self::best_moves`] goes on with the part of the graph below the
+  /// move the opponent makes.
+  pub async fn ponder<SS: Fn() -> bool, R: Rng>(
+    &mut self,
+    field: &Field,
+    player: Player,
+    rng: &mut R,
+    should_stop: &SS,
+  ) -> Result<(), <M as Model<N>>::E> {
+    // The opponent is at the root now, and each side keeps its own contempt. The
+    // contempts never enter the values the graph holds, so it's still reused.
+    self.search.params = Params {
+      draw_contempt: self.params.opponent_draw_contempt,
+      opponent_draw_contempt: self.params.draw_contempt,
+      ..self.params
+    };
+    self.search(field, player, rng, should_stop, u32::MAX).await?;
+    Ok(())
   }
 }
 

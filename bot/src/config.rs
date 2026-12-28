@@ -22,6 +22,8 @@ pub struct Config {
   pub time_divisor: u32,
   pub time_gap: Duration,
   pub max_move_time: Option<Duration>,
+  /// How long to think on each opponent's turn at most, if at all.
+  pub ponder_time: Option<Duration>,
   pub reconnect_attempts: u32,
   pub ai: AIConfig,
   pub patterns: Vec<String>,
@@ -146,6 +148,23 @@ pub fn cli_parse() -> Config {
         .value_parser(value_parser!(humantime::Duration)),
     )
     .arg(
+      Arg::new("ponder")
+        .long("ponder")
+        .help("Think on the opponent's turn. Has no effect with the Heuristic and ZeroPolicy solvers")
+        .action(clap::ArgAction::SetTrue),
+    )
+    .arg(
+      Arg::new("max-ponder-time")
+        .long("max-ponder-time")
+        .help(
+          "Upper limit of time spent thinking on a single opponent's turn. The search tree grows all that time, so \
+           it limits the memory usage",
+        )
+        .num_args(1)
+        .value_parser(value_parser!(humantime::Duration))
+        .default_value("1m"),
+    )
+    .arg(
       Arg::new("reconnect-attempts")
         .long("reconnect-attempts")
         .help("How many times in a row to try reconnecting after the connection is lost")
@@ -263,6 +282,7 @@ pub fn cli_parse() -> Config {
     max_move_time: matches
       .get_one::<humantime::Duration>("max-move-time")
       .map(|&duration| duration.into()),
+    ponder_time: matches.get_flag("ponder").then(|| duration("max-ponder-time")),
     reconnect_attempts: matches.get_one("reconnect-attempts").copied().unwrap(),
     ai: parse_config(&matches),
     patterns: matches
