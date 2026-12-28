@@ -232,9 +232,12 @@ pub enum Request {
   Draw {
     game_id: GameId,
   },
-  /// Change user's own nickname.
-  ChangeNickname {
+  /// Answer to `Response::ChooseNickname`.
+  ChooseNickname {
     nickname: String,
+    /// `registration` of the response.
+    #[serde(default)]
+    registration: Option<String>,
   },
   /// Check if a nickname is available.
   CheckNickname {
@@ -276,6 +279,17 @@ pub enum Response {
     player_id: PlayerId,
     cookie: String,
   },
+  /// The player has to choose a nickname. If it's not available anymore when
+  /// it's chosen, the answer is `NicknameAvailable`.
+  ChooseNickname {
+    /// Set if the player doesn't exist yet: it's created and signed in when the
+    /// nickname is chosen. Otherwise the player is signed in already, but still
+    /// has a generated nickname.
+    registration: Option<String>,
+    suggestion: Option<String>,
+  },
+  /// It took too long to choose a nickname, so the player has to sign in again.
+  RegistrationExpired,
   PlayerJoined {
     player_id: PlayerId,
     player: Player,

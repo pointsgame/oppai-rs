@@ -748,3 +748,196 @@ async fn simultaneous_connections_do_not_block_each_other() {
   }
   serve.abort();
 }
+
+fn oidc_player(subject: &str) -> db::OidcPlayer {
+  db::OidcPlayer {
+    subject: subject.to_string(),
+    email: Some(format!("{subject}@example.invalid")),
+    email_verified: Some(true),
+    name: None,
+    nickname: None,
+    preferred_username: None,
+  }
+}
+
+/// A session with a connection which responses can be read from.
+fn connected_session(shared: &Arc<SessionShared>, state: &State) -> (Session<StdRng>, Receiver<message::Response>) {
+  let session = Session::new(shared.clone(), make_rng::<StdRng>());
+  let (tx, rx) = mpsc::channel(CONNECTION_BUFFER);
+  state
+    .connections
+    .pin()
+    .insert(session.connection_id, Arc::new(Mutex::new(tx)));
+  (session, rx)
+}
+
+fn next(rx: &mut Receiver<message::Response>) -> message::Response {
+  rx.next().now_or_never().flatten().expect("a response must be sent")
+}
+
+async fn registration(session: &Session<StdRng>, state: &State, rx: &mut Receiver<message::Response>) -> String {
+  session
+    .ask_registration(state, oidc_player("subject"), true)
+    .await
+    .unwrap();
+  let message::Response::ChooseNickname {
+    registration: Some(registration),
+    suggestion: None,
+  } = next(rx)
+  else {
+    panic!("a new player must be asked for a nickname");
+  };
+  registration
+}
+
+#[test]
+fn generated_nicknames_are_recognized() {
+  for nickname in ["player_a1B2", "player_a1B2_2", "player_a1B2_15"] {
+    assert!(db::is_generated_nickname(nickname), "{nickname}");
+  }
+  for nickname in [
+    "player",
+    "player_",
+    "player_a1B",
+    "player_a1B2c",
+    "player_a1B2_",
+    "player_a1B2_x",
+    "a1B2",
+  ] {
+    assert!(!db::is_generated_nickname(nickname), "{nickname}");
+  }
+}
+
+#[test]
+fn suggested_nickname_never_comes_from_email() {
+  let mut player = oidc_player("subject");
+  assert_eq!(player.suggested_nickname(), None);
+  player.name = Some("John Doe".to_string());
+  assert_eq!(player.suggested_nickname(), Some("John_Doe".to_string()));
+}
+
+#[tokio::test]
+async fn new_player_is_created_with_the_chosen_nickname() {
+  let shared = shared();
+  let state = State::default();
+  shared.db.create_bot("Taken".to_string(), vec![1]).await.unwrap();
+  let (mut session, mut rx) = connected_session(&shared, &state);
+  let registration = registration(&session, &state, &mut rx).await;
+
+  // Nothing is saved until an available nickname is chosen.
+  for nickname in ["taken", "a", "with space", "player_a1B2"] {
+    session
+      .choose_nickname(&state, nickname.to_string(), Some(registration.clone()))
+      .await
+      .unwrap();
+    assert_eq!(
+      next(&mut rx),
+      message::Response::NicknameAvailable {
+        nickname: nickname.to_string(),
+        available: false
+      }
+    );
+  }
+  assert_eq!(session.player_id, None);
+  assert_eq!(shared.db.find_player(&oidc_player("subject")).await.unwrap(), None);
+
+  session
+    .choose_nickname(&state, "chosen".to_string(), Some(registration.clone()))
+    .await
+    .unwrap();
+  let player = shared.db.find_player(&oidc_player("subject")).await.unwrap().unwrap();
+  assert_eq!(player.nickname, "chosen");
+  assert_eq!(session.player_id, Some(PlayerId(player.id)));
+  assert!(matches!(next(&mut rx), message::Response::PlayerJoined { .. }));
+  assert!(matches!(next(&mut rx), message::Response::Auth { .. }));
+  assert!(rx.next().now_or_never().is_none());
+
+  // Choosing in another tab signs in as the same player.
+  let (mut other, _rx) = connected_session(&shared, &state);
+  other
+    .choose_nickname(&state, "another".to_string(), Some(registration))
+    .await
+    .unwrap();
+  assert_eq!(other.player_id, session.player_id);
+  assert_eq!(shared.db.get_player(player.id).await.unwrap().nickname, "chosen");
+}
+
+#[tokio::test]
+async fn invalid_registration_is_rejected() {
+  let shared = shared();
+  let state = State::default();
+  let (mut session, mut rx) = connected_session(&shared, &state);
+
+  let mut jar = CookieJar::new();
+  jar.private_mut(&shared.cookie_key).add(Cookie::new(
+    "kropki_registration",
+    serde_json::to_string(&RegistrationCookie {
+      oidc_player: oidc_player("subject"),
+      remember_me: true,
+      expires_at: SystemTime::now() - Duration::from_secs(1),
+    })
+    .unwrap(),
+  ));
+  let expired = jar.get("kropki_registration").unwrap().value().to_string();
+
+  for registration in [expired, "forged".to_string()] {
+    session
+      .choose_nickname(&state, "chosen".to_string(), Some(registration))
+      .await
+      .unwrap();
+    assert_eq!(next(&mut rx), message::Response::RegistrationExpired);
+  }
+  assert_eq!(session.player_id, None);
+}
+
+#[tokio::test]
+async fn generated_nickname_is_replaced_once() {
+  let shared = shared();
+  let state = State::default();
+  let player = shared
+    .db
+    .create_player(&oidc_player("subject"), "player_a1B2")
+    .await
+    .unwrap()
+    .unwrap();
+  let (mut session, mut rx) = connected_session(&shared, &state);
+
+  // Signing in works as usual, but the player is asked for a nickname.
+  session.sign_in(&state, player.clone(), true).await.unwrap();
+  assert!(matches!(next(&mut rx), message::Response::PlayerJoined { .. }));
+  assert!(matches!(next(&mut rx), message::Response::Auth { .. }));
+  let ask = message::Response::ChooseNickname {
+    registration: None,
+    suggestion: None,
+  };
+  assert_eq!(next(&mut rx), ask);
+
+  // So is a player who was signed in before.
+  let mut restored = Session::new(shared.clone(), make_rng::<StdRng>());
+  restored.player_id = Some(PlayerId(player.id));
+  let (tx, mut restored_rx) = mpsc::channel(CONNECTION_BUFFER);
+  restored.init(&state, tx).await.unwrap();
+  assert!(matches!(next(&mut restored_rx), message::Response::Init { .. }));
+  assert_eq!(next(&mut restored_rx), ask);
+  assert!(matches!(next(&mut rx), message::Response::PlayerJoined { .. }));
+
+  session
+    .choose_nickname(&state, "chosen".to_string(), None)
+    .await
+    .unwrap();
+  for rx in [&mut rx, &mut restored_rx] {
+    let message::Response::NicknameChanged { player_id, player } = next(rx) else {
+      panic!("everyone must know the new nickname");
+    };
+    assert_eq!(player_id, session.player_id.unwrap());
+    assert_eq!(player.nickname, "chosen");
+  }
+
+  // The chosen nickname is permanent.
+  session
+    .choose_nickname(&state, "another".to_string(), None)
+    .await
+    .unwrap();
+  assert!(rx.next().now_or_never().is_none());
+  assert_eq!(shared.db.get_player(player.id).await.unwrap().nickname, "chosen");
+}

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use oppai_field::player::Player as OppaiPlayer;
-use rand::{Rng, RngExt, distr::Alphanumeric};
+use serde::{Deserialize, Serialize};
 use time::PrimitiveDateTime;
 use uuid::Uuid;
 
@@ -70,6 +70,19 @@ pub struct Player {
 pub const NICKNAME_MIN_LENGTH: usize = 3;
 pub const NICKNAME_MAX_LENGTH: usize = 32;
 
+/// Whether a nickname looks like the ones players used to get before they could
+/// choose: `player_` with 4 random characters, and a number if it was taken.
+pub fn is_generated_nickname(nickname: &str) -> bool {
+  let Some(rest) = nickname.strip_prefix("player_") else {
+    return false;
+  };
+  let (random, number) = rest.split_once('_').unwrap_or((rest, "0"));
+  random.len() == 4
+    && random.chars().all(|c| c.is_ascii_alphanumeric())
+    && !number.is_empty()
+    && number.chars().all(|c| c.is_ascii_digit())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rating {
   pub rating: f64,
@@ -78,6 +91,11 @@ pub struct Rating {
 }
 
 impl Player {
+  /// Whether the player still has to choose a nickname.
+  pub fn needs_nickname(&self) -> bool {
+    !self.is_bot && is_generated_nickname(&self.nickname)
+  }
+
   pub fn with_rating(self, rating: Rating) -> Player {
     Player {
       rating: rating.rating,
@@ -88,6 +106,7 @@ impl Player {
   }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OidcPlayer {
   pub subject: String,
   pub email: Option<String>,
@@ -106,7 +125,10 @@ impl OidcPlayer {
       .or(self.name.as_deref())
   }
 
-  pub fn sanitized_nickname<R: Rng>(&self, rng: &mut R) -> String {
+  /// A valid nickname made of what the provider knows about the player, if it
+  /// knows anything. The email and the subject are never used, since nicknames
+  /// are public.
+  pub fn suggested_nickname(&self) -> Option<String> {
     self
       .nickname()
       .map(|nickname| {
@@ -119,16 +141,6 @@ impl OidcPlayer {
           .collect::<String>()
       })
       .filter(|nickname| nickname.chars().count() >= NICKNAME_MIN_LENGTH)
-      .unwrap_or_else(|| {
-        format!(
-          "player_{}",
-          rng
-            .sample_iter(&Alphanumeric)
-            .map(|n| n as char)
-            .take(4)
-            .collect::<String>()
-        )
-      })
   }
 }
 
@@ -200,7 +212,12 @@ pub struct UnfinishedGame {
 }
 
 pub trait Db {
-  async fn get_or_create_player<R: Rng>(&self, oidc_player: OidcPlayer, rng: &mut R) -> Result<Player>;
+  /// Finds the player an OIDC identity belongs to and saves its new claims. An
+  /// unknown identity is linked to the player with the same verified email.
+  async fn find_player(&self, oidc_player: &OidcPlayer) -> Result<Option<Player>>;
+  /// Creates a player for an OIDC identity. Returns `None` if the nickname is
+  /// taken.
+  async fn create_player(&self, oidc_player: &OidcPlayer, nickname: &str) -> Result<Option<Player>>;
   #[cfg(feature = "test")]
   async fn get_or_create_test_player(&self, name: String) -> Result<Player>;
   async fn get_player(&self, player_id: Uuid) -> Result<Player>;
@@ -215,8 +232,10 @@ pub trait Db {
   async fn create_game(&self, game: Game, opening_moves: Vec<Move>) -> Result<()>;
   async fn create_move(&self, m: Move) -> Result<()>;
   async fn create_draw_offer(&self, draw_offer: DrawOffer) -> Result<()>;
-  async fn update_player_nickname(&self, player_id: Uuid, nickname: String) -> Result<()>;
-  async fn is_nickname_available(&self, nickname: String) -> Result<bool>;
+  /// Returns `false` without changing anything if the nickname is taken.
+  async fn update_player_nickname(&self, player_id: Uuid, nickname: &str) -> Result<bool>;
+  /// Nicknames that differ only by case are considered the same.
+  async fn is_nickname_available(&self, nickname: &str) -> Result<bool>;
   async fn get_player_by_nickname(&self, nickname: &str) -> Result<Option<Player>>;
   async fn get_game(&self, game_id: Uuid) -> Result<GameWithMoves>;
   async fn get_unfinished_games(&self) -> Result<Vec<UnfinishedGame>>;

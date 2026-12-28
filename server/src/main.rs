@@ -250,6 +250,9 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// again.
 const PROVIDER_METADATA_TTL: Duration = Duration::from_secs(5 * 60);
 
+/// How long a new player may choose a nickname before having to sign in again.
+const REGISTRATION_TTL: Duration = Duration::from_secs(60 * 60);
+
 /// Generates a random bot token. Only its hash is stored, so it's shown once.
 fn generate_bot_token<R: Rng>(rng: &mut R) -> String {
   hex::encode(rng.random::<[u8; 32]>())
@@ -270,6 +273,14 @@ struct AuthStateCookie {
   nonce: Nonce,
   csrf_state: CsrfToken,
   remember_me: bool,
+}
+
+/// Someone who has signed in with the OIDC provider, but has no player yet.
+#[derive(Debug, Serialize, Deserialize)]
+struct RegistrationCookie {
+  oidc_player: db::OidcPlayer,
+  remember_me: bool,
+  expires_at: SystemTime,
 }
 
 struct SessionShared {
@@ -609,30 +620,71 @@ impl<R: Rng> Session<R> {
       }
     }
 
-    let player = self
-      .shared
-      .db
-      .get_or_create_player(
-        db::OidcPlayer {
-          subject: claims.subject().to_string(),
-          email: claims.email().map(|email| email.to_string()),
-          email_verified: claims.email_verified(),
-          name: claims
-            .name()
-            .and_then(|name| name.get(None))
-            .map(|name| name.to_string()),
-          nickname: claims
-            .nickname()
-            .and_then(|nickname| nickname.get(None))
-            .map(|nickname| nickname.to_string()),
-          preferred_username: claims
-            .preferred_username()
-            .map(|preferred_username| preferred_username.to_string()),
+    let oidc_player = db::OidcPlayer {
+      subject: claims.subject().to_string(),
+      email: claims.email().map(|email| email.to_string()),
+      email_verified: claims.email_verified(),
+      name: claims
+        .name()
+        .and_then(|name| name.get(None))
+        .map(|name| name.to_string()),
+      nickname: claims
+        .nickname()
+        .and_then(|nickname| nickname.get(None))
+        .map(|nickname| nickname.to_string()),
+      preferred_username: claims
+        .preferred_username()
+        .map(|preferred_username| preferred_username.to_string()),
+    };
+
+    match self.shared.db.find_player(&oidc_player).await? {
+      Some(player) => self.sign_in(state, player, auth_state.remember_me).await,
+      None => self.ask_registration(state, oidc_player, auth_state.remember_me).await,
+    }
+  }
+
+  /// Asks a new player to choose a nickname. Nothing is saved until then, the
+  /// client gets everything needed to create the player encrypted.
+  async fn ask_registration(&self, state: &State, oidc_player: db::OidcPlayer, remember_me: bool) -> Result<()> {
+    let suggestion = oidc_player.suggested_nickname();
+    let mut jar = CookieJar::new();
+    jar.private_mut(&self.shared.cookie_key).add(Cookie::new(
+      "kropki_registration",
+      serde_json::to_string(&RegistrationCookie {
+        oidc_player,
+        remember_me,
+        expires_at: SystemTime::now() + REGISTRATION_TTL,
+      })?,
+    ));
+    let registration = jar.get("kropki_registration").unwrap().value().to_string();
+
+    state
+      .send_to_connection(
+        self.connection_id,
+        message::Response::ChooseNickname {
+          registration: Some(registration),
+          suggestion,
         },
-        &mut self.rng,
       )
-      .await?;
+      .await
+  }
+
+  /// Asks the signed in player to replace a generated nickname.
+  async fn ask_nickname(&self, state: &State) -> Result<()> {
+    state
+      .send_to_connection(
+        self.connection_id,
+        message::Response::ChooseNickname {
+          registration: None,
+          suggestion: None,
+        },
+      )
+      .await
+  }
+
+  async fn sign_in(&mut self, state: &State, player: db::Player, remember_me: bool) -> Result<()> {
     let player_id = PlayerId(player.id);
+    let needs_nickname = player.needs_nickname();
 
     // Signing in again replaces the previous player of the connection.
     self.sign_out(state).await;
@@ -646,7 +698,7 @@ impl<R: Rng> Session<R> {
       })
       .await;
 
-    let duration = if auth_state.remember_me {
+    let duration = if remember_me {
       CookieDuration::weeks(12)
     } else {
       CookieDuration::weeks(1)
@@ -661,7 +713,7 @@ impl<R: Rng> Session<R> {
       .unwrap(),
     ))
     .path("/")
-    .expires(if auth_state.remember_me {
+    .expires(if remember_me {
       Expiration::DateTime(OffsetDateTime::now_utc() + duration)
     } else {
       Expiration::Session
@@ -681,53 +733,17 @@ impl<R: Rng> Session<R> {
       )
       .await?;
 
+    if needs_nickname {
+      self.ask_nickname(state).await?;
+    }
+
     Ok(())
   }
 
   #[cfg(feature = "test")]
   async fn auth_test(&mut self, state: &State, name: String) -> Result<()> {
     let player = self.shared.db.get_or_create_test_player(name).await?;
-    let player_id = PlayerId(player.id);
-
-    // Signing in again replaces the previous player of the connection.
-    self.sign_out(state).await;
-    self.player_id = Some(player_id);
-    state.insert_players_connection(player_id, self.connection_id);
-
-    state
-      .send_to_all(message::Response::PlayerJoined {
-        player_id,
-        player: player.into(),
-      })
-      .await;
-
-    let mut jar = CookieJar::new();
-    let cookie = Cookie::build((
-      "kropki",
-      serde_json::to_string(&CookieData {
-        player_id,
-        expires_at: SystemTime::now() + CookieDuration::weeks(1),
-      })
-      .unwrap(),
-    ))
-    .path("/")
-    .expires(Expiration::Session)
-    .same_site(SameSite::Strict)
-    .secure(true)
-    .build();
-    jar.private_mut(&self.shared.cookie_key).add(cookie);
-
-    state
-      .send_to_connection(
-        self.connection_id,
-        message::Response::Auth {
-          player_id,
-          cookie: jar.get("kropki").unwrap().to_string(),
-        },
-      )
-      .await?;
-
-    Ok(())
+    self.sign_in(state, player, false).await
   }
 
   async fn init(&self, state: &State, tx: Sender<message::Response>) -> Result<()> {
@@ -856,6 +872,7 @@ impl<R: Rng> Session<R> {
     // and so would everyone sending something to all.
     drop(connection_c_lock);
     if let Some(player) = player {
+      let needs_nickname = player.needs_nickname();
       state
         .send_to_all_except(
           self.connection_id,
@@ -865,6 +882,9 @@ impl<R: Rng> Session<R> {
           },
         )
         .await;
+      if needs_nickname {
+        self.ask_nickname(state).await?;
+      }
     }
 
     Ok(())
@@ -1664,24 +1684,71 @@ impl<R: Rng> Session<R> {
     true
   }
 
-  async fn change_nickname(&mut self, state: &State, nickname: String) -> Result<()> {
-    if !Self::is_nickname_valid(&nickname) {
-      anyhow::bail!("Invalid nickname format");
+  async fn is_nickname_available(&self, nickname: &str) -> Result<bool> {
+    Ok(
+      Self::is_nickname_valid(nickname)
+        && !db::is_generated_nickname(nickname)
+        && self.shared.db.is_nickname_available(nickname).await?,
+    )
+  }
+
+  async fn choose_nickname(&mut self, state: &State, nickname: String, registration: Option<String>) -> Result<()> {
+    if let Some(registration) = registration {
+      self.register(state, nickname, registration).await
+    } else {
+      self.replace_generated_nickname(state, nickname).await
+    }
+  }
+
+  /// Creates a player for someone who has signed in for the first time.
+  async fn register(&mut self, state: &State, nickname: String, registration: String) -> Result<()> {
+    let mut jar = CookieJar::new();
+    jar.add(Cookie::new("kropki_registration", registration));
+    let Some(registration) = jar
+      .private(&self.shared.cookie_key)
+      .get("kropki_registration")
+      .and_then(|cookie| serde_json::from_str::<RegistrationCookie>(cookie.value()).ok())
+      .filter(|registration| registration.expires_at >= SystemTime::now())
+    else {
+      return state
+        .send_to_connection(self.connection_id, message::Response::RegistrationExpired)
+        .await;
+    };
+
+    // The player might have been created already, e.g. from another tab.
+    let mut player = self.shared.db.find_player(&registration.oidc_player).await?;
+    if player.is_none() && self.is_nickname_available(&nickname).await? {
+      player = self
+        .shared
+        .db
+        .create_player(&registration.oidc_player, &nickname)
+        .await?;
+      if let Some(player) = player.as_ref() {
+        log::info!("Player {} registered as '{}'", player.id, player.nickname);
+      }
     }
 
+    match player {
+      Some(player) => self.sign_in(state, player, registration.remember_me).await,
+      None => self.send_nickname_available(state, nickname, false).await,
+    }
+  }
+
+  async fn replace_generated_nickname(&self, state: &State, nickname: String) -> Result<()> {
     let player_id = self.player_id()?;
-
-    if self.is_bot {
-      anyhow::bail!("bot {} attempted to change its nickname", player_id);
+    // The nickname might have been chosen already, e.g. in another tab.
+    if !self.shared.db.get_player(player_id.0).await?.needs_nickname() {
+      log::warn!("Player {} attempted to change a chosen nickname", player_id);
+      return Ok(());
     }
 
-    self
-      .shared
-      .db
-      .update_player_nickname(player_id.0, nickname.clone())
-      .await?;
+    if !self.is_nickname_available(&nickname).await?
+      || !self.shared.db.update_player_nickname(player_id.0, &nickname).await?
+    {
+      return self.send_nickname_available(state, nickname, false).await;
+    }
 
-    log::info!("Player {} changed nickname to '{}'", player_id.0, nickname);
+    log::info!("Player {} changed nickname to '{}'", player_id, nickname);
 
     let player = self.shared.db.get_player(player_id.0).await?;
 
@@ -1695,18 +1762,18 @@ impl<R: Rng> Session<R> {
     Ok(())
   }
 
-  async fn check_nickname(&self, state: &State, nickname: String) -> Result<()> {
-    let available =
-      Self::is_nickname_valid(&nickname) && self.shared.db.is_nickname_available(nickname.clone()).await?;
-
+  async fn send_nickname_available(&self, state: &State, nickname: String, available: bool) -> Result<()> {
     state
       .send_to_connection(
         self.connection_id,
         message::Response::NicknameAvailable { nickname, available },
       )
-      .await?;
+      .await
+  }
 
-    Ok(())
+  async fn check_nickname(&self, state: &State, nickname: String) -> Result<()> {
+    let available = self.is_nickname_available(&nickname).await?;
+    self.send_nickname_available(state, nickname, available).await
   }
 
   async fn accept_connection(mut self, state: Arc<State>, stream: TcpStream) -> Result<()> {
@@ -1830,7 +1897,9 @@ impl<R: Rng> Session<R> {
           message::Request::PutPoint { game_id, coordinate } => self.put_point(state, game_id, coordinate).await?,
           message::Request::Resign { game_id } => self.resign(state, game_id).await?,
           message::Request::Draw { game_id } => self.draw(state, game_id).await?,
-          message::Request::ChangeNickname { nickname } => self.change_nickname(state, nickname).await?,
+          message::Request::ChooseNickname { nickname, registration } => {
+            self.choose_nickname(state, nickname, registration).await?
+          }
           message::Request::CheckNickname { nickname } => self.check_nickname(state, nickname).await?,
         }
       }

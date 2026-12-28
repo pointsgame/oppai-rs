@@ -1,7 +1,6 @@
 use super::*;
 
 use anyhow::{Result, anyhow};
-use rand::Rng;
 use std::collections::HashMap;
 use std::sync::Arc;
 use time::PrimitiveDateTime;
@@ -25,26 +24,47 @@ struct DbState {
   draw_offers: HashMap<Uuid, Vec<DrawOffer>>,
 }
 
+impl DbState {
+  fn is_nickname_taken(&self, nickname: &str) -> bool {
+    let nickname = nickname.to_lowercase();
+    self
+      .players
+      .values()
+      .any(|player| player.nickname.to_lowercase() == nickname)
+  }
+}
+
 #[derive(Clone, Default)]
 pub struct InMemoryDb {
   state: Arc<RwLock<DbState>>,
 }
 
 impl Db for InMemoryDb {
-  async fn get_or_create_player<R: Rng>(&self, oidc_player: OidcPlayer, rng: &mut R) -> Result<Player> {
+  async fn find_player(&self, oidc_player: &OidcPlayer) -> Result<Option<Player>> {
+    let state = self.state.read().await;
+    Ok(
+      state
+        .oidc_lookup
+        .get(&oidc_player.subject)
+        .and_then(|player_id| state.players.get(player_id))
+        .cloned(),
+    )
+  }
+
+  async fn create_player(&self, oidc_player: &OidcPlayer, nickname: &str) -> Result<Option<Player>> {
     let mut state = self.state.write().await;
 
-    if let Some(player_id) = state.oidc_lookup.get(&oidc_player.subject) {
-      if let Some(player) = state.players.get(player_id) {
-        return Ok(player.clone());
-      }
+    if state.is_nickname_taken(nickname) {
+      return Ok(None);
+    }
+    if state.oidc_lookup.contains_key(&oidc_player.subject) {
+      return Err(anyhow!("OIDC identity {} already has a player", oidc_player.subject));
     }
 
     let id = Uuid::new_v4();
-
     let player = Player {
       id,
-      nickname: oidc_player.sanitized_nickname(rng),
+      nickname: nickname.to_string(),
       rating: 1500.0,
       deviation: 350.0,
       volatility: 0.06,
@@ -54,7 +74,7 @@ impl Db for InMemoryDb {
     state.oidc_lookup.insert(oidc_player.subject.clone(), id);
     state.players.insert(id, player.clone());
 
-    Ok(player)
+    Ok(Some(player))
   }
 
   #[cfg(feature = "test")]
@@ -196,20 +216,24 @@ impl Db for InMemoryDb {
     Ok(())
   }
 
-  async fn update_player_nickname(&self, player_id: Uuid, nickname: String) -> Result<()> {
+  async fn update_player_nickname(&self, player_id: Uuid, nickname: &str) -> Result<bool> {
     let mut state = self.state.write().await;
 
+    if state.is_nickname_taken(nickname) {
+      return Ok(false);
+    }
+
     if let Some(player) = state.players.get_mut(&player_id) {
-      player.nickname = nickname;
-      Ok(())
+      player.nickname = nickname.to_string();
+      Ok(true)
     } else {
       Err(anyhow!("Player with ID {} not found", player_id))
     }
   }
 
-  async fn is_nickname_available(&self, nickname: String) -> Result<bool> {
+  async fn is_nickname_available(&self, nickname: &str) -> Result<bool> {
     let state = self.state.read().await;
-    Ok(!state.players.values().any(|player| player.nickname == nickname))
+    Ok(!state.is_nickname_taken(nickname))
   }
 
   async fn get_player_by_nickname(&self, nickname: &str) -> Result<Option<Player>> {

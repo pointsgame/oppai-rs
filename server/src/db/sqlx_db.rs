@@ -2,7 +2,6 @@ use super::*;
 
 use anyhow::Result;
 use derive_more::{From, Into};
-use rand::Rng;
 use sqlx::{PgExecutor, Pool, Postgres};
 use time::PrimitiveDateTime;
 use uuid::Uuid;
@@ -31,8 +30,32 @@ VALUES ($1, $2, $3, $4, $5, $6)
   Ok(())
 }
 
+async fn insert_oidc_player<'e, E: PgExecutor<'e>>(
+  executor: E,
+  player_id: Uuid,
+  oidc_player: &OidcPlayer,
+) -> Result<()> {
+  sqlx::query(
+    "
+INSERT INTO oidc_players (player_id, subject, email, email_verified, \"name\", nickname, preferred_username)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+",
+  )
+  .bind(player_id)
+  .bind(&oidc_player.subject)
+  .bind(&oidc_player.email)
+  .bind(oidc_player.email_verified)
+  .bind(&oidc_player.name)
+  .bind(&oidc_player.nickname)
+  .bind(&oidc_player.preferred_username)
+  .execute(executor)
+  .await?;
+
+  Ok(())
+}
+
 impl Db for SqlxDb {
-  async fn get_or_create_player<R: Rng>(&self, oidc_player: OidcPlayer, rng: &mut R) -> Result<Player> {
+  async fn find_player(&self, oidc_player: &OidcPlayer) -> Result<Option<Player>> {
     let mut tx = self.pool.begin().await?;
 
     let player: Option<Player> = sqlx::query_as(
@@ -58,7 +81,7 @@ JOIN players ON updated.player_id = players.id
 
     if let Some(player) = player {
       tx.commit().await?;
-      return Ok(player);
+      return Ok(Some(player));
     }
 
     let player: Option<Player> = if let Some(email) = oidc_player.email.as_ref() {
@@ -81,38 +104,34 @@ LIMIT 1
       None
     };
 
-    let nickname = oidc_player.sanitized_nickname(rng);
+    if let Some(player) = player.as_ref() {
+      insert_oidc_player(&mut *tx, player.id, oidc_player).await?;
+    }
 
-    let player = if let Some(player) = player {
-      player
-    } else {
-      sqlx::query_as(
-        "
+    tx.commit().await?;
+
+    Ok(player)
+  }
+
+  async fn create_player(&self, oidc_player: &OidcPlayer, nickname: &str) -> Result<Option<Player>> {
+    let mut tx = self.pool.begin().await?;
+
+    let player: Option<Player> = sqlx::query_as(
+      "
 INSERT INTO players (id, nickname, registration_time)
-VALUES (gen_random_uuid(), unique_nickname($1), now())
+SELECT gen_random_uuid(), $1, now()
+WHERE NOT EXISTS (SELECT 1 FROM players WHERE lower(nickname) = lower($1))
+ON CONFLICT (nickname) DO NOTHING
 RETURNING id, nickname, rating, deviation, volatility, is_bot
 ",
-      )
-      .bind(nickname)
-      .fetch_one(&mut *tx)
-      .await?
-    };
-
-    sqlx::query(
-      "
-INSERT INTO oidc_players (player_id, subject, email, email_verified, \"name\", nickname, preferred_username)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
-",
     )
-    .bind(player.id)
-    .bind(&oidc_player.subject)
-    .bind(&oidc_player.email)
-    .bind(oidc_player.email_verified)
-    .bind(&oidc_player.name)
-    .bind(&oidc_player.nickname)
-    .bind(&oidc_player.preferred_username)
-    .execute(&mut *tx)
+    .bind(nickname)
+    .fetch_optional(&mut *tx)
     .await?;
+
+    if let Some(player) = player.as_ref() {
+      insert_oidc_player(&mut *tx, player.id, oidc_player).await?;
+    }
 
     tx.commit().await?;
 
@@ -291,31 +310,32 @@ VALUES ($1, $2, $3, $4, $5)
     .map(|_| ())
   }
 
-  async fn update_player_nickname(&self, player_id: Uuid, nickname: String) -> Result<()> {
-    sqlx::query(
+  async fn update_player_nickname(&self, player_id: Uuid, nickname: &str) -> Result<bool> {
+    let result = sqlx::query(
       "
 UPDATE players SET nickname = $1
-WHERE id = $2
+WHERE id = $2 AND NOT EXISTS (SELECT 1 FROM players WHERE lower(nickname) = lower($1))
 ",
     )
     .bind(nickname)
     .bind(player_id)
     .execute(&self.pool)
-    .await
-    .map_err(From::from)
-    .map(|_| ())
+    .await;
+
+    match result {
+      Ok(result) => Ok(result.rows_affected() > 0),
+      // Someone else has just taken it.
+      Err(sqlx::Error::Database(error)) if error.is_unique_violation() => Ok(false),
+      Err(error) => Err(error.into()),
+    }
   }
 
-  async fn is_nickname_available(&self, nickname: String) -> Result<bool> {
-    let count: i64 = sqlx::query_scalar(
-      "
-SELECT COUNT(*) FROM players WHERE nickname = $1
-",
-    )
-    .bind(nickname)
-    .fetch_one(&self.pool)
-    .await?;
-    Ok(count == 0)
+  async fn is_nickname_available(&self, nickname: &str) -> Result<bool> {
+    let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM players WHERE lower(nickname) = lower($1))")
+      .bind(nickname)
+      .fetch_one(&self.pool)
+      .await?;
+    Ok(!taken)
   }
 
   async fn get_player_by_nickname(&self, nickname: &str) -> Result<Option<Player>> {
