@@ -3,52 +3,33 @@
 ![Logo](/resources/Logo.svg)
 
 Oppai-rs (acronym for "OPen Points Artificial Intelligence") is an artificial
-intelligence for the game of points.
+intelligence for the game of points, also known as dots. It's the first
+superhuman AI for this game.
+
+Its strongest solver, Zero, combines a neural network trained by self-play with
+a tree search. It's inspired by [KataGo](https://github.com/lightvector/KataGo),
+[KataGoDots](https://github.com/KvanTTT/KataGoDots) and
+[Leela Chess Zero](https://github.com/LeelaChessZero/lc0).
 
 You can play with it using [iced module](iced).
 
-## Features
+## Neural network
 
-* Two algorithms for searching the optimal move: UCT, Minimax.
-* Two implementations of Minimax search: PVS (a.k.a. NegaScout), MTD(f).
-* UCT tree reuse between moves.
-* Trajectories for moves pruning in the Minimax search tree.
-* Lock-free multi-threading for both Minimax and UCT.
-* Transposition table using Zobrist hashing for Minimax.
-* DFA-based patterns searching.
-* DSU to optimize capturing (behind a feature flag since it's good only for UCT).
-* Time-based and complexity-based calculations.
-* Generic ladders solver.
+The Zero solver needs a trained model. Models are published on Hugging Face:
+[kurnevsky/oppai-b10c256nbt](https://huggingface.co/kurnevsky/oppai-b10c256nbt).
+The best one to choose is the latest SWA model, i.e. `model_swa_{N}.bpk` with the
+highest `N`.
 
-## Running
-
-Once you have rust installed on your system, compile with:
+Run with it using:
 
 ```sh
-cargo build --release
+cargo run --release --bin oppai-iced -- \
+  --solver zero \
+  --model model_swa_{N}.bpk \
+  --model-config zero-burn/configs/b10c256nbt.json
 ```
 
-Run with:
-
-```sh
-cargo run --release
-```
-
-or with:
-
-```sh
-./target/release/oppai-rs
-```
-
-If you are running the produced binary on the same CPU it was built on you might
-want to specify `target-cpu` flag:
-
-```sh
-RUSTFLAGS="-C target-cpu=native" \
-  cargo build --release
-```
-
-Depending on your hardware it might increase the performance by up to 10%.
+On many GPUs adding the `--half` flag makes it several times faster.
 
 ## Testing
 
@@ -70,18 +51,6 @@ Also if you have nightly rust you can run benchmarks with:
 ```sh
 cargo bench --features bench
 ```
-
-## Ideas
-
-* Fill debuts database.
-* Fill heuristics database.
-* Use patterns for UCT random games (see [link](http://pasky.or.cz/go/pachi-tr.pdf)).
-* Use patterns for Minimax best move prediction.
-* Smart time control for UCT (see [link](http://pasky.or.cz/go/pachi-tr.pdf)).
-* Smart time control for Minimax.
-* Think on enemy's move.
-* Forbid typical losing ladders.
-* Split trajectories by groups for Minimax and solve them independently.
 
 ## License
 
