@@ -13,14 +13,18 @@ pub enum Opening {
   Cross,
   TripleCross,
   QuadrupleCross,
+  /// The position given when creating the game.
+  Custom,
 }
 
-impl From<Opening> for InitialPosition {
-  fn from(opening: Opening) -> Self {
-    match opening {
-      Opening::Cross => InitialPosition::Cross,
-      Opening::TripleCross => InitialPosition::TripleCross,
-      Opening::QuadrupleCross => InitialPosition::QuadrupleCross,
+impl Opening {
+  /// The position the server generates, unless it's given.
+  pub fn initial_position(self) -> Option<InitialPosition> {
+    match self {
+      Opening::Cross => Some(InitialPosition::Cross),
+      Opening::TripleCross => Some(InitialPosition::TripleCross),
+      Opening::QuadrupleCross => Some(InitialPosition::QuadrupleCross),
+      Opening::Custom => None,
     }
   }
 }
@@ -63,7 +67,7 @@ pub struct Coordinate {
   pub y: u32,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Move {
   pub coordinate: Coordinate,
   pub player: Player,
@@ -122,6 +126,8 @@ pub enum Request {
     opponent: Option<String>,
     /// The color of the bot.
     color: Player,
+    /// The moves to start from, only for `Opening::Custom`.
+    position: Option<Vec<Move>>,
   },
   Close {
     game_id: Uuid,

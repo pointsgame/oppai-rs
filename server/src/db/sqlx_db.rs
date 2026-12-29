@@ -262,8 +262,8 @@ WHERE id IN (SELECT unnest($1::uuid[]))
 
     sqlx::query(
       "
-INSERT INTO games (id, red_player_id, black_player_id, start_time, width, height, total_time_ms, increment_ms, time_control, opening)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+INSERT INTO games (id, red_player_id, black_player_id, start_time, width, height, total_time_ms, increment_ms, time_control, opening, opening_moves_count)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ",
     )
     .bind(game.id)
@@ -276,6 +276,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
     .bind(game.increment_ms)
     .bind(game.time_control)
     .bind(game.opening)
+    .bind(game.opening_moves_count)
     .execute(&mut *tx)
     .await?;
 
@@ -354,7 +355,7 @@ WHERE nickname = $1
 
   async fn get_game(&self, game_id: Uuid) -> Result<GameWithMoves> {
     let game = sqlx::query_as::<_, Game>(
-      "SELECT id, red_player_id, black_player_id, start_time, width, height, total_time_ms, increment_ms, time_control, opening, result, finish_time FROM games WHERE id = $1"
+      "SELECT id, red_player_id, black_player_id, start_time, width, height, total_time_ms, increment_ms, time_control, opening, opening_moves_count, result, finish_time FROM games WHERE id = $1"
     )
     .bind(game_id)
     .fetch_one(&self.pool)
@@ -372,7 +373,7 @@ WHERE nickname = $1
 
   async fn get_unfinished_games(&self) -> Result<Vec<UnfinishedGame>> {
     let games = sqlx::query_as::<_, Game>(
-      "SELECT id, red_player_id, black_player_id, start_time, width, height, total_time_ms, increment_ms, time_control, opening, result, finish_time FROM games WHERE result IS NULL",
+      "SELECT id, red_player_id, black_player_id, start_time, width, height, total_time_ms, increment_ms, time_control, opening, opening_moves_count, result, finish_time FROM games WHERE result IS NULL",
     )
     .fetch_all(&self.pool)
     .await?;

@@ -1,6 +1,6 @@
 use crate::{
   ids::*,
-  message::{Opening, Response, TimeControl, TimeLeft},
+  message::{Move, Opening, Response, TimeControl, TimeLeft},
 };
 use anyhow::Result;
 use futures::channel::mpsc::Sender;
@@ -83,6 +83,8 @@ pub struct OpenGame {
   pub opponent_id: Option<PlayerId>,
   /// The color of the creator.
   pub color: Player,
+  /// The moves to start from, set only for `Opening::Custom`.
+  pub position: Option<Vec<Move>>,
 }
 
 #[derive(Debug)]

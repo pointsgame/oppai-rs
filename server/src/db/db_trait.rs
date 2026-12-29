@@ -11,6 +11,7 @@ pub enum Opening {
   Cross,
   TripleCross,
   QuadrupleCross,
+  Custom,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -172,6 +173,8 @@ pub struct Game {
   pub increment_ms: i64,
   pub time_control: TimeControl,
   pub opening: Opening,
+  /// How many of the first moves are the opening, put before the clocks start.
+  pub opening_moves_count: i16,
   pub finish_time: Option<PrimitiveDateTime>,
   pub result: Option<GameResult>,
 }

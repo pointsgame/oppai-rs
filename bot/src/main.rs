@@ -3,6 +3,7 @@
 mod ai;
 mod config;
 mod message;
+mod position;
 
 use crate::{
   ai::{AiHandle, Command},
@@ -164,19 +165,23 @@ impl Bot {
       config: self.config.game.clone(),
       opponent: self.config.opponent.clone(),
       color: self.config.color,
+      position: self.config.position.clone(),
     }
   }
 
   /// Whether the open game is the one the bot would create itself. An offline
-  /// opponent can't be told from a different one, then the game is considered
-  /// different: replacing it is harmless.
+  /// opponent can't be told from a different one, and neither can a custom
+  /// position, then the game is considered different: replacing it is harmless.
   fn is_wanted(&self, open_game: &OpenGame, players: &HashMap<Uuid, PlayerInfo>) -> bool {
     let same_opponent = match (open_game.opponent_id, self.config.opponent.as_ref()) {
       (None, None) => true,
       (Some(id), Some(nickname)) => players.get(&id).is_some_and(|player| player.nickname == *nickname),
       _ => false,
     };
-    same_opponent && open_game.config == self.config.game && open_game.color == self.config.color
+    same_opponent
+      && self.config.position.is_none()
+      && open_game.config == self.config.game
+      && open_game.color == self.config.color
   }
 
   /// A started game can't be changed, so only tells that it's not the one that

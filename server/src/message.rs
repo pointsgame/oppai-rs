@@ -78,14 +78,18 @@ pub enum Opening {
   Cross,
   TripleCross,
   QuadrupleCross,
+  /// The position given by the creator of the game.
+  Custom,
 }
 
-impl From<Opening> for InitialPosition {
-  fn from(opening: Opening) -> Self {
-    match opening {
-      Opening::Cross => InitialPosition::Cross,
-      Opening::TripleCross => InitialPosition::TripleCross,
-      Opening::QuadrupleCross => InitialPosition::QuadrupleCross,
+impl Opening {
+  /// The position to generate, unless it's given by the creator of the game.
+  pub fn initial_position(self) -> Option<InitialPosition> {
+    match self {
+      Opening::Cross => Some(InitialPosition::Cross),
+      Opening::TripleCross => Some(InitialPosition::TripleCross),
+      Opening::QuadrupleCross => Some(InitialPosition::QuadrupleCross),
+      Opening::Custom => None,
     }
   }
 }
@@ -102,7 +106,10 @@ impl GameConfig {
   pub fn is_valid(&self) -> bool {
     self.size.is_valid()
       && self.time.is_valid()
-      && InitialPosition::from(self.opening).fits(self.size.width, self.size.height)
+      && self
+        .opening
+        .initial_position()
+        .is_none_or(|position| position.fits(self.size.width, self.size.height))
   }
 }
 
@@ -199,9 +206,16 @@ pub enum Request {
     /// Nickname of the only player allowed to join.
     #[serde(default)]
     opponent: Option<String>,
-    /// The color of the creator. Red moves first.
+    /// The color of the creator. Red moves first, unless the opening is
+    /// `Opening::Custom`.
     #[serde(default = "default_color")]
     color: Color,
+    /// The moves that make the position to start from, in the order they are
+    /// put. Must be set for `Opening::Custom` and only for it. The players
+    /// don't have to alternate. The opponent of the one who made the last move
+    /// is to move, or red if there are no moves.
+    #[serde(default)]
+    position: Option<Vec<Move>>,
   },
   /// Close an open game.
   Close {

@@ -3,20 +3,24 @@ use clap::{Arg, Command, value_parser};
 use oppai_ais::cli::*;
 use oppai_ais::oppai::Config as AIConfig;
 use oppai_field::player::Player;
-use oppai_initial::initial::InitialPosition;
 use oppai_zero_burn::{
   device::{DEVICE_HELP, parse_device},
   model::ModelConfig,
 };
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
-use crate::message::{FieldSize, GameConfig, GameTime, Opening, TimeControl};
+use crate::{
+  message::{FieldSize, GameConfig, GameTime, Move, Opening, TimeControl},
+  position,
+};
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Config {
   pub url: String,
   pub token: String,
   pub game: GameConfig,
+  /// The moves to start from instead of a generated opening.
+  pub position: Option<Vec<Move>>,
   pub opponent: Option<String>,
   pub color: Player,
   pub time_divisor: u32,
@@ -112,6 +116,17 @@ pub fn cli_parse() -> Config {
         .default_value("cross"),
     )
     .arg(
+      Arg::new("sgf")
+        .long("sgf")
+        .help(
+          "SGF file with the position to start from: the last one of its main variation. It also sets the field size. \
+           The opponent of the one who made the last move there is to move",
+        )
+        .num_args(1)
+        .value_parser(value_parser!(PathBuf))
+        .conflicts_with_all(["width", "height", "opening"]),
+    )
+    .arg(
       Arg::new("opponent")
         .long("opponent")
         .help("Nickname of the only player allowed to join the game")
@@ -120,7 +135,7 @@ pub fn cli_parse() -> Config {
     .arg(
       Arg::new("color")
         .long("color")
-        .help("Color the bot plays. Red moves first")
+        .help("Color the bot plays. Red moves first, unless the position is set with --sgf")
         .num_args(1)
         .value_parser(["red", "black"])
         .default_value("red"),
@@ -227,7 +242,7 @@ pub fn cli_parse() -> Config {
     .get_matches();
 
   let duration = |name: &str| -> Duration { (*matches.get_one::<humantime::Duration>(name).unwrap()).into() };
-  let opening = match matches.get_one::<String>("opening").unwrap().as_str() {
+  let mut opening = match matches.get_one::<String>("opening").unwrap().as_str() {
     "cross" => Opening::Cross,
     "triple-cross" => Opening::TripleCross,
     "quadruple-cross" => Opening::QuadrupleCross,
@@ -238,14 +253,34 @@ pub fn cli_parse() -> Config {
     "delay" => TimeControl::Delay,
     _ => unreachable!(),
   };
-  let width = matches.get_one::<u32>("width").copied().unwrap();
-  let height = matches.get_one::<u32>("height").copied().unwrap();
+  let mut size = FieldSize {
+    width: matches.get_one::<u32>("width").copied().unwrap(),
+    height: matches.get_one::<u32>("height").copied().unwrap(),
+  };
+  let mut position = None;
+  if let Some(path) = matches.get_one::<PathBuf>("sgf") {
+    match position::load(path) {
+      Ok((sgf_size, moves)) => {
+        size = sgf_size;
+        opening = Opening::Custom;
+        position = Some(moves);
+      }
+      Err(error) => clap::Error::raw(
+        clap::error::ErrorKind::ValueValidation,
+        format!("Can't start from the position in {}: {:#}\n", path.display(), error),
+      )
+      .exit(),
+    }
+  }
   let total = duration("total-time");
   let increment = duration("increment");
 
   // The server limits, checked here so that a bad config doesn't look like a
   // connection failure.
-  if !InitialPosition::from(opening).fits(width, height) {
+  if opening
+    .initial_position()
+    .is_some_and(|position| !position.fits(size.width, size.height))
+  {
     clap::Error::raw(
       clap::error::ErrorKind::ValueValidation,
       "The opening doesn't fit the field\n",
@@ -271,7 +306,7 @@ pub fn cli_parse() -> Config {
     url: matches.get_one::<String>("url").cloned().unwrap(),
     token: matches.get_one::<String>("token").cloned().unwrap(),
     game: GameConfig {
-      size: FieldSize { width, height },
+      size,
       time: GameTime {
         total: total.as_secs(),
         increment: increment.as_secs(),
@@ -279,6 +314,7 @@ pub fn cli_parse() -> Config {
       },
       opening,
     },
+    position,
     opponent: matches.get_one::<String>("opponent").cloned(),
     color: match matches.get_one::<String>("color").unwrap().as_str() {
       "red" => Player::Red,

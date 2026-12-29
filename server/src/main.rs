@@ -16,7 +16,6 @@ use openidconnect::{
   core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
 };
 use oppai_field::{field::Field, player::Player};
-use oppai_initial::initial::InitialPosition;
 use rand::make_rng;
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
@@ -60,6 +59,7 @@ impl From<message::Opening> for db::Opening {
       message::Opening::Cross => db::Opening::Cross,
       message::Opening::TripleCross => db::Opening::TripleCross,
       message::Opening::QuadrupleCross => db::Opening::QuadrupleCross,
+      message::Opening::Custom => db::Opening::Custom,
     }
   }
 }
@@ -70,6 +70,7 @@ impl From<db::Opening> for message::Opening {
       db::Opening::Cross => message::Opening::Cross,
       db::Opening::TripleCross => message::Opening::TripleCross,
       db::Opening::QuadrupleCross => message::Opening::QuadrupleCross,
+      db::Opening::Custom => message::Opening::Custom,
     }
   }
 }
@@ -196,17 +197,11 @@ fn replay_clocks(game: &db::Game, moves: &[db::Move]) -> (Duration, Duration, Pr
   let mut black_time = time.total;
   let mut last_move_timestamp = game.start_time;
 
-  // Opening moves are pre-placed before the clocks start; skip them.
-  let opening_moves_count = match game.opening {
-    db::Opening::Cross => 4,
-    db::Opening::TripleCross => 8,
-    db::Opening::QuadrupleCross => 16,
-  };
-
   for (i, m) in moves.iter().enumerate() {
     let elapsed = Duration::try_from(m.timestamp - last_move_timestamp).unwrap_or_default();
     last_move_timestamp = m.timestamp;
-    if i < opening_moves_count {
+    // Opening moves are pre-placed before the clocks start.
+    if i < game.opening_moves_count as usize {
       continue;
     }
     match m.player {
@@ -216,6 +211,21 @@ fn replay_clocks(game: &db::Game, moves: &[db::Move]) -> (Duration, Duration, Pr
   }
 
   (red_time, black_time, last_move_timestamp)
+}
+
+/// Whether a game can be started from the position the moves make: all of them
+/// are possible and the game isn't over yet.
+fn is_position_valid<R: Rng>(size: &message::FieldSize, moves: &[message::Move], rng: &mut R) -> bool {
+  let mut field = Field::new_from_rng(size.width, size.height, rng);
+  moves.iter().all(|m| {
+    let message::Coordinate { x, y } = m.coordinate;
+    // Coordinates outside of the field would wrap to other points.
+    let put = x < size.width && y < size.height && field.put_point(field.to_pos(x, y), m.player);
+    if put {
+      field.update_grounded();
+    }
+    put
+  }) && !field.is_game_over(0)
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -923,11 +933,19 @@ impl<R: Rng> Session<R> {
     config: message::GameConfig,
     opponent: Option<String>,
     color: Player,
+    position: Option<Vec<message::Move>>,
   ) -> Result<()> {
     if !config.is_valid() {
       anyhow::bail!(
         "invalid game config {:?} from connection {}",
         config,
+        self.connection_id
+      );
+    }
+
+    if position.is_some() != (config.opening == message::Opening::Custom) {
+      anyhow::bail!(
+        "a position must be given only for the custom opening, connection {}",
         self.connection_id
       );
     }
@@ -940,6 +958,12 @@ impl<R: Rng> Session<R> {
         self.connection_id
       )
     };
+
+    if let Some(position) = &position
+      && !is_position_valid(&config.size, position, &mut self.rng)
+    {
+      anyhow::bail!("invalid position to start from given by player {}", player_id);
+    }
 
     if state
       .open_games
@@ -983,6 +1007,7 @@ impl<R: Rng> Session<R> {
       },
       opponent_id,
       color,
+      position,
     };
 
     state.open_games.pin().insert(game_id, open_game);
@@ -1119,13 +1144,21 @@ impl<R: Rng> Session<R> {
 
     // Create the field and play opening moves.
     let mut field = Field::new_from_rng(open_game.config.size.width, open_game.config.size.height, &mut self.rng);
-    let mut opening_db_moves = Vec::new();
-    let mut player = Player::Red;
-    for (i, (x, y)) in InitialPosition::from(open_game.config.opening)
-      .moves(open_game.config.size.width, open_game.config.size.height, &mut self.rng)
-      .into_iter()
-      .enumerate()
-    {
+    let opening_moves = match open_game.config.opening.initial_position() {
+      Some(position) => position
+        .moves(open_game.config.size.width, open_game.config.size.height, &mut self.rng)
+        .into_iter()
+        .zip([Player::Red, Player::Black].into_iter().cycle())
+        .collect(),
+      None => open_game
+        .position
+        .iter()
+        .flatten()
+        .map(|m| ((m.coordinate.x, m.coordinate.y), m.player))
+        .collect::<Vec<_>>(),
+    };
+    let mut opening_db_moves = Vec::with_capacity(opening_moves.len());
+    for (i, ((x, y), player)) in opening_moves.into_iter().enumerate() {
       let pos = field.to_pos(x, y);
       if field.put_point(pos, player) {
         // Grounding is tracked incrementally, so it must follow every move.
@@ -1139,7 +1172,6 @@ impl<R: Rng> Session<R> {
           timestamp: now_primitive,
         });
       }
-      player = player.next();
     }
 
     self
@@ -1157,6 +1189,7 @@ impl<R: Rng> Session<R> {
           increment_ms: open_game.config.time.increment.as_millis() as i64,
           time_control: open_game.config.time.control.into(),
           opening: open_game.config.opening.into(),
+          opening_moves_count: opening_db_moves.len() as i16,
           finish_time: None,
           result: None,
         },
@@ -1889,7 +1922,8 @@ impl<R: Rng> Session<R> {
             config,
             opponent,
             color,
-          } => self.create(state, config, opponent, color).await?,
+            position,
+          } => self.create(state, config, opponent, color, position).await?,
           message::Request::Close { game_id } => self.close(state, game_id).await?,
           message::Request::Join { game_id } => self.join(state, game_id).await?,
           message::Request::Subscribe { game_id } => self.subscribe(state, game_id).await?,

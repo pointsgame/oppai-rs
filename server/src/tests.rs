@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::Db;
+use oppai_initial::initial::InitialPosition;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use uuid::Uuid;
@@ -91,6 +92,7 @@ async fn save_game_with_time(
         increment_ms: time.increment.as_millis() as i64,
         time_control: time.control.into(),
         opening: db::Opening::Cross,
+        opening_moves_count: 4,
         finish_time: None,
         result: None,
       },
@@ -687,11 +689,15 @@ async fn creator_plays_the_chosen_color() {
       config,
       opponent,
       color,
+      position,
     } = serde_json::from_str(&request).unwrap()
     else {
       unreachable!()
     };
-    session(creator).create(&state, config, opponent, color).await.unwrap();
+    session(creator)
+      .create(&state, config, opponent, color, position)
+      .await
+      .unwrap();
     let game_id = *state.open_games.pin().keys().next().unwrap();
     session(joiner).join(&state, game_id).await.unwrap();
 
@@ -699,6 +705,127 @@ async fn creator_plays_the_chosen_color() {
     assert_eq!((game.red_player_id, game.black_player_id), (red, black));
     let saved = shared.db.get_game(game_id.0).await.unwrap().game;
     assert_eq!((saved.red_player_id, saved.black_player_id), (red.0, black.0));
+  }
+}
+
+fn custom_config() -> message::GameConfig {
+  message::GameConfig {
+    size: message::FieldSize { width: 16, height: 16 },
+    time: message::GameTime {
+      total: Duration::from_secs(60),
+      increment: Duration::from_secs(5),
+      control: message::TimeControl::Fischer,
+    },
+    opening: message::Opening::Custom,
+  }
+}
+
+fn position(moves: &[(u32, u32, Player)]) -> Vec<message::Move> {
+  moves
+    .iter()
+    .map(|&(x, y, player)| message::Move {
+      coordinate: message::Coordinate { x, y },
+      player,
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn game_starts_from_a_custom_position() {
+  use Player::{Black, Red};
+
+  // Black surrounds a red point, not in turns, and it's black's turn.
+  let moves = position(&[
+    (5, 5, Red),
+    (4, 5, Black),
+    (6, 5, Black),
+    (5, 4, Black),
+    (5, 6, Black),
+    (8, 8, Red),
+  ]);
+  for (moves, turn, score) in [(moves, Black, 1), (Vec::new(), Red, 0)] {
+    let shared = shared();
+    let state = Arc::new(State::default());
+    let (mut creator, _creator_rx) = connected_session(&shared, &state);
+    let (mut joiner, mut rx) = connected_session(&shared, &state);
+    let creator_id = shared.db.create_bot("creator".to_string(), vec![1]).await.unwrap().id;
+    let joiner_id = shared.db.create_bot("joiner".to_string(), vec![2]).await.unwrap().id;
+    creator.player_id = Some(PlayerId(creator_id));
+    joiner.player_id = Some(PlayerId(joiner_id));
+
+    creator
+      .create(&state, custom_config(), None, Red, Some(moves.clone()))
+      .await
+      .unwrap();
+    let game_id = *state.open_games.pin().keys().next().unwrap();
+    joiner.join(&state, game_id).await.unwrap();
+    while rx.next().now_or_never().is_some() {}
+
+    joiner.subscribe(&state, game_id).await.unwrap();
+    let message::Response::GameInit { game, moves: sent, .. } = next(&mut rx) else {
+      panic!("the game must be sent after subscribing");
+    };
+    assert_eq!(game.config, custom_config());
+    assert_eq!(sent, moves);
+
+    let game = state.games.pin().get(&game_id).cloned().unwrap();
+    {
+      let game_state = game.state.read().await;
+      assert_eq!(game_state.turn(), turn);
+      assert_eq!(game_state.field.captured_count(Black), score);
+    }
+
+    // Only the move of the game changes the clocks, also when they are replayed
+    // from the db.
+    let player = if turn == Red { &creator } else { &joiner };
+    player
+      .put_point(&state, game_id, message::Coordinate { x: 0, y: 0 })
+      .await
+      .unwrap();
+    let saved = shared.db.get_game(game_id.0).await.unwrap();
+    assert_eq!(saved.game.opening_moves_count as usize, moves.len());
+    assert_eq!(saved.moves.len(), moves.len() + 1);
+    let (red_time, black_time, _) = replay_clocks(&saved.game, &saved.moves);
+    let game_state = game.state.read().await;
+    assert_clocks(
+      (red_time.as_secs_f64(), black_time.as_secs_f64()),
+      (game_state.red_time.as_secs_f64(), game_state.black_time.as_secs_f64()),
+    );
+    let waiting = if turn == Red { black_time } else { red_time };
+    assert_eq!(waiting, Duration::from_secs(60));
+  }
+}
+
+#[tokio::test]
+async fn invalid_custom_positions_are_rejected() {
+  use Player::{Black, Red};
+
+  let shared = shared();
+  let state = State::default();
+  let mut session = Session::new(shared.clone(), make_rng::<StdRng>());
+  session.player_id = Some(PlayerId(
+    shared.db.create_bot("creator".to_string(), vec![1]).await.unwrap().id,
+  ));
+  let cross = message::GameConfig {
+    opening: message::Opening::Cross,
+    ..custom_config()
+  };
+
+  for (config, position) in [
+    (custom_config(), None),
+    (cross, Some(Vec::new())),
+    // Outside of the field.
+    (custom_config(), Some(position(&[(16, 0, Red)]))),
+    (custom_config(), Some(position(&[(0, 16, Red)]))),
+    (custom_config(), Some(position(&[(u32::MAX, u32::MAX, Red)]))),
+    // Occupied.
+    (custom_config(), Some(position(&[(5, 5, Red), (5, 5, Black)]))),
+    // Everything is grounded, so the game is over.
+    (custom_config(), Some(position(&[(0, 0, Red), (15, 15, Black)]))),
+  ] {
+    let result = session.create(&state, config, None, Red, position.clone()).await;
+    assert!(result.is_err(), "{position:?} must be rejected");
+    assert!(state.open_games.pin().is_empty());
   }
 }
 

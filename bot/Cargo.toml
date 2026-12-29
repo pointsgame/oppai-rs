@@ -19,6 +19,7 @@ serde = { workspace = true, features = [ "derive" ] }
 serde_json.workspace = true
 anyhow.workspace = true
 either.workspace = true
+sgf-parse.workspace = true
 postcard = { workspace = true, features = [ "use-std" ] }
 tokio = { version = "1.47", features = [ "rt-multi-thread", "macros", "sync", "time" ] }
 tokio-tungstenite = { version = "0.30", features = [ "rustls-tls-native-roots" ] }
@@ -28,6 +29,7 @@ burn = { workspace = true, features = ["autotune", "fusion", "persistence"] }
 oppai-zero-burn = { path = "../zero-burn", default-features = false }
 oppai-field = { path = "../field", features = [ "serde" ] }
 oppai-initial = { path = "../initial" }
+oppai-sgf = { path = "../sgf" }
 oppai-patterns = { path = "../patterns" }
 oppai-ai = { path = "../ai" }
 oppai-ais = { path = "../ais" }
