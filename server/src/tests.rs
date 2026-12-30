@@ -170,9 +170,9 @@ async fn restores_unfinished_games() {
 
   restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
 
-  assert!(!state.games.pin().contains_key(&GameId(old)));
-  let game = state.games.pin().get(&GameId(recent)).cloned().unwrap();
-  let game_state = game.state.read().await;
+  assert!(state.game(GameId(old)).is_none());
+  let game = state.game(GameId(recent)).unwrap();
+  let game_state = game.state.lock().await;
   assert_eq!(game_state.turn(), Player::Black);
   assert_eq!(game_state.red_time, Duration::from_secs(50));
   // The downtime isn't charged.
@@ -202,12 +202,12 @@ async fn restored_game_times_out() {
   .await;
 
   restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
-  let game = state.games.pin().get(&GameId(id)).cloned().unwrap();
-  assert_eq!(game.state.read().await.red_time, Duration::from_millis(100));
+  let game = state.game(GameId(id)).unwrap();
+  assert_eq!(game.state.lock().await.red_time, Duration::from_millis(100));
 
   tokio::time::sleep(Duration::from_millis(500)).await;
-  assert!(!state.games.pin().contains_key(&GameId(id)));
-  assert!(game.state.read().await.finished);
+  assert!(state.game(GameId(id)).is_none());
+  assert!(game.state.lock().await.finished);
   assert_eq!(
     shared.db.get_game(id).await.unwrap().game.result,
     Some(db::GameResult::TimeOutRed)
@@ -343,7 +343,7 @@ async fn shutdown_closes_connections() {
     .await
     .unwrap();
   session.await.unwrap().unwrap();
-  assert!(state.connections.pin().is_empty());
+  assert!(state.with(|state| state.connections.is_empty()));
 }
 
 #[tokio::test]
@@ -382,7 +382,7 @@ async fn silent_clients_are_disconnected() {
   assert!(!responding_session.is_finished());
   assert!(silent_session.is_finished());
   assert!(silent_session.await.unwrap().is_err());
-  assert_eq!(state.connections.pin().len(), 1);
+  assert_eq!(state.with(|state| state.connections.len()), 1);
 }
 
 /// Makes a move and returns the live clocks after it.
@@ -393,8 +393,8 @@ async fn put_point(shared: &Arc<SessionShared>, state: &Arc<State>, id: Uuid, pl
     .put_point(state, GameId(id), message::Coordinate { x, y: 0 })
     .await
     .unwrap();
-  let game = state.games.pin().get(&GameId(id)).cloned().unwrap();
-  let game_state = game.state.read().await;
+  let game = state.game(GameId(id)).unwrap();
+  let game_state = game.state.lock().await;
   assert_eq!(game_state.last_move_time.elapsed().as_secs(), 0);
   (game_state.red_time.as_secs_f64(), game_state.black_time.as_secs_f64())
 }
@@ -459,8 +459,8 @@ async fn system_time_jumps_do_not_change_clocks() {
     // The saved time is what the system time was before the jump.
     let id = save_game(&shared, red, black, Duration::ZERO, minute, &[]).await;
     restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
-    let game = state.games.pin().get(&GameId(id)).cloned().unwrap();
-    let mut game_state = game.state.write().await;
+    let game = state.game(GameId(id)).unwrap();
+    let mut game_state = game.state.lock().await;
     let timestamp = if jump_forward {
       game_state.last_move_timestamp - hour
     } else {
@@ -573,8 +573,8 @@ async fn draw_offer_is_valid_until_the_next_move() {
   let id = save_game(&shared, red, black, Duration::ZERO, minute, &[]).await;
   restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
   let pending = async |state: &State| {
-    let game = state.games.pin().get(&GameId(id)).cloned().unwrap();
-    game.state.read().await.draw_offer
+    let game = state.game(GameId(id)).unwrap();
+    game.state.lock().await.draw_offer
   };
   let draw = async |player| {
     let mut session = Session::new(shared.clone(), make_rng::<StdRng>());
@@ -653,8 +653,8 @@ async fn delay_is_not_charged() {
   };
   let id = save_game_with_time(&shared, red, black, Duration::ZERO, time, &[]).await;
   restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
-  let game = state.games.pin().get(&GameId(id)).cloned().unwrap();
-  let think = async |secs| game.state.write().await.last_move_time -= Duration::from_secs(secs);
+  let game = state.game(GameId(id)).unwrap();
+  let think = async |secs| game.state.lock().await.last_move_time -= Duration::from_secs(secs);
 
   think(5).await;
   assert_clocks(put_point(&shared, &state, id, red, 0).await, (60.0, 60.0));
@@ -684,13 +684,13 @@ async fn game_with_delay_times_out_after_the_delay() {
   // The timer is set again by the move.
   for player in [red, black] {
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(state.games.pin().contains_key(&GameId(id)));
+    assert!(state.game(GameId(id)).is_some());
     if player == red {
       put_point(&shared, &state, id, red, 0).await;
     }
   }
   tokio::time::sleep(Duration::from_millis(1000)).await;
-  assert!(!state.games.pin().contains_key(&GameId(id)));
+  assert!(state.game(GameId(id)).is_none());
   assert_eq!(
     shared.db.get_game(id).await.unwrap().game.result,
     Some(db::GameResult::TimeOutBlack)
@@ -731,10 +731,10 @@ async fn creator_plays_the_chosen_color() {
       .create(&state, config, opponent, color, position)
       .await
       .unwrap();
-    let game_id = *state.open_games.pin().keys().next().unwrap();
+    let game_id = state.with(|state| *state.open_games.keys().next().unwrap());
     session(joiner).join(&state, game_id).await.unwrap();
 
-    let game = state.games.pin().get(&game_id).cloned().unwrap();
+    let game = state.game(game_id).unwrap();
     assert_eq!((game.red_player_id, game.black_player_id), (red, black));
     let saved = shared.db.get_game(game_id.0).await.unwrap().game;
     assert_eq!((saved.red_player_id, saved.black_player_id), (red.0, black.0));
@@ -790,7 +790,7 @@ async fn game_starts_from_a_custom_position() {
       .create(&state, custom_config(), None, Red, Some(moves.clone()))
       .await
       .unwrap();
-    let game_id = *state.open_games.pin().keys().next().unwrap();
+    let game_id = state.with(|state| *state.open_games.keys().next().unwrap());
     joiner.join(&state, game_id).await.unwrap();
     while rx.next().now_or_never().is_some() {}
 
@@ -801,9 +801,9 @@ async fn game_starts_from_a_custom_position() {
     assert_eq!(game.config, custom_config());
     assert_eq!(sent, moves);
 
-    let game = state.games.pin().get(&game_id).cloned().unwrap();
+    let game = state.game(game_id).unwrap();
     {
-      let game_state = game.state.read().await;
+      let game_state = game.state.lock().await;
       assert_eq!(game_state.turn(), turn);
       assert_eq!(game_state.field.captured_count(Black), score);
     }
@@ -819,7 +819,7 @@ async fn game_starts_from_a_custom_position() {
     assert_eq!(saved.game.opening_moves_count as usize, moves.len());
     assert_eq!(saved.moves.len(), moves.len() + 1);
     let (red_time, black_time, _) = replay_clocks(&saved.game, &saved.moves);
-    let game_state = game.state.read().await;
+    let game_state = game.state.lock().await;
     assert_clocks(
       (red_time.as_secs_f64(), black_time.as_secs_f64()),
       (game_state.red_time.as_secs_f64(), game_state.black_time.as_secs_f64()),
@@ -870,7 +870,7 @@ async fn joining_a_game_of_a_bot_closes_its_other_games() {
     .create(&state, cross_config(16), None, Player::Red, None)
     .await
     .unwrap();
-  let other = *state.open_games.pin().keys().next().unwrap();
+  let other = state.with(|state| *state.open_games.keys().next().unwrap());
   for size in [20, 24, 30] {
     bot
       .create(&state, cross_config(size), None, Player::Red, None)
@@ -879,13 +879,19 @@ async fn joining_a_game_of_a_bot_closes_its_other_games() {
   }
   while rx.next().now_or_never().is_some() {}
 
-  let mut games = state.open_games_of(bot.player_id.unwrap());
+  let mut games = state.with(|state| state.open_games_of(bot.player_id.unwrap()));
   assert_eq!(games.len(), 3);
   let joined = games.pop().unwrap();
   joiners[0].join(&state, joined).await.unwrap();
 
-  assert_eq!(state.open_games.pin().keys().copied().collect::<Vec<_>>(), [other]);
-  assert_eq!(state.games.pin().keys().copied().collect::<Vec<_>>(), [joined]);
+  assert_eq!(
+    state.with(|state| state.open_games.keys().copied().collect::<Vec<_>>()),
+    [other]
+  );
+  assert_eq!(
+    state.with(|state| state.games.keys().copied().collect::<Vec<_>>()),
+    [joined]
+  );
   // The bot must know that it plays before its games are closed.
   assert!(matches!(next(&mut rx), message::Response::Start { game_id, .. } if game_id == joined));
   for _ in 0..2 {
@@ -901,7 +907,7 @@ async fn joining_a_game_of_a_bot_closes_its_other_games() {
     .create(&state, cross_config(20), None, Player::Red, None)
     .await
     .unwrap();
-  assert_eq!(state.open_games.pin().len(), 1);
+  assert_eq!(state.with(|state| state.open_games.len()), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -918,7 +924,7 @@ async fn bot_plays_one_game_when_several_are_joined_at_once() {
         .await
         .unwrap();
     }
-    let games = state.open_games_of(bot.player_id.unwrap());
+    let games = state.with(|state| state.open_games_of(bot.player_id.unwrap()));
     let joins = joiners.into_iter().zip(games).map(|(mut joiner, game_id)| {
       let state = state.clone();
       tokio::spawn(async move { joiner.join(&state, game_id).await })
@@ -926,8 +932,8 @@ async fn bot_plays_one_game_when_several_are_joined_at_once() {
     for join in futures::future::join_all(joins).await {
       join.unwrap().unwrap();
     }
-    assert_eq!(state.games.pin().len(), 1);
-    assert!(state.open_games.pin().is_empty());
+    assert_eq!(state.with(|state| state.games.len()), 1);
+    assert!(state.with(|state| state.open_games.is_empty()));
   }
 }
 
@@ -941,7 +947,12 @@ async fn number_of_open_games_is_limited() {
       let result = session.create(&state, cross_config(16), None, Player::Red, None).await;
       assert_eq!(result.is_ok(), i < limit);
     }
-    assert_eq!(state.open_games_of(session.player_id.unwrap()).len(), limit);
+    assert_eq!(
+      state
+        .with(|state| state.open_games_of(session.player_id.unwrap()))
+        .len(),
+      limit
+    );
   }
 }
 
@@ -974,7 +985,7 @@ async fn invalid_custom_positions_are_rejected() {
   ] {
     let result = session.create(&state, config, None, Red, position.clone()).await;
     assert!(result.is_err(), "{position:?} must be rejected");
-    assert!(state.open_games.pin().is_empty());
+    assert!(state.with(|state| state.open_games.is_empty()));
   }
 }
 
@@ -1025,6 +1036,94 @@ async fn simultaneous_connections_do_not_block_each_other() {
   serve.abort();
 }
 
+#[tokio::test]
+async fn connecting_client_does_not_hold_up_others() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let (_other, mut rx) = connected_session(&shared, &state);
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let url = format!("ws://{}", listener.local_addr().unwrap());
+
+  let gate = shared.db.players_gate.clone().lock_owned().await;
+  let (client, accepted) = tokio::join!(
+    tokio_tungstenite::connect_async(url),
+    listener.accept().map(|accepted| {
+      let session = Session::new(shared.clone(), make_rng::<StdRng>());
+      tokio::spawn(session.accept_connection(state.clone(), accepted.unwrap().0))
+    }),
+  );
+  let (mut client, _) = client.unwrap();
+  while state.with(|state| state.connections.len()) < 2 {
+    tokio::task::yield_now().await;
+  }
+
+  // The new client is still waiting for the db.
+  let closed = message::Response::Close {
+    game_id: GameId(Uuid::nil()),
+  };
+  state.send_to_all(closed.clone());
+  assert_eq!(next(&mut rx), closed);
+
+  drop(gate);
+  for command in ["Init", "Close"] {
+    let Some(Ok(Message::Text(text))) = client.next().await else {
+      panic!("{command} must be sent");
+    };
+    assert!(text.contains(&format!(r#""command":"{command}""#)), "{text}");
+  }
+  drop(client);
+  let _ = accepted.await.unwrap();
+}
+
+#[tokio::test]
+async fn player_leaves_with_the_last_connection() {
+  let shared = shared();
+  let state = State::default();
+  let (_other, mut rx) = connected_session(&shared, &state);
+  let player_id = PlayerId(Uuid::from_u128(1));
+  let sessions = [(); 2].map(|_| connected_session(&shared, &state));
+  for (session, _) in &sessions {
+    state.with(|state| state.sign_in(session.connection_id, player_id));
+  }
+
+  state.with(|state| state.sign_out(sessions[0].0.connection_id));
+  assert!(rx.next().now_or_never().is_none());
+  assert!(state.with(|state| state.online_players().contains(&player_id)));
+  state.with(|state| state.disconnect(sessions[1].0.connection_id));
+  assert_eq!(next(&mut rx), message::Response::PlayerLeft { player_id });
+  // It's not signed in anymore.
+  state.with(|state| state.disconnect(sessions[0].0.connection_id));
+  assert!(rx.next().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn slow_client_is_disconnected_without_affecting_others() {
+  let shared = shared();
+  let state = State::default();
+  let (_slow, mut slow_rx) = connected_session(&shared, &state);
+  let (_other, mut rx) = connected_session(&shared, &state);
+
+  for _ in 0..CONNECTION_BUFFER * 2 {
+    state.send_to_all(message::Response::Ping);
+    assert_eq!(next(&mut rx), message::Response::Ping);
+  }
+  // What was queued is still sent, and then the queue ends.
+  let mut received = 0;
+  while let Some(Some(_)) = slow_rx.next().now_or_never() {
+    received += 1;
+  }
+  assert!((CONNECTION_BUFFER..CONNECTION_BUFFER * 2).contains(&received));
+  assert!(matches!(slow_rx.next().now_or_never(), Some(None)));
+}
+
+#[test]
+fn panic_does_not_break_the_state() {
+  let state = State::default();
+  let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.with(|_| panic!("expected"))));
+  assert!(panicked.is_err());
+  assert!(state.with(|state| state.games.is_empty()));
+}
+
 fn oidc_player(subject: &str) -> db::OidcPlayer {
   db::OidcPlayer {
     subject: subject.to_string(),
@@ -1040,10 +1139,11 @@ fn oidc_player(subject: &str) -> db::OidcPlayer {
 fn connected_session(shared: &Arc<SessionShared>, state: &State) -> (Session<StdRng>, Receiver<message::Response>) {
   let session = Session::new(shared.clone(), make_rng::<StdRng>());
   let (tx, rx) = mpsc::channel(CONNECTION_BUFFER);
-  state
-    .connections
-    .pin()
-    .insert(session.connection_id, Arc::new(Mutex::new(tx)));
+  state.with(|state| {
+    state
+      .connections
+      .insert(session.connection_id, Connection::new(tx, None))
+  });
   (session, rx)
 }
 
@@ -1052,10 +1152,7 @@ fn next(rx: &mut Receiver<message::Response>) -> message::Response {
 }
 
 async fn registration(session: &Session<StdRng>, state: &State, rx: &mut Receiver<message::Response>) -> String {
-  session
-    .ask_registration(state, oidc_player("subject"), true)
-    .await
-    .unwrap();
+  session.ask_registration(state, oidc_player("subject"), true).unwrap();
   let message::Response::ChooseNickname {
     registration: Some(registration),
     suggestion: None,
@@ -1179,7 +1276,7 @@ async fn generated_nickname_is_replaced_once() {
   let (mut session, mut rx) = connected_session(&shared, &state);
 
   // Signing in works as usual, but the player is asked for a nickname.
-  session.sign_in(&state, player.clone(), true).await.unwrap();
+  session.sign_in(&state, player.clone(), true).unwrap();
   assert!(matches!(next(&mut rx), message::Response::PlayerJoined { .. }));
   assert!(matches!(next(&mut rx), message::Response::Auth { .. }));
   let ask = message::Response::ChooseNickname {
@@ -1192,8 +1289,9 @@ async fn generated_nickname_is_replaced_once() {
   let mut restored = Session::new(shared.clone(), make_rng::<StdRng>());
   restored.player_id = Some(PlayerId(player.id));
   let (tx, mut restored_rx) = mpsc::channel(CONNECTION_BUFFER);
-  restored.init(&state, tx).await.unwrap();
-  assert!(matches!(next(&mut restored_rx), message::Response::Init { .. }));
+  let (init_tx, init_rx) = oneshot::channel();
+  restored.init(&state, tx, init_tx).await.unwrap();
+  assert!(matches!(init_rx.await.unwrap(), message::Response::Init { .. }));
   assert_eq!(next(&mut restored_rx), ask);
   assert!(matches!(next(&mut rx), message::Response::PlayerJoined { .. }));
 

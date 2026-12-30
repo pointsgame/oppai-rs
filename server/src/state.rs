@@ -4,17 +4,13 @@ use crate::{
 };
 use anyhow::Result;
 use futures::channel::mpsc::Sender;
-use imbl::HashSet as ImHashSet;
 use oppai_field::{field::Field, player::Player};
-use papaya::{Compute, HashMap, Operation};
 use std::{
-  sync::Arc,
+  collections::{HashMap, HashSet},
+  sync::{Arc, Mutex, PoisonError},
   time::{Duration, Instant, SystemTime},
 };
-use tokio::{
-  sync::{Mutex, RwLock},
-  task::JoinHandle,
-};
+use tokio::task::JoinHandle;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FieldSize {
@@ -131,7 +127,9 @@ pub struct Game {
   pub red_player_id: PlayerId,
   pub black_player_id: PlayerId,
   pub config: GameConfig,
-  pub state: Arc<RwLock<GameState>>,
+  /// Has its own lock, since it's held while saving moves and results, which
+  /// must not hold up other games.
+  pub state: Arc<tokio::sync::Mutex<GameState>>,
 }
 
 impl Game {
@@ -146,150 +144,183 @@ impl Game {
   }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct State {
-  /// Sender is behind a lock since we need exclusive access to send a message.
-  /// Also it's useful to make sure we don't send any updates before initial message is sent
-  /// but at the same time don't lose that updates.
-  /// The channel must be closed when a connection is removed: the map drops removed
-  /// values some time later, and until then the receiver would keep waiting.
-  pub connections: HashMap<ConnectionId, Arc<Mutex<Sender<Response>>>>,
-  /// Immutable set allows to use CAS loop which is useful to avoid races when player is deleted.
-  pub players: HashMap<PlayerId, ImHashSet<ConnectionId>>,
-  /// Open games are never mutated, they can be only created or removed.
-  pub open_games: HashMap<GameId, OpenGame>,
-  /// Held while creating, closing and joining games, since what is allowed
-  /// depends on other games of the same player.
-  pub lobby: Arc<Mutex<()>>,
-  /// Games have mutable state inside.
-  pub games: HashMap<GameId, Game>,
-  /// Immutable set just allows to avoid lock here.
-  pub watchers: HashMap<GameId, ImHashSet<ConnectionId>>,
+/// A connected client. It's removed only by its own session.
+#[derive(Debug)]
+pub struct Connection {
+  sender: Sender<Response>,
+  /// Set while the client is signed in.
+  player_id: Option<PlayerId>,
+  /// The games which moves are sent to the client.
+  pub watching: HashSet<GameId>,
 }
 
-impl State {
+impl Connection {
+  pub fn new(sender: Sender<Response>, player_id: Option<PlayerId>) -> Self {
+    Connection {
+      sender,
+      player_id,
+      watching: HashSet::new(),
+    }
+  }
+
+  /// Puts the message into the queue of the client without waiting. If the
+  /// client is so slow that the queue is full, the queue is closed, which makes
+  /// the session end.
+  fn send(&mut self, connection_id: ConnectionId, response: Response) -> Result<()> {
+    self.sender.try_send(response).map_err(|error| {
+      if error.is_full() {
+        log::warn!(
+          "Closing connection {} since the client doesn't read its messages",
+          connection_id
+        );
+      }
+      self.sender.close_channel();
+      error.into()
+    })
+  }
+}
+
+#[derive(Debug, Default)]
+pub struct Inner {
+  pub connections: HashMap<ConnectionId, Connection>,
+  /// Open games are never mutated, they can be only created or removed.
+  pub open_games: HashMap<GameId, Arc<OpenGame>>,
+  pub games: HashMap<GameId, Game>,
+}
+
+impl Inner {
+  /// Players that have at least one connection.
+  pub fn online_players(&self) -> HashSet<PlayerId> {
+    self
+      .connections
+      .values()
+      .filter_map(|connection| connection.player_id)
+      .collect()
+  }
+
   /// Whether the player takes part in any ongoing game.
   pub fn is_playing(&self, player_id: PlayerId) -> bool {
-    self.games.pin().values().any(|game| game.color(player_id).is_some())
+    self.games.values().any(|game| game.color(player_id).is_some())
   }
 
   /// The games of the player waiting for an opponent.
   pub fn open_games_of(&self, player_id: PlayerId) -> Vec<GameId> {
     self
       .open_games
-      .pin()
       .iter()
       .filter(|(_, open_game)| open_game.player_id == player_id)
       .map(|(&game_id, _)| game_id)
       .collect()
   }
 
-  pub fn insert_players_connection(&self, player_id: PlayerId, connection_id: ConnectionId) {
-    self.players.pin().compute(player_id, |entry| match entry {
-      Some((_, connections)) if connections.contains(&connection_id) => Operation::Abort(()),
-      Some((_, connections)) => Operation::Insert(connections.update(connection_id)),
-      None => Operation::Insert(ImHashSet::unit(connection_id)),
-    });
+  /// Removes an open game and tells everyone about that.
+  pub fn close_open_game(&mut self, game_id: GameId) {
+    if self.open_games.remove(&game_id).is_some() {
+      self.send_to_all(Response::Close { game_id });
+    }
   }
 
-  pub fn remove_players_connection(&self, player_id: PlayerId, connection_id: ConnectionId) -> bool {
-    let pin = self.players.pin();
-    let result = pin.compute(player_id, |entry| match entry {
-      Some((_, connections)) if connections.contains(&connection_id) => {
-        let new_connections = connections.without(&connection_id);
-        if new_connections.is_empty() {
-          Operation::Remove
-        } else {
-          Operation::Insert(new_connections)
-        }
-      }
-      _ => Operation::Abort(()),
-    });
-    matches!(result, Compute::Removed(_, _))
+  pub fn sign_in(&mut self, connection_id: ConnectionId, player_id: PlayerId) {
+    if let Some(connection) = self.connections.get_mut(&connection_id) {
+      connection.player_id = Some(player_id);
+    }
   }
 
-  pub fn subscribe(&self, connection_id: ConnectionId, game_id: GameId) {
-    self.watchers.pin().compute(game_id, |entry| match entry {
-      Some((_, connections)) if connections.contains(&connection_id) => Operation::Abort(()),
-      Some((_, connections)) => Operation::Insert(connections.update(connection_id)),
-      None => Operation::Insert(ImHashSet::unit(connection_id)),
-    });
+  pub fn sign_out(&mut self, connection_id: ConnectionId) {
+    let player_id = self
+      .connections
+      .get_mut(&connection_id)
+      .and_then(|connection| connection.player_id.take());
+    self.announce_if_left(player_id);
   }
 
-  pub fn unsubscribe(&self, connection_id: ConnectionId, game_id: GameId) {
-    self.watchers.pin().compute(game_id, |entry| match entry {
-      Some((_, connections)) if connections.contains(&connection_id) => {
-        let new_connections = connections.without(&connection_id);
-        if new_connections.is_empty() {
-          Operation::Remove
-        } else {
-          Operation::Insert(new_connections)
-        }
-      }
-      _ => Operation::Abort(()),
-    });
+  /// Removes the connection. Its queue is closed by that.
+  pub fn disconnect(&mut self, connection_id: ConnectionId) {
+    let player_id = self
+      .connections
+      .remove(&connection_id)
+      .and_then(|connection| connection.player_id);
+    self.announce_if_left(player_id);
   }
 
-  pub async fn send_to_connection(&self, connection_id: ConnectionId, response: Response) -> Result<()> {
-    let connection = if let Some(connection) = self.connections.pin().get(&connection_id) {
-      connection.clone()
-    } else {
-      anyhow::bail!("no connection {}", connection_id);
-    };
-    let mut connection = connection.lock().await;
-
-    connection.try_send(response).map_err(|error| {
-      connection.close_channel();
-      error.into()
-    })
+  /// Tells everyone that the player left, unless they have other connections.
+  fn announce_if_left(&mut self, player_id: Option<PlayerId>) {
+    if let Some(player_id) = player_id
+      && !self
+        .connections
+        .values()
+        .any(|connection| connection.player_id == Some(player_id))
+    {
+      self.send_to_all(Response::PlayerLeft { player_id });
+    }
   }
 
-  pub async fn send_to_player(&self, player_id: PlayerId, response: Response) {
-    if let Some(connections) = self.players.pin_owned().get(&player_id) {
-      for &connection_id in connections {
-        if let Err(error) = self.send_to_connection(connection_id, response.clone()).await {
-          self.connections.pin().remove(&connection_id);
-          log::warn!("failed to send message to connection {}: {}", connection_id, error);
-        }
+  pub fn send_to_connection(&mut self, connection_id: ConnectionId, response: Response) -> Result<()> {
+    self
+      .connections
+      .get_mut(&connection_id)
+      .ok_or_else(|| anyhow::anyhow!("no connection {}", connection_id))?
+      .send(connection_id, response)
+  }
+
+  /// Failures are ignored here and below: sessions of the connections that
+  /// can't be sent to are ending.
+  pub fn send_to_all(&mut self, response: Response) {
+    for (&connection_id, connection) in &mut self.connections {
+      let _ = connection.send(connection_id, response.clone());
+    }
+  }
+
+  pub fn send_to_all_except(&mut self, except: ConnectionId, response: Response) {
+    for (&connection_id, connection) in &mut self.connections {
+      if connection_id != except {
+        let _ = connection.send(connection_id, response.clone());
       }
     }
   }
 
-  pub async fn send_to_watchers(&self, game_id: GameId, response: Response) {
-    if let Some(connections) = self.watchers.pin_owned().get(&game_id) {
-      for &connection_id in connections {
-        if let Err(error) = self.send_to_connection(connection_id, response.clone()).await {
-          self.connections.pin().remove(&connection_id);
-          log::warn!("failed to send message to connection {}: {}", connection_id, error);
-        }
+  pub fn send_to_watchers(&mut self, game_id: GameId, response: Response) {
+    for (&connection_id, connection) in &mut self.connections {
+      if connection.watching.contains(&game_id) {
+        let _ = connection.send(connection_id, response.clone());
       }
     }
   }
+}
 
-  pub async fn send_to_all(&self, response: Response) {
-    let pin = self.connections.pin_owned();
-    for (connection_id, connection) in pin.iter() {
-      let mut connection = connection.lock().await;
-      if let Err(error) = connection.try_send(response.clone()) {
-        connection.close_channel();
-        pin.remove(connection_id);
-        log::warn!("failed to send message to connection {}: {}", connection_id, error);
-      }
-    }
+#[derive(Debug, Default)]
+pub struct State {
+  inner: Mutex<Inner>,
+  /// Held while creating, closing and joining games. What is allowed depends on
+  /// other games of the same player, and a game that is being started is
+  /// neither open nor ongoing until it's saved. Must be taken before a lock of
+  /// a game.
+  pub lobby: tokio::sync::Mutex<()>,
+}
+
+impl State {
+  /// Everything done in `f` is seen by others at once. Everyone waits for it, so
+  /// it must be short and must not panic: the rules of the game and everything
+  /// else that is not trivial belong outside. It must not call `with` again. It
+  /// can be called under a lock of a game, but not the other way around.
+  pub fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
+    // A panic of one session must not break all others.
+    f(&mut self.inner.lock().unwrap_or_else(PoisonError::into_inner))
   }
 
-  pub async fn send_to_all_except(&self, except: ConnectionId, response: Response) {
-    let pin = self.connections.pin_owned();
-    for (&connection_id, connection) in pin.iter() {
-      if except == connection_id {
-        continue;
-      }
-      let mut connection = connection.lock().await;
-      if let Err(error) = connection.try_send(response.clone()) {
-        connection.close_channel();
-        pin.remove(&connection_id);
-        log::warn!("failed to send message to connection {}: {}", connection_id, error);
-      }
-    }
+  pub fn game(&self, game_id: GameId) -> Option<Game> {
+    self.with(|state| state.games.get(&game_id).cloned())
+  }
+
+  pub fn send_to_connection(&self, connection_id: ConnectionId, response: Response) -> Result<()> {
+    self.with(|state| state.send_to_connection(connection_id, response))
+  }
+
+  pub fn send_to_all(&self, response: Response) {
+    self.with(|state| state.send_to_all(response));
+  }
+
+  pub fn send_to_watchers(&self, game_id: GameId, response: Response) {
+    self.with(|state| state.send_to_watchers(game_id, response));
   }
 }

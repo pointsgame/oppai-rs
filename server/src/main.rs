@@ -26,16 +26,15 @@ use skillratings::{
 };
 #[cfg(not(feature = "in-memory"))]
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use state::{FieldSize, Game, GameConfig, GameState, GameTime, OpenGame, State};
-use std::collections::{HashMap, HashSet};
+use state::{Connection, FieldSize, Game, GameConfig, GameState, GameTime, OpenGame, State};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use time::PrimitiveDateTime;
-use tokio::sync::Mutex;
 use tokio::{
   net::{TcpListener, TcpStream},
   signal::unix::{SignalKind, signal},
-  sync::RwLock,
+  sync::{Mutex, oneshot},
   time::MissedTickBehavior,
 };
 use tokio_tungstenite::WebSocketStream;
@@ -368,7 +367,7 @@ impl SessionShared {
       .await?;
     game_state.finished = true;
     game_state.timer.abort();
-    state.games.pin().remove(&game_id);
+    state.with(|state| state.games.remove(&game_id));
     Ok(FinishedGame {
       result,
       time_left,
@@ -428,26 +427,22 @@ impl SessionShared {
   }
 
   /// Announces the result of a game and the new ratings.
-  async fn announce_result(state: &State, game_id: GameId, game: &Game, finished: FinishedGame) {
+  fn announce_result(state: &State, game_id: GameId, game: &Game, finished: FinishedGame) {
     // Not only to the watchers, since everyone has the game in the list.
-    state
-      .send_to_all(message::Response::GameResult {
-        game_id,
-        time_left: finished.time_left,
-        result: finished.result,
-      })
-      .await;
+    state.send_to_all(message::Response::GameResult {
+      game_id,
+      time_left: finished.time_left,
+      result: finished.result,
+    });
 
     if let Some((red_player, black_player)) = finished.players {
-      state
-        .send_to_all(message::Response::RatingsUpdated {
-          game_id,
-          red_player_id: game.red_player_id,
-          red_player,
-          black_player_id: game.black_player_id,
-          black_player,
-        })
-        .await;
+      state.send_to_all(message::Response::RatingsUpdated {
+        game_id,
+        red_player_id: game.red_player_id,
+        red_player,
+        black_player_id: game.black_player_id,
+        black_player,
+      });
     }
   }
 }
@@ -477,10 +472,10 @@ fn spawn_timeout_task(
       _ = tokio::time::sleep(duration) => {}
     }
 
-    let Some(game) = state.games.pin().get(&game_id).cloned() else {
+    let Some(game) = state.game(game_id) else {
       return;
     };
-    let mut game_state = game.state.write().await;
+    let mut game_state = game.state.lock().await;
     // A move or the end of the game might have come while waiting for the lock.
     if game_state.finished || game_state.field.moves_count() != moves_count {
       return;
@@ -507,15 +502,14 @@ fn spawn_timeout_task(
       .inspect_err(|error| log::error!("Failed to save the result of game {} on timeout: {}", game_id, error))
       .ok();
     game_state.finished = true;
-    state.games.pin().remove(&game_id);
-    drop(game_state);
+    state.with(|state| state.games.remove(&game_id));
 
     let finished = FinishedGame {
       result,
       time_left,
       players,
     };
-    SessionShared::announce_result(&state, game_id, &game, finished).await;
+    SessionShared::announce_result(&state, game_id, &game, finished);
   })
 }
 
@@ -526,7 +520,6 @@ struct Session<R: Rng> {
   player_id: Option<PlayerId>,
   /// Whether the connection is authenticated as a bot with a token.
   is_bot: bool,
-  watching: HashSet<GameId>,
 }
 
 impl<R: Rng> Session<R> {
@@ -538,7 +531,6 @@ impl<R: Rng> Session<R> {
       connection_id,
       player_id: None,
       is_bot: false,
-      watching: HashSet::new(),
     }
   }
 
@@ -586,15 +578,13 @@ impl<R: Rng> Session<R> {
     jar.private_mut(&self.shared.cookie_key).add(auth_state_cookie);
     let auth_cookie = jar.get("kropki_auth").unwrap().value().to_string();
 
-    state
-      .send_to_connection(
-        self.connection_id,
-        message::Response::AuthUrl {
-          url: auth_url.to_string(),
-          auth_cookie,
-        },
-      )
-      .await?;
+    state.send_to_connection(
+      self.connection_id,
+      message::Response::AuthUrl {
+        url: auth_url.to_string(),
+        auth_cookie,
+      },
+    )?;
 
     Ok(())
   }
@@ -668,14 +658,14 @@ impl<R: Rng> Session<R> {
     };
 
     match self.shared.db.find_player(&oidc_player).await? {
-      Some(player) => self.sign_in(state, player, auth_state.remember_me).await,
-      None => self.ask_registration(state, oidc_player, auth_state.remember_me).await,
+      Some(player) => self.sign_in(state, player, auth_state.remember_me),
+      None => self.ask_registration(state, oidc_player, auth_state.remember_me),
     }
   }
 
   /// Asks a new player to choose a nickname. Nothing is saved until then, the
   /// client gets everything needed to create the player encrypted.
-  async fn ask_registration(&self, state: &State, oidc_player: db::OidcPlayer, remember_me: bool) -> Result<()> {
+  fn ask_registration(&self, state: &State, oidc_player: db::OidcPlayer, remember_me: bool) -> Result<()> {
     let suggestion = oidc_player.suggested_nickname();
     let mut jar = CookieJar::new();
     jar.private_mut(&self.shared.cookie_key).add(Cookie::new(
@@ -688,45 +678,39 @@ impl<R: Rng> Session<R> {
     ));
     let registration = jar.get("kropki_registration").unwrap().value().to_string();
 
-    state
-      .send_to_connection(
-        self.connection_id,
-        message::Response::ChooseNickname {
-          registration: Some(registration),
-          suggestion,
-        },
-      )
-      .await
+    state.send_to_connection(
+      self.connection_id,
+      message::Response::ChooseNickname {
+        registration: Some(registration),
+        suggestion,
+      },
+    )
   }
 
   /// Asks the signed in player to replace a generated nickname.
-  async fn ask_nickname(&self, state: &State) -> Result<()> {
-    state
-      .send_to_connection(
-        self.connection_id,
-        message::Response::ChooseNickname {
-          registration: None,
-          suggestion: None,
-        },
-      )
-      .await
+  fn ask_nickname(&self, state: &State) -> Result<()> {
+    state.send_to_connection(
+      self.connection_id,
+      message::Response::ChooseNickname {
+        registration: None,
+        suggestion: None,
+      },
+    )
   }
 
-  async fn sign_in(&mut self, state: &State, player: db::Player, remember_me: bool) -> Result<()> {
+  fn sign_in(&mut self, state: &State, player: db::Player, remember_me: bool) -> Result<()> {
     let player_id = PlayerId(player.id);
     let needs_nickname = player.needs_nickname();
 
     // Signing in again replaces the previous player of the connection.
-    self.sign_out(state).await;
+    self.sign_out(state);
     self.player_id = Some(player_id);
-    state.insert_players_connection(player_id, self.connection_id);
+    state.with(|state| state.sign_in(self.connection_id, player_id));
 
-    state
-      .send_to_all(message::Response::PlayerJoined {
-        player_id,
-        player: player.into(),
-      })
-      .await;
+    state.send_to_all(message::Response::PlayerJoined {
+      player_id,
+      player: player.into(),
+    });
 
     let duration = if remember_me {
       CookieDuration::weeks(12)
@@ -753,18 +737,16 @@ impl<R: Rng> Session<R> {
     .build();
     jar.private_mut(&self.shared.cookie_key).add(cookie);
 
-    state
-      .send_to_connection(
-        self.connection_id,
-        message::Response::Auth {
-          player_id,
-          cookie: jar.get("kropki").unwrap().to_string(),
-        },
-      )
-      .await?;
+    state.send_to_connection(
+      self.connection_id,
+      message::Response::Auth {
+        player_id,
+        cookie: jar.get("kropki").unwrap().to_string(),
+      },
+    )?;
 
     if needs_nickname {
-      self.ask_nickname(state).await?;
+      self.ask_nickname(state)?;
     }
 
     Ok(())
@@ -773,38 +755,38 @@ impl<R: Rng> Session<R> {
   #[cfg(feature = "test")]
   async fn auth_test(&mut self, state: &State, name: String) -> Result<()> {
     let player = self.shared.db.get_or_create_test_player(name).await?;
-    self.sign_in(state, player, false).await
+    self.sign_in(state, player, false)
   }
 
-  async fn init(&self, state: &State, tx: Sender<message::Response>) -> Result<()> {
+  /// Registers the connection and sends the current state to it.
+  async fn init(
+    &self,
+    state: &State,
+    tx: Sender<message::Response>,
+    init_tx: oneshot::Sender<message::Response>,
+  ) -> Result<()> {
     let player = if let Some(player_id) = self.player_id {
       Some(self.shared.db.get_player(player_id.0).await?)
     } else {
       None
     };
 
-    // lock connection before inserting so we can be sure we send init message before any update
-    let connection = Arc::new(Mutex::new(tx));
-    let connection_c = connection.clone();
-    let mut connection_c_lock = connection_c.lock().await;
+    // Whatever changes after that is put into the queue of the connection, which
+    // is read after the init message is sent.
+    let (online_players, open_games, games) = state.with(|state| {
+      state
+        .connections
+        .insert(self.connection_id, Connection::new(tx, self.player_id));
+      (state.online_players(), state.open_games.clone(), state.games.clone())
+    });
 
-    state.connections.pin().insert(self.connection_id, connection);
-
-    if let Some(player_id) = self.player_id {
-      state.insert_players_connection(player_id, self.connection_id);
-    }
-
-    let player_ids = state
-      .players
-      .pin()
-      .keys()
-      .chain(state.open_games.pin().values().map(|open_game| &open_game.player_id))
+    let player_ids = online_players
+      .iter()
+      .chain(open_games.values().map(|open_game| &open_game.player_id))
       .chain(
-        state
-          .games
-          .pin()
+        games
           .values()
-          .flat_map(|game| [&game.black_player_id, &game.red_player_id].into_iter()),
+          .flat_map(|game| [&game.black_player_id, &game.red_player_id]),
       )
       .map(|player_id| player_id.0)
       .unique()
@@ -818,9 +800,7 @@ impl<R: Rng> Session<R> {
       .map(|player| (player.id, player.into()))
       .collect::<HashMap<_, _>>();
 
-    let open_games = state
-      .open_games
-      .pin()
+    let open_games = open_games
       .iter()
       .flat_map(|(&game_id, open_game)| {
         players
@@ -847,9 +827,7 @@ impl<R: Rng> Session<R> {
           .into_iter()
       })
       .collect();
-    let games = state
-      .games
-      .pin()
+    let games = games
       .iter()
       .flat_map(|(&game_id, game)| {
         players
@@ -877,11 +855,9 @@ impl<R: Rng> Session<R> {
           .into_iter()
       })
       .collect();
-    let players = state
-      .players
-      .pin()
-      .keys()
-      .flat_map(|&player_id| {
+    let players = online_players
+      .into_iter()
+      .flat_map(|player_id| {
         players
           .remove(&player_id.0)
           .map(|player| (player_id, player))
@@ -895,56 +871,33 @@ impl<R: Rng> Session<R> {
       open_games,
       games,
     };
-    connection_c_lock.send(init).await?;
+    init_tx
+      .send(init)
+      .map_err(|_| anyhow::anyhow!("connection {} is closed", self.connection_id))?;
 
-    // Sending to others takes their locks, so it can't be done under our own:
-    // two connections initialized at once would wait for each other forever,
-    // and so would everyone sending something to all.
-    drop(connection_c_lock);
     if let Some(player) = player {
       let needs_nickname = player.needs_nickname();
-      state
-        .send_to_all_except(
+      state.with(|state| {
+        state.send_to_all_except(
           self.connection_id,
           message::Response::PlayerJoined {
             player_id: PlayerId(player.id),
             player: player.into(),
           },
         )
-        .await;
+      });
       if needs_nickname {
-        self.ask_nickname(state).await?;
+        self.ask_nickname(state)?;
       }
     }
 
     Ok(())
   }
 
-  async fn finalize(&self, state: &State) {
-    let connection = state.connections.pin().remove(&self.connection_id).cloned();
-    if let Some(connection) = connection {
-      connection.lock().await.close_channel();
-    }
-
-    for &game_id in &self.watching {
-      state.unsubscribe(self.connection_id, game_id);
-    }
-
-    if let Some(player_id) = self.player_id
-      && state.remove_players_connection(player_id, self.connection_id)
-    {
-      state.send_to_all(message::Response::PlayerLeft { player_id }).await;
-    }
-  }
-
-  async fn sign_out(&mut self, state: &State) {
+  fn sign_out(&mut self, state: &State) {
     self.is_bot = false;
-    if let Some(player_id) = self.player_id {
-      self.player_id = None;
-      if state.remove_players_connection(player_id, self.connection_id) {
-        state.send_to_all(message::Response::PlayerLeft { player_id }).await;
-      }
-    }
+    self.player_id = None;
+    state.with(|state| state.sign_out(self.connection_id));
   }
 
   async fn create(
@@ -1004,18 +957,6 @@ impl<R: Rng> Session<R> {
 
     let _lobby = state.lobby.lock().await;
 
-    // Bots play a single game at a time. A bot opening several games doesn't
-    // know yet that somebody has joined one of them, so it's not an error.
-    if self.is_bot && state.is_playing(player_id) {
-      log::warn!("Bot {} attempted to create a game while playing", player_id);
-      return Ok(());
-    }
-
-    let max_open_games = if self.is_bot { MAX_BOT_OPEN_GAMES } else { 1 };
-    if state.open_games_of(player_id).len() >= max_open_games {
-      anyhow::bail!("too many open games for player {}", player_id);
-    }
-
     let game_id = GameId(Builder::from_random_bytes(self.rng.random()).into_uuid());
     let open_game = OpenGame {
       player_id,
@@ -1031,23 +972,34 @@ impl<R: Rng> Session<R> {
       color,
       position,
     };
+    let response = message::Response::Create {
+      game_id,
+      open_game: message::OpenGame {
+        player_id,
+        player: player.into(),
+        config,
+        opponent_id,
+        color,
+      },
+    };
 
-    state.open_games.pin().insert(game_id, open_game);
+    state.with(|state| {
+      // Bots play a single game at a time. A bot opening several games doesn't
+      // know yet that somebody has joined one of them, so it's not an error.
+      if self.is_bot && state.is_playing(player_id) {
+        log::warn!("Bot {} attempted to create a game while playing", player_id);
+        return Ok(());
+      }
 
-    state
-      .send_to_all(message::Response::Create {
-        game_id,
-        open_game: message::OpenGame {
-          player_id,
-          player: player.into(),
-          config,
-          opponent_id,
-          color,
-        },
-      })
-      .await;
+      let max_open_games = if self.is_bot { MAX_BOT_OPEN_GAMES } else { 1 };
+      if state.open_games_of(player_id).len() >= max_open_games {
+        anyhow::bail!("too many open games for player {}", player_id);
+      }
 
-    Ok(())
+      state.open_games.insert(game_id, Arc::new(open_game));
+      state.send_to_all(response);
+      Ok(())
+    })
   }
 
   async fn close(&mut self, state: &State, game_id: GameId) -> Result<()> {
@@ -1055,23 +1007,21 @@ impl<R: Rng> Session<R> {
 
     let _lobby = state.lobby.lock().await;
 
-    if let Some(open_game) = state.open_games.pin().get(&game_id) {
-      if player_id != open_game.player_id {
+    state.with(|state| {
+      if state
+        .open_games
+        .get(&game_id)
+        .is_some_and(|open_game| open_game.player_id != player_id)
+      {
         anyhow::bail!(
           "attempt to close a wrong game {} from connection {}",
           game_id,
           self.connection_id
-        )
+        );
       }
-    } else {
-      return Ok(());
-    }
-
-    if state.open_games.pin().remove(&game_id).is_some() {
-      state.send_to_all(message::Response::Close { game_id }).await;
-    }
-
-    Ok(())
+      state.close_open_game(game_id);
+      Ok(())
+    })
   }
 
   async fn join(&mut self, state: &Arc<State>, game_id: GameId) -> Result<()> {
@@ -1079,60 +1029,48 @@ impl<R: Rng> Session<R> {
 
     let _lobby = state.lobby.lock().await;
 
-    // Bots play a single game at a time.
-    if self.is_bot && (state.is_playing(player_id) || !state.open_games_of(player_id).is_empty()) {
-      anyhow::bail!("bot {} attempted to join a game while playing", player_id);
-    }
+    // A rejected join leaves the game in the lobby.
+    let open_game = state.with(|state| {
+      // Bots play a single game at a time.
+      if self.is_bot && (state.is_playing(player_id) || !state.open_games_of(player_id).is_empty()) {
+        anyhow::bail!("bot {} attempted to join a game while playing", player_id);
+      }
 
-    // Checked before removing the game from the lobby, so that a rejected
-    // join leaves it there.
-    let open_game = if let Some(open_game) = state.open_games.pin().get(&game_id) {
-      open_game.clone()
-    } else {
-      log::warn!(
-        "Player {} attempted to join a game {} which dosn't exist",
-        player_id,
-        game_id
-      );
+      let Some(open_game) = state.open_games.get(&game_id) else {
+        log::warn!(
+          "Player {} attempted to join a game {} which dosn't exist",
+          player_id,
+          game_id
+        );
+        return Ok(None);
+      };
+
+      if open_game.player_id == player_id {
+        anyhow::bail!("attempt to join own game from player {}", player_id);
+      }
+
+      if open_game
+        .opponent_id
+        .is_some_and(|opponent_id| opponent_id != player_id)
+      {
+        log::warn!(
+          "Player {} attempted to join a game {} created for another player",
+          player_id,
+          game_id
+        );
+        return Ok(None);
+      }
+
+      Ok(state.open_games.remove(&game_id))
+    })?;
+    let Some(open_game) = open_game else {
       return Ok(());
     };
 
-    if open_game.player_id == player_id {
-      anyhow::bail!("attempt to join own game from player {}", player_id);
-    }
-
-    if open_game
-      .opponent_id
-      .is_some_and(|opponent_id| opponent_id != player_id)
-    {
-      log::warn!(
-        "Player {} attempted to join a game {} created for another player",
-        player_id,
-        game_id
-      );
-      return Ok(());
-    }
-
-    if state.open_games.pin().remove(&game_id).is_none() {
-      log::warn!(
-        "Player {} attempted to join a game {} which was taken",
-        player_id,
-        game_id
-      );
-      return Ok(());
-    }
-
     if let Err(error) = self.start_game(state, game_id, &open_game, player_id).await {
       // Nobody has seen the game start, so it can be offered again.
-      state.open_games.pin().insert(game_id, open_game);
+      state.with(|state| state.open_games.insert(game_id, open_game));
       return Err(error);
-    }
-
-    // The creator offered several games to choose from, but plays only one.
-    for game_id in state.open_games_of(open_game.player_id) {
-      if state.open_games.pin().remove(&game_id).is_some() {
-        state.send_to_all(message::Response::Close { game_id }).await;
-      }
     }
 
     Ok(())
@@ -1243,49 +1181,57 @@ impl<R: Rng> Session<R> {
       red_player_id,
       black_player_id,
       config: open_game.config.clone(),
-      state: Arc::new(RwLock::new(game_state)),
+      state: Arc::new(Mutex::new(game_state)),
     };
 
-    state.games.pin().insert(game_id, game);
-
-    state
-      .send_to_all(message::Response::Start {
-        game_id,
-        game: message::Game {
-          red_player_id,
-          black_player_id,
-          red_player: red_player.into(),
-          black_player: black_player.into(),
-          config: message::GameConfig {
-            size: message::FieldSize {
-              width: open_game.config.size.width,
-              height: open_game.config.size.height,
-            },
-            time: open_game.config.time.clone().into(),
-            opening: open_game.config.opening,
+    let response = message::Response::Start {
+      game_id,
+      game: message::Game {
+        red_player_id,
+        black_player_id,
+        red_player: red_player.into(),
+        black_player: black_player.into(),
+        config: message::GameConfig {
+          size: message::FieldSize {
+            width: open_game.config.size.width,
+            height: open_game.config.size.height,
           },
+          time: open_game.config.time.clone().into(),
+          opening: open_game.config.opening,
         },
-      })
-      .await;
+      },
+    };
+
+    state.with(|state| {
+      state.games.insert(game_id, game);
+      state.send_to_all(response);
+      // The creator offered several games to choose from, but plays only one.
+      for game_id in state.open_games_of(open_game.player_id) {
+        state.close_open_game(game_id);
+      }
+    });
 
     Ok(())
   }
 
   async fn subscribe(&mut self, state: &State, game_id: GameId) -> Result<()> {
-    if self.watching.len() > 2 {
-      anyhow::bail!("too many subscriptions from a connection {}", self.connection_id);
-    }
-    if !self.watching.insert(game_id) {
-      anyhow::bail!(
-        "connection {} already watching the game {}",
-        self.connection_id,
-        game_id
-      );
-    }
-
-    state.subscribe(self.connection_id, game_id);
-
-    let game = state.games.pin().get(&game_id).cloned();
+    let game = state.with(|state| {
+      let connection = state
+        .connections
+        .get_mut(&self.connection_id)
+        .ok_or_else(|| anyhow::anyhow!("no connection {}", self.connection_id))?;
+      if connection.watching.len() > 2 {
+        anyhow::bail!("too many subscriptions from a connection {}", self.connection_id);
+      }
+      if !connection.watching.insert(game_id) {
+        anyhow::bail!(
+          "connection {} already watching the game {}",
+          self.connection_id,
+          game_id
+        );
+      }
+      Ok(state.games.get(&game_id).cloned())
+    })?;
     if let Some(game) = game {
       let Game {
         red_player_id,
@@ -1310,7 +1256,7 @@ impl<R: Rng> Session<R> {
 
       // Held until the game is sent: a move made in between would be sent
       // before the game, which doesn't have it, so the client would miss it.
-      let game_state = game_state.read().await;
+      let game_state = game_state.lock().await;
       // A game that has just finished is read from the db, with its result.
       if !game_state.finished {
         let moves = game_state
@@ -1348,7 +1294,7 @@ impl<R: Rng> Session<R> {
           draw_offer: game_state.draw_offer,
           result: None,
         };
-        return state.send_to_connection(self.connection_id, message).await;
+        return state.send_to_connection(self.connection_id, message);
       }
     }
 
@@ -1417,17 +1363,21 @@ impl<R: Rng> Session<R> {
       result,
     };
 
-    state.send_to_connection(self.connection_id, message).await?;
+    state.send_to_connection(self.connection_id, message)?;
 
     Ok(())
   }
 
   fn unsubscribe(&mut self, state: &State, game_id: GameId) -> Result<()> {
-    if !self.watching.remove(&game_id) {
+    let watched = state.with(|state| {
+      state
+        .connections
+        .get_mut(&self.connection_id)
+        .is_some_and(|connection| connection.watching.remove(&game_id))
+    });
+    if !watched {
       anyhow::bail!("connection {} not watching the game {}", self.connection_id, game_id);
     }
-
-    state.unsubscribe(self.connection_id, game_id);
 
     Ok(())
   }
@@ -1435,9 +1385,7 @@ impl<R: Rng> Session<R> {
   async fn put_point(&self, state: &Arc<State>, game_id: GameId, coordinate: message::Coordinate) -> Result<()> {
     let player_id = self.player_id()?;
 
-    let game = if let Some(game) = state.games.pin().get(&game_id) {
-      game.clone()
-    } else {
+    let Some(game) = state.game(game_id) else {
       log::warn!(
         "player {} attempted to put point in a game {} that don't exist",
         player_id,
@@ -1462,7 +1410,7 @@ impl<R: Rng> Session<R> {
       );
     }
 
-    let mut game_state = game.state.write().await;
+    let mut game_state = game.state.lock().await;
 
     if game_state.finished {
       log::warn!(
@@ -1566,7 +1514,7 @@ impl<R: Rng> Session<R> {
 
     if result.is_some() {
       game_state.finished = true;
-      state.games.pin().remove(&game_id);
+      state.with(|state| state.games.remove(&game_id));
     } else {
       let opponent_time = match player {
         Player::Red => game_state.black_time,
@@ -1583,21 +1531,17 @@ impl<R: Rng> Session<R> {
 
     let time_left = game_state.time_left(&game.config.time, now);
 
-    drop(game_state);
-
-    state
-      .send_to_watchers(
+    state.send_to_watchers(
+      game_id,
+      message::Response::PutPoint {
         game_id,
-        message::Response::PutPoint {
-          game_id,
-          _move: message::Move { coordinate, player },
-          putting_time: SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default(),
-          time_left: time_left.clone(),
-        },
-      )
-      .await;
+        _move: message::Move { coordinate, player },
+        putting_time: SystemTime::now()
+          .duration_since(SystemTime::UNIX_EPOCH)
+          .unwrap_or_default(),
+        time_left: time_left.clone(),
+      },
+    );
 
     if let Some(result) = result {
       let finished = FinishedGame {
@@ -1605,7 +1549,7 @@ impl<R: Rng> Session<R> {
         time_left,
         players,
       };
-      SessionShared::announce_result(state, game_id, &game, finished).await;
+      SessionShared::announce_result(state, game_id, &game, finished);
     }
 
     Ok(())
@@ -1614,9 +1558,7 @@ impl<R: Rng> Session<R> {
   async fn resign(&self, state: &State, game_id: GameId) -> Result<()> {
     let player_id = self.player_id()?;
 
-    let game = if let Some(game) = state.games.pin().get(&game_id) {
-      game.clone()
-    } else {
+    let Some(game) = state.game(game_id) else {
       log::warn!(
         "player {} attempted to resign in a game {} that don't exist",
         player_id,
@@ -1628,7 +1570,7 @@ impl<R: Rng> Session<R> {
       anyhow::bail!("player {} attempted to resign in a wrong game {}", player_id, game_id);
     };
 
-    let mut game_state = game.state.write().await;
+    let mut game_state = game.state.lock().await;
     if game_state.finished {
       log::warn!("Game {} is already finished", game_id);
       return Ok(());
@@ -1642,9 +1584,8 @@ impl<R: Rng> Session<R> {
       .shared
       .finish(state, game_id, &game, &mut game_state, result)
       .await?;
-    drop(game_state);
 
-    SessionShared::announce_result(state, game_id, &game, finished).await;
+    SessionShared::announce_result(state, game_id, &game, finished);
 
     Ok(())
   }
@@ -1652,9 +1593,7 @@ impl<R: Rng> Session<R> {
   async fn draw(&self, state: &State, game_id: GameId) -> Result<()> {
     let player_id = self.player_id()?;
 
-    let game = if let Some(game) = state.games.pin().get(&game_id) {
-      game.clone()
-    } else {
+    let Some(game) = state.game(game_id) else {
       log::warn!(
         "player {} attempted to draw in a game {} that don't exist",
         player_id,
@@ -1666,7 +1605,7 @@ impl<R: Rng> Session<R> {
       anyhow::bail!("player {} attempted to draw in a wrong game {}", player_id, game_id);
     };
 
-    let mut game_state = game.state.write().await;
+    let mut game_state = game.state.lock().await;
     if game_state.finished {
       log::warn!("Game {} is already finished", game_id);
       return Ok(());
@@ -1681,9 +1620,8 @@ impl<R: Rng> Session<R> {
         .shared
         .finish(state, game_id, &game, &mut game_state, result)
         .await?;
-      drop(game_state);
 
-      SessionShared::announce_result(state, game_id, &game, finished).await;
+      SessionShared::announce_result(state, game_id, &game, finished);
     } else {
       // Make an offer or cancel own one.
       let offer = game_state.draw_offer.is_none();
@@ -1699,11 +1637,8 @@ impl<R: Rng> Session<R> {
         })
         .await?;
       game_state.draw_offer = offer.then_some(player);
-      drop(game_state);
 
-      state
-        .send_to_watchers(game_id, message::Response::Draw { game_id, player, offer })
-        .await;
+      state.send_to_watchers(game_id, message::Response::Draw { game_id, player, offer });
     }
 
     Ok(())
@@ -1749,9 +1684,7 @@ impl<R: Rng> Session<R> {
       .and_then(|cookie| serde_json::from_str::<RegistrationCookie>(cookie.value()).ok())
       .filter(|registration| registration.expires_at >= SystemTime::now())
     else {
-      return state
-        .send_to_connection(self.connection_id, message::Response::RegistrationExpired)
-        .await;
+      return state.send_to_connection(self.connection_id, message::Response::RegistrationExpired);
     };
 
     // The player might have been created already, e.g. from another tab.
@@ -1768,7 +1701,7 @@ impl<R: Rng> Session<R> {
     }
 
     match player {
-      Some(player) => self.sign_in(state, player, registration.remember_me).await,
+      Some(player) => self.sign_in(state, player, registration.remember_me),
       None => self.send_nickname_available(state, nickname, false).await,
     }
   }
@@ -1791,23 +1724,19 @@ impl<R: Rng> Session<R> {
 
     let player = self.shared.db.get_player(player_id.0).await?;
 
-    state
-      .send_to_all(message::Response::NicknameChanged {
-        player_id,
-        player: player.into(),
-      })
-      .await;
+    state.send_to_all(message::Response::NicknameChanged {
+      player_id,
+      player: player.into(),
+    });
 
     Ok(())
   }
 
   async fn send_nickname_available(&self, state: &State, nickname: String, available: bool) -> Result<()> {
-    state
-      .send_to_connection(
-        self.connection_id,
-        message::Response::NicknameAvailable { nickname, available },
-      )
-      .await
+    state.send_to_connection(
+      self.connection_id,
+      message::Response::NicknameAvailable { nickname, available },
+    )
   }
 
   async fn check_nickname(&self, state: &State, nickname: String) -> Result<()> {
@@ -1858,19 +1787,17 @@ impl<R: Rng> Session<R> {
       })
       .collect();
 
-    state
-      .send_to_connection(
-        self.connection_id,
-        message::Response::Profile {
-          player_id,
-          page,
-          player: players.get(&player_id.0).cloned(),
-          games_count: total,
-          pages_count: total.div_ceil(PROFILE_PAGE_SIZE),
-          games,
-        },
-      )
-      .await
+    state.send_to_connection(
+      self.connection_id,
+      message::Response::Profile {
+        player_id,
+        page,
+        player: players.get(&player_id.0).cloned(),
+        games_count: total,
+        pages_count: total.div_ceil(PROFILE_PAGE_SIZE),
+        games,
+      },
+    )
   }
 
   async fn accept_connection(mut self, state: Arc<State>, stream: TcpStream) -> Result<()> {
@@ -1929,20 +1856,21 @@ impl<R: Rng> Session<R> {
 
     let (tx_ws, rx_ws) = ws_stream.split();
     let (tx, rx) = mpsc::channel::<message::Response>(CONNECTION_BUFFER);
+    let (init_tx, init_rx) = oneshot::channel();
 
     // Requests are never interrupted halfway: when the connection has to be
     // closed, `stop` makes the session finish the current one and end.
     let stop = shutdown.child_token();
-    let mut writer = tokio::spawn(send_responses(tx_ws, rx, shutdown, stop.clone()));
+    let mut writer = tokio::spawn(send_responses(tx_ws, init_rx, rx, shutdown, stop.clone()));
 
-    let result = match self.init(&state, tx).await {
+    let result = match self.init(&state, tx, init_tx).await {
       Ok(()) => self.handle_requests(&state, rx_ws, &stop).await,
       Err(error) => Err(error),
     };
     let stopped = stop.is_cancelled();
 
     // Closes the channel, so the writer ends after sending what is left there.
-    self.finalize(&state).await;
+    state.with(|state| state.disconnect(self.connection_id));
     let sent = match tokio::time::timeout(CLOSE_TIMEOUT, &mut writer).await {
       Ok(sent) => sent?,
       Err(_) => {
@@ -1981,7 +1909,7 @@ impl<R: Rng> Session<R> {
           } => self.auth(state, oidc_code, oidc_state, auth_cookie).await?,
           #[cfg(feature = "test")]
           message::Request::AuthTest { name } => self.auth_test(state, name).await?,
-          message::Request::SignOut => self.sign_out(state).await,
+          message::Request::SignOut => self.sign_out(state),
           message::Request::Create {
             config,
             opponent,
@@ -2008,15 +1936,22 @@ impl<R: Rng> Session<R> {
   }
 }
 
-/// Sends responses and heartbeats to a client until the channel is closed.
-/// Cancels `stop` at the end, since the session is useless without it.
+/// Sends the init message, and then responses and heartbeats to a client until
+/// the channel is closed. Cancels `stop` at the end, since the session is
+/// useless without it.
 async fn send_responses(
   mut tx_ws: SplitSink<WebSocketStream<TcpStream>, Message>,
+  init: oneshot::Receiver<message::Response>,
   mut rx: Receiver<message::Response>,
   shutdown: CancellationToken,
   stop: CancellationToken,
 ) -> Result<()> {
   let _guard = stop.drop_guard();
+
+  // If it fails the channel is closed as well.
+  if let Ok(init) = init.await {
+    tx_ws.send(Message::Text(serde_json::to_string(&init)?.into())).await?;
+  }
 
   let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
   heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -2101,22 +2036,24 @@ async fn restore_games<R: Rng>(state: &Arc<State>, shared: &Arc<SessionShared>, 
       timer,
       finished: false,
     };
-    state.games.pin().insert(
-      game_id,
-      Game {
-        red_player_id: PlayerId(game.red_player_id),
-        black_player_id: PlayerId(game.black_player_id),
-        config: GameConfig {
-          size: FieldSize {
-            width: game.width as u32,
-            height: game.height as u32,
+    state.with(|state| {
+      state.games.insert(
+        game_id,
+        Game {
+          red_player_id: PlayerId(game.red_player_id),
+          black_player_id: PlayerId(game.black_player_id),
+          config: GameConfig {
+            size: FieldSize {
+              width: game.width as u32,
+              height: game.height as u32,
+            },
+            time: game_time,
+            opening: game.opening.into(),
           },
-          time: game_time,
-          opening: game.opening.into(),
+          state: Arc::new(Mutex::new(game_state)),
         },
-        state: Arc::new(RwLock::new(game_state)),
-      },
-    );
+      )
+    });
     log::info!("Continuing game {}", game_id);
   }
 
@@ -2124,42 +2061,34 @@ async fn restore_games<R: Rng>(state: &Arc<State>, shared: &Arc<SessionShared>, 
 }
 
 async fn close_open_games(state: &State) {
+  // For how many seconds the creators have been offline.
   let mut candidates: HashMap<GameId, u32> = HashMap::new();
-  let mut removed = Vec::new();
 
   let mut wakeups = tokio::time::interval(Duration::from_secs(1));
 
   loop {
     wakeups.tick().await;
 
-    let pin = state.players.pin();
-    let open_games = state.open_games.pin();
-    // Forget games that were joined or closed.
-    candidates.retain(|game_id, _| open_games.contains_key(game_id));
-    for (&game_id, game) in open_games.iter() {
-      if pin.contains_key(&game.player_id) {
-        candidates.remove(&game_id);
-      } else {
-        candidates.entry(game_id).and_modify(|c| *c += 1).or_insert(1);
+    state.with(|state| {
+      let online_players = state.online_players();
+      // Forget games that were joined or closed, or which creators are back.
+      candidates.retain(|game_id, _| {
+        state
+          .open_games
+          .get(game_id)
+          .is_some_and(|open_game| !online_players.contains(&open_game.player_id))
+      });
+      for (&game_id, open_game) in &state.open_games {
+        if !online_players.contains(&open_game.player_id) {
+          *candidates.entry(game_id).or_insert(0) += 1;
+        }
       }
-    }
-    drop(open_games);
-
-    candidates.retain(|&game_id, &mut count| {
-      if count < 10 {
-        true
-      } else {
-        removed.push(game_id);
-        false
+      for (&game_id, &seconds) in &candidates {
+        if seconds >= 10 {
+          state.close_open_game(game_id);
+        }
       }
     });
-    let pin = state.open_games.pin();
-    for &game_id in removed.iter() {
-      if pin.remove(&game_id).is_some() {
-        state.send_to_all(message::Response::Close { game_id }).await;
-      }
-    }
-    removed.clear();
   }
 }
 
