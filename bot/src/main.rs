@@ -611,7 +611,7 @@ fn load_patterns(config: &Config) -> Result<Patterns> {
 
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
-  let env = env_logger::Env::default().filter_or("RUST_LOG", "info");
+  let env = env_logger::Env::default().filter_or("RUST_LOG", "warn,oppai=info");
   env_logger::Builder::from_env(env).init();
   rustls::crypto::ring::default_provider()
     .install_default()

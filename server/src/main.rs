@@ -2117,7 +2117,7 @@ async fn bot_admin(postgres_socket: &str, command: config::BotCommand, nickname:
 
 #[tokio::main]
 async fn main() -> Result<()> {
-  let env = env_logger::Env::default().filter_or("RUST_LOG", "info");
+  let env = env_logger::Env::default().filter_or("RUST_LOG", "warn,kropki=info,oppai=info");
   env_logger::Builder::from_env(env).init();
 
   #[cfg_attr(feature = "in-memory", allow(clippy::infallible_destructuring_match))]

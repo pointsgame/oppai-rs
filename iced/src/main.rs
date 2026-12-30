@@ -63,7 +63,7 @@ type IcedModel = Either<(), Predictor>;
 
 pub fn main() -> iced::Result {
   #[cfg(not(target_arch = "wasm32"))]
-  let env = env_logger::Env::default().filter_or("RUST_LOG", "info");
+  let env = env_logger::Env::default().filter_or("RUST_LOG", "warn,oppai=info");
   #[cfg(not(target_arch = "wasm32"))]
   env_logger::Builder::from_env(env).init();
 

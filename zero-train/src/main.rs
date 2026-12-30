@@ -1577,7 +1577,7 @@ fn bench<R: Rng>(params: BenchParams, device: Device, rng: &mut R) -> Result<Exi
 fn main() -> Result<ExitCode> {
   // The kernel compiler of some backends logs the IR of every kernel it compiles
   // at the info level - millions of lines, and time spent writing them.
-  let env = env_logger::Env::default().filter_or("RUST_LOG", "info,pliron=warn");
+  let env = env_logger::Env::default().filter_or("RUST_LOG", "warn,oppai=info");
   env_logger::Builder::from_env(env).init();
 
   let should_stop = Arc::new(AtomicBool::new(false));
