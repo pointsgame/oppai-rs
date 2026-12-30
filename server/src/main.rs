@@ -1285,47 +1285,16 @@ impl<R: Rng> Session<R> {
 
     state.subscribe(self.connection_id, game_id);
 
-    let game = state.games.pin().get(&game_id).map(|game| {
-      (
-        game.state.clone(),
-        game.red_player_id,
-        game.black_player_id,
-        game.config.clone(),
-      )
-    });
-    // A game that has just finished is read from the db, with its result.
-    let ongoing = match game {
-      Some((game_state, red_player_id, black_player_id, config)) => {
-        let game_state = game_state.read().await;
-        (!game_state.finished).then(|| {
-          let moves = game_state
-            .field
-            .colored_moves()
-            .map(|(pos, player)| message::Move {
-              coordinate: message::Coordinate {
-                x: game_state.field.to_x(pos),
-                y: game_state.field.to_y(pos),
-              },
-              player,
-            })
-            .collect::<Vec<_>>();
-          let now = SystemTime::now();
-          (
-            moves,
-            game_state.draw_offer,
-            now,
-            game_state.time_left(&config.time, Instant::now()),
-            red_player_id,
-            black_player_id,
-            config,
-          )
-        })
-      }
-      None => None,
-    };
-    let message = if let Some((moves, draw_offer, now, time_left, red_player_id, black_player_id, config)) = ongoing {
-      let now_epoch = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    let game = state.games.pin().get(&game_id).cloned();
+    if let Some(game) = game {
+      let Game {
+        red_player_id,
+        black_player_id,
+        config,
+        state: game_state,
+      } = game;
 
+      // Before looking at the game, since it must not be locked meanwhile.
       let [player_1, player_2] = self
         .shared
         .db
@@ -1339,93 +1308,113 @@ impl<R: Rng> Session<R> {
         [player_2, player_1]
       };
 
-      message::Response::GameInit {
-        game_id,
-        game: message::Game {
-          red_player_id,
-          black_player_id,
-          red_player: red_player.into(),
-          black_player: black_player.into(),
-          config: message::GameConfig {
-            size: message::FieldSize {
-              width: config.size.width,
-              height: config.size.height,
+      // Held until the game is sent: a move made in between would be sent
+      // before the game, which doesn't have it, so the client would miss it.
+      let game_state = game_state.read().await;
+      // A game that has just finished is read from the db, with its result.
+      if !game_state.finished {
+        let moves = game_state
+          .field
+          .colored_moves()
+          .map(|(pos, player)| message::Move {
+            coordinate: message::Coordinate {
+              x: game_state.field.to_x(pos),
+              y: game_state.field.to_y(pos),
             },
-            time: config.time.clone().into(),
-            opening: config.opening,
+            player,
+          })
+          .collect();
+        let message = message::Response::GameInit {
+          game_id,
+          game: message::Game {
+            red_player_id,
+            black_player_id,
+            red_player: red_player.into(),
+            black_player: black_player.into(),
+            config: message::GameConfig {
+              size: message::FieldSize {
+                width: config.size.width,
+                height: config.size.height,
+              },
+              time: config.time.clone().into(),
+              opening: config.opening,
+            },
           },
-        },
-        moves,
-        init_time: now_epoch,
-        time_left,
-        draw_offer,
-        result: None,
+          moves,
+          init_time: SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default(),
+          time_left: game_state.time_left(&config.time, Instant::now()),
+          draw_offer: game_state.draw_offer,
+          result: None,
+        };
+        return state.send_to_connection(self.connection_id, message).await;
       }
+    }
+
+    let game_with_moves = self.shared.db.get_game(game_id.0).await?;
+
+    let red_player_id = PlayerId(game_with_moves.game.red_player_id);
+    let black_player_id = PlayerId(game_with_moves.game.black_player_id);
+
+    let [player_1, player_2] = self
+      .shared
+      .db
+      .get_players(&[game_with_moves.game.red_player_id, game_with_moves.game.black_player_id])
+      .await?
+      .try_into()
+      .map_err(|_| anyhow::anyhow!("can't find players {} and {}", red_player_id, black_player_id))?;
+
+    let [red_player, black_player] = if player_1.id == red_player_id.0 {
+      [player_1, player_2]
     } else {
-      let game_with_moves = self.shared.db.get_game(game_id.0).await?;
+      [player_2, player_1]
+    };
 
-      let red_player_id = PlayerId(game_with_moves.game.red_player_id);
-      let black_player_id = PlayerId(game_with_moves.game.black_player_id);
-
-      let [player_1, player_2] = self
-        .shared
-        .db
-        .get_players(&[game_with_moves.game.red_player_id, game_with_moves.game.black_player_id])
-        .await?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("can't find players {} and {}", red_player_id, black_player_id))?;
-
-      let [red_player, black_player] = if player_1.id == red_player_id.0 {
-        [player_1, player_2]
-      } else {
-        [player_2, player_1]
-      };
-
-      let moves: Vec<message::Move> = game_with_moves
-        .moves
-        .iter()
-        .map(|m| message::Move {
-          coordinate: message::Coordinate {
-            x: m.x as u32,
-            y: m.y as u32,
-          },
-          player: match m.player {
-            db::Color::Red => Player::Red,
-            db::Color::Black => Player::Black,
-          },
-        })
-        .collect();
-
-      let result = game_with_moves.game.result.map(message::GameResult::from);
-
-      let now = SystemTime::now();
-      let now_epoch = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-
-      let time = GameTime::from(&game_with_moves.game);
-      let (red_time, black_time, last_move_timestamp) = replay_clocks(&game_with_moves.game, &game_with_moves.moves);
-      let turn = moves.last().map_or(Player::Red, |m| m.player.next());
-      let elapsed = game_with_moves
-        .game
-        .finish_time
-        .and_then(|finish_time| Duration::try_from(finish_time - last_move_timestamp).ok())
-        .unwrap_or_default();
-      let time_left = time.time_left(red_time, black_time, turn, elapsed);
-
-      message::Response::GameInit {
-        game_id,
-        game: message::Game {
-          red_player_id,
-          black_player_id,
-          red_player: red_player.into(),
-          black_player: black_player.into(),
-          config: (&game_with_moves.game).into(),
+    let moves: Vec<message::Move> = game_with_moves
+      .moves
+      .iter()
+      .map(|m| message::Move {
+        coordinate: message::Coordinate {
+          x: m.x as u32,
+          y: m.y as u32,
         },
-        moves,
-        init_time: now_epoch,
-        time_left,
-        draw_offer: None,
-        result,
-      }
+        player: match m.player {
+          db::Color::Red => Player::Red,
+          db::Color::Black => Player::Black,
+        },
+      })
+      .collect();
+
+    let result = game_with_moves.game.result.map(message::GameResult::from);
+
+    let now = SystemTime::now();
+    let now_epoch = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+
+    let time = GameTime::from(&game_with_moves.game);
+    let (red_time, black_time, last_move_timestamp) = replay_clocks(&game_with_moves.game, &game_with_moves.moves);
+    let turn = moves.last().map_or(Player::Red, |m| m.player.next());
+    let elapsed = game_with_moves
+      .game
+      .finish_time
+      .and_then(|finish_time| Duration::try_from(finish_time - last_move_timestamp).ok())
+      .unwrap_or_default();
+    let time_left = time.time_left(red_time, black_time, turn, elapsed);
+
+    let message = message::Response::GameInit {
+      game_id,
+      game: message::Game {
+        red_player_id,
+        black_player_id,
+        red_player: red_player.into(),
+        black_player: black_player.into(),
+        config: (&game_with_moves.game).into(),
+      },
+      moves,
+      init_time: now_epoch,
+      time_left,
+      draw_offer: None,
+      result,
     };
 
     state.send_to_connection(self.connection_id, message).await?;

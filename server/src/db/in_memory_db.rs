@@ -38,6 +38,9 @@ impl DbState {
 #[derive(Clone, Default)]
 pub struct InMemoryDb {
   state: Arc<RwLock<DbState>>,
+  /// While it's locked, reading players doesn't finish, like a slow query.
+  #[cfg(test)]
+  pub players_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Db for InMemoryDb {
@@ -162,6 +165,9 @@ impl Db for InMemoryDb {
   }
 
   async fn get_players(&self, player_ids: &[Uuid]) -> Result<Vec<Player>> {
+    #[cfg(test)]
+    let _gate = self.players_gate.lock().await;
+
     let state = self.state.read().await;
     let mut results = Vec::with_capacity(player_ids.len());
 

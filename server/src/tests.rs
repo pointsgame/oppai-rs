@@ -399,6 +399,40 @@ async fn put_point(shared: &Arc<SessionShared>, state: &Arc<State>, id: Uuid, pl
   (game_state.red_time.as_secs_f64(), game_state.black_time.as_secs_f64())
 }
 
+#[tokio::test]
+async fn moves_made_while_subscribing_are_not_lost() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let red = shared.db.create_bot("red".to_string(), vec![1]).await.unwrap().id;
+  let black = shared.db.create_bot("black".to_string(), vec![2]).await.unwrap().id;
+  let id = save_game(&shared, red, black, Duration::ZERO, Duration::from_secs(60), &[]).await;
+  restore_games(&state, &shared, &mut make_rng::<StdRng>()).await.unwrap();
+  let (mut session, mut rx) = connected_session(&shared, &state);
+
+  let gate = shared.db.players_gate.clone().lock_owned().await;
+  let mut subscription = Box::pin(session.subscribe(&state, GameId(id)));
+  assert!((&mut subscription).now_or_never().is_none());
+  put_point(&shared, &state, id, red, 0).await;
+  drop(gate);
+  subscription.await.unwrap();
+
+  // Clients ignore moves that come before the game itself.
+  let mut moves = None;
+  while let Some(Some(response)) = rx.next().now_or_never() {
+    match response {
+      message::Response::GameInit { moves: sent, .. } => moves = Some(sent),
+      message::Response::PutPoint { _move, .. } => {
+        if let Some(moves) = moves.as_mut() {
+          moves.push(_move);
+        }
+      }
+      _ => {}
+    }
+  }
+  let last = moves.unwrap().pop().unwrap();
+  assert_eq!((last.coordinate.x, last.coordinate.y, last.player), (0, 0, Player::Red));
+}
+
 async fn replayed_clocks(shared: &SessionShared, id: Uuid) -> (f64, f64) {
   let game = shared.db.get_game(id).await.unwrap();
   let (red_time, black_time, _) = replay_clocks(&game.game, &game.moves);
