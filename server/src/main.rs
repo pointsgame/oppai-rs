@@ -279,6 +279,10 @@ const REGISTRATION_TTL: Duration = Duration::from_secs(60 * 60);
 /// How many games there are on a page of a profile.
 const PROFILE_PAGE_SIZE: u32 = 20;
 
+/// How many open games a bot can have for its opponents to choose from. People
+/// can have only one.
+const MAX_BOT_OPEN_GAMES: usize = 10;
+
 /// Generates a random bot token. Only its hash is stored, so it's shown once.
 fn generate_bot_token<R: Rng>(rng: &mut R) -> String {
   hex::encode(rng.random::<[u8; 32]>())
@@ -981,20 +985,6 @@ impl<R: Rng> Session<R> {
       anyhow::bail!("invalid position to start from given by player {}", player_id);
     }
 
-    if state
-      .open_games
-      .pin()
-      .values()
-      .any(|open_game| open_game.player_id == player_id)
-    {
-      anyhow::bail!("too many open games for player {}", player_id);
-    }
-
-    // Bots play a single game at a time.
-    if self.is_bot && state.is_playing(player_id) {
-      anyhow::bail!("bot {} attempted to create a game while playing", player_id);
-    }
-
     let opponent_id = if let Some(opponent) = opponent {
       let opponent = self
         .shared
@@ -1009,6 +999,22 @@ impl<R: Rng> Session<R> {
     } else {
       None
     };
+
+    let player = self.shared.db.get_player(player_id.0).await?;
+
+    let _lobby = state.lobby.lock().await;
+
+    // Bots play a single game at a time. A bot opening several games doesn't
+    // know yet that somebody has joined one of them, so it's not an error.
+    if self.is_bot && state.is_playing(player_id) {
+      log::warn!("Bot {} attempted to create a game while playing", player_id);
+      return Ok(());
+    }
+
+    let max_open_games = if self.is_bot { MAX_BOT_OPEN_GAMES } else { 1 };
+    if state.open_games_of(player_id).len() >= max_open_games {
+      anyhow::bail!("too many open games for player {}", player_id);
+    }
 
     let game_id = GameId(Builder::from_random_bytes(self.rng.random()).into_uuid());
     let open_game = OpenGame {
@@ -1028,8 +1034,6 @@ impl<R: Rng> Session<R> {
 
     state.open_games.pin().insert(game_id, open_game);
 
-    let player = self.shared.db.get_player(player_id.0).await?;
-
     state
       .send_to_all(message::Response::Create {
         game_id,
@@ -1048,6 +1052,8 @@ impl<R: Rng> Session<R> {
 
   async fn close(&mut self, state: &State, game_id: GameId) -> Result<()> {
     let player_id = self.player_id()?;
+
+    let _lobby = state.lobby.lock().await;
 
     if let Some(open_game) = state.open_games.pin().get(&game_id) {
       if player_id != open_game.player_id {
@@ -1071,15 +1077,10 @@ impl<R: Rng> Session<R> {
   async fn join(&mut self, state: &Arc<State>, game_id: GameId) -> Result<()> {
     let player_id = self.player_id()?;
 
+    let _lobby = state.lobby.lock().await;
+
     // Bots play a single game at a time.
-    if self.is_bot
-      && (state.is_playing(player_id)
-        || state
-          .open_games
-          .pin()
-          .values()
-          .any(|open_game| open_game.player_id == player_id))
-    {
+    if self.is_bot && (state.is_playing(player_id) || !state.open_games_of(player_id).is_empty()) {
       anyhow::bail!("bot {} attempted to join a game while playing", player_id);
     }
 
@@ -1125,6 +1126,13 @@ impl<R: Rng> Session<R> {
       // Nobody has seen the game start, so it can be offered again.
       state.open_games.pin().insert(game_id, open_game);
       return Err(error);
+    }
+
+    // The creator offered several games to choose from, but plays only one.
+    for game_id in state.open_games_of(open_game.player_id) {
+      if state.open_games.pin().remove(&game_id).is_some() {
+        state.send_to_all(message::Response::Close { game_id }).await;
+      }
     }
 
     Ok(())

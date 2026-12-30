@@ -158,6 +158,9 @@ pub struct State {
   pub players: HashMap<PlayerId, ImHashSet<ConnectionId>>,
   /// Open games are never mutated, they can be only created or removed.
   pub open_games: HashMap<GameId, OpenGame>,
+  /// Held while creating, closing and joining games, since what is allowed
+  /// depends on other games of the same player.
+  pub lobby: Arc<Mutex<()>>,
   /// Games have mutable state inside.
   pub games: HashMap<GameId, Game>,
   /// Immutable set just allows to avoid lock here.
@@ -168,6 +171,17 @@ impl State {
   /// Whether the player takes part in any ongoing game.
   pub fn is_playing(&self, player_id: PlayerId) -> bool {
     self.games.pin().values().any(|game| game.color(player_id).is_some())
+  }
+
+  /// The games of the player waiting for an opponent.
+  pub fn open_games_of(&self, player_id: PlayerId) -> Vec<GameId> {
+    self
+      .open_games
+      .pin()
+      .iter()
+      .filter(|(_, open_game)| open_game.player_id == player_id)
+      .map(|(&game_id, _)| game_id)
+      .collect()
   }
 
   pub fn insert_players_connection(&self, player_id: PlayerId, connection_id: ConnectionId) {

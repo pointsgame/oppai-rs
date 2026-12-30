@@ -1,8 +1,8 @@
+use anyhow::Context;
 use burn::tensor::Device;
 use clap::{Arg, Command, value_parser};
 use oppai_ais::cli::*;
 use oppai_ais::oppai::Config as AIConfig;
-use oppai_field::player::Player;
 use oppai_zero_burn::{
   device::{DEVICE_HELP, parse_device},
   model::ModelConfig,
@@ -10,26 +10,23 @@ use oppai_zero_burn::{
 use std::{path::PathBuf, time::Duration};
 
 use crate::{
-  message::{FieldSize, GameConfig, GameTime, Move, Opening, TimeControl},
-  position,
+  message::FieldSize,
+  offer::{self, COLORS, OPENINGS, Offer, Settings, TIME_CONTROLS},
 };
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Config {
   pub url: String,
   pub token: String,
-  pub game: GameConfig,
-  /// The moves to start from instead of a generated opening.
-  pub position: Option<Vec<Move>>,
-  pub opponent: Option<String>,
-  pub color: Player,
+  /// The games to choose from. Only one of them is played at a time.
+  pub offers: Vec<Offer>,
   pub time_divisor: u32,
   pub time_gap: Duration,
   pub max_move_time: Option<Duration>,
   /// How long to think on each opponent's turn at most, if at all.
   pub ponder_time: Option<Duration>,
   pub reconnect_attempts: u32,
-  /// Whether to create a new game after the previous one is over.
+  /// Whether to create new games after the previous one is over.
   pub continuous: bool,
   pub ai: AIConfig,
   pub patterns: Vec<String>,
@@ -104,7 +101,7 @@ pub fn cli_parse() -> Config {
            only after the increment has passed, and what is not used of it is lost",
         )
         .num_args(1)
-        .value_parser(["fischer", "delay"])
+        .value_parser(TIME_CONTROLS)
         .default_value("fischer"),
     )
     .arg(
@@ -112,7 +109,7 @@ pub fn cli_parse() -> Config {
         .long("opening")
         .help("Initial position")
         .num_args(1)
-        .value_parser(["cross", "triple-cross", "quadruple-cross"])
+        .value_parser(OPENINGS)
         .default_value("cross"),
     )
     .arg(
@@ -127,6 +124,24 @@ pub fn cli_parse() -> Config {
         .conflicts_with_all(["width", "height", "opening"]),
     )
     .arg(
+      Arg::new("games")
+        .long("games")
+        .help(
+          "JSON file with several games for opponents to choose from. Once one of them is joined, the others are \
+           closed until it's over",
+        )
+        .long_help(
+          "JSON file with several games for opponents to choose from. Once one of them is joined, the others are \
+           closed until it's over. It's an array of objects with the fields width, height, total-time, increment, \
+           time-control, opening, sgf, opponent and color, all optional. They have the same meaning as the options \
+           with these names, and these options set the values for the games that miss them. For example: \
+           [{\"width\": 20, \"height\": 20, \"total-time\": \"3m\"}, {\"opening\": \"triple-cross\"}]",
+        )
+        .num_args(1)
+        .value_parser(value_parser!(PathBuf))
+        .conflicts_with("sgf"),
+    )
+    .arg(
       Arg::new("opponent")
         .long("opponent")
         .help("Nickname of the only player allowed to join the game")
@@ -137,7 +152,7 @@ pub fn cli_parse() -> Config {
         .long("color")
         .help("Color the bot plays. Red moves first, unless the position is set with --sgf")
         .num_args(1)
-        .value_parser(["red", "black"])
+        .value_parser(COLORS)
         .default_value("red"),
     )
     .arg(
@@ -242,85 +257,31 @@ pub fn cli_parse() -> Config {
     .get_matches();
 
   let duration = |name: &str| -> Duration { (*matches.get_one::<humantime::Duration>(name).unwrap()).into() };
-  let mut opening = match matches.get_one::<String>("opening").unwrap().as_str() {
-    "cross" => Opening::Cross,
-    "triple-cross" => Opening::TripleCross,
-    "quadruple-cross" => Opening::QuadrupleCross,
-    _ => unreachable!(),
+  // Clap has already checked the values.
+  let string = |name: &str| matches.get_one::<String>(name).unwrap().as_str();
+  let settings = Settings {
+    size: FieldSize {
+      width: matches.get_one("width").copied().unwrap(),
+      height: matches.get_one("height").copied().unwrap(),
+    },
+    total: duration("total-time"),
+    increment: duration("increment"),
+    control: offer::parse_time_control(string("time-control")).unwrap(),
+    opening: offer::parse_opening(string("opening")).unwrap(),
+    sgf: matches.get_one("sgf").cloned(),
+    opponent: matches.get_one("opponent").cloned(),
+    color: offer::parse_color(string("color")).unwrap(),
   };
-  let control = match matches.get_one::<String>("time-control").unwrap().as_str() {
-    "fischer" => TimeControl::Fischer,
-    "delay" => TimeControl::Delay,
-    _ => unreachable!(),
-  };
-  let mut size = FieldSize {
-    width: matches.get_one::<u32>("width").copied().unwrap(),
-    height: matches.get_one::<u32>("height").copied().unwrap(),
-  };
-  let mut position = None;
-  if let Some(path) = matches.get_one::<PathBuf>("sgf") {
-    match position::load(path) {
-      Ok((sgf_size, moves)) => {
-        size = sgf_size;
-        opening = Opening::Custom;
-        position = Some(moves);
-      }
-      Err(error) => clap::Error::raw(
-        clap::error::ErrorKind::ValueValidation,
-        format!("Can't start from the position in {}: {:#}\n", path.display(), error),
-      )
-      .exit(),
-    }
+  let offers = match matches.get_one::<PathBuf>("games") {
+    Some(path) => offer::load(path, &settings).with_context(|| format!("can't read the games from {}", path.display())),
+    None => settings.offer().map(|offer| vec![offer]),
   }
-  let total = duration("total-time");
-  let increment = duration("increment");
-
-  // The server limits, checked here so that a bad config doesn't look like a
-  // connection failure.
-  if opening
-    .initial_position()
-    .is_some_and(|position| !position.fits(size.width, size.height))
-  {
-    clap::Error::raw(
-      clap::error::ErrorKind::ValueValidation,
-      "The opening doesn't fit the field\n",
-    )
-    .exit();
-  }
-  if total < Duration::from_secs(10) || total > Duration::from_secs(5 * 24 * 60 * 60) {
-    clap::Error::raw(
-      clap::error::ErrorKind::ValueValidation,
-      "The total time must be from 10s to 5days\n",
-    )
-    .exit();
-  }
-  if increment > Duration::from_secs(24 * 60 * 60) {
-    clap::Error::raw(
-      clap::error::ErrorKind::ValueValidation,
-      "The increment must be at most 1day\n",
-    )
-    .exit();
-  }
+  .unwrap_or_else(|error| clap::Error::raw(clap::error::ErrorKind::ValueValidation, format!("{:#}\n", error)).exit());
 
   Config {
     url: matches.get_one::<String>("url").cloned().unwrap(),
     token: matches.get_one::<String>("token").cloned().unwrap(),
-    game: GameConfig {
-      size,
-      time: GameTime {
-        total: total.as_secs(),
-        increment: increment.as_secs(),
-        control,
-      },
-      opening,
-    },
-    position,
-    opponent: matches.get_one::<String>("opponent").cloned(),
-    color: match matches.get_one::<String>("color").unwrap().as_str() {
-      "red" => Player::Red,
-      "black" => Player::Black,
-      _ => unreachable!(),
-    },
+    offers,
     time_divisor: matches.get_one("time-divisor").copied().unwrap(),
     time_gap: duration("time-gap"),
     max_move_time: matches

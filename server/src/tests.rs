@@ -795,6 +795,122 @@ async fn game_starts_from_a_custom_position() {
   }
 }
 
+fn cross_config(size: u32) -> message::GameConfig {
+  message::GameConfig {
+    size: message::FieldSize {
+      width: size,
+      height: size,
+    },
+    opening: message::Opening::Cross,
+    ..custom_config()
+  }
+}
+
+/// A bot named "creator" and `joiners` people.
+async fn bot_and_joiners(shared: &Arc<SessionShared>, joiners: u8) -> (Session<StdRng>, Vec<Session<StdRng>>) {
+  let session = |id| {
+    let mut session = Session::new(shared.clone(), make_rng::<StdRng>());
+    session.player_id = Some(PlayerId(id));
+    session
+  };
+  let mut bot = session(shared.db.create_bot("creator".to_string(), vec![0]).await.unwrap().id);
+  bot.is_bot = true;
+  let mut sessions = Vec::new();
+  for i in 1..=joiners {
+    sessions.push(session(
+      shared.db.create_bot(format!("joiner{i}"), vec![i]).await.unwrap().id,
+    ));
+  }
+  (bot, sessions)
+}
+
+#[tokio::test]
+async fn joining_a_game_of_a_bot_closes_its_other_games() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let (mut bot, mut joiners) = bot_and_joiners(&shared, 2).await;
+  let (_watcher, mut rx) = connected_session(&shared, &state);
+
+  // Somebody else's game must stay.
+  joiners[1]
+    .create(&state, cross_config(16), None, Player::Red, None)
+    .await
+    .unwrap();
+  let other = *state.open_games.pin().keys().next().unwrap();
+  for size in [20, 24, 30] {
+    bot
+      .create(&state, cross_config(size), None, Player::Red, None)
+      .await
+      .unwrap();
+  }
+  while rx.next().now_or_never().is_some() {}
+
+  let mut games = state.open_games_of(bot.player_id.unwrap());
+  assert_eq!(games.len(), 3);
+  let joined = games.pop().unwrap();
+  joiners[0].join(&state, joined).await.unwrap();
+
+  assert_eq!(state.open_games.pin().keys().copied().collect::<Vec<_>>(), [other]);
+  assert_eq!(state.games.pin().keys().copied().collect::<Vec<_>>(), [joined]);
+  // The bot must know that it plays before its games are closed.
+  assert!(matches!(next(&mut rx), message::Response::Start { game_id, .. } if game_id == joined));
+  for _ in 0..2 {
+    let message::Response::Close { game_id } = next(&mut rx) else {
+      panic!("the other games must be closed");
+    };
+    games.retain(|&id| id != game_id);
+  }
+  assert!(games.is_empty());
+
+  // A request sent before the bot got to know about the game.
+  bot
+    .create(&state, cross_config(20), None, Player::Red, None)
+    .await
+    .unwrap();
+  assert_eq!(state.open_games.pin().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn bot_plays_one_game_when_several_are_joined_at_once() {
+  const GAMES: u8 = 8;
+
+  for _ in 0..50 {
+    let shared = shared();
+    let state = Arc::new(State::default());
+    let (mut bot, joiners) = bot_and_joiners(&shared, GAMES).await;
+    for _ in 0..GAMES {
+      bot
+        .create(&state, cross_config(16), None, Player::Red, None)
+        .await
+        .unwrap();
+    }
+    let games = state.open_games_of(bot.player_id.unwrap());
+    let joins = joiners.into_iter().zip(games).map(|(mut joiner, game_id)| {
+      let state = state.clone();
+      tokio::spawn(async move { joiner.join(&state, game_id).await })
+    });
+    for join in futures::future::join_all(joins).await {
+      join.unwrap().unwrap();
+    }
+    assert_eq!(state.games.pin().len(), 1);
+    assert!(state.open_games.pin().is_empty());
+  }
+}
+
+#[tokio::test]
+async fn number_of_open_games_is_limited() {
+  let shared = shared();
+  let state = Arc::new(State::default());
+  let (bot, mut joiners) = bot_and_joiners(&shared, 1).await;
+  for (mut session, limit) in [(bot, MAX_BOT_OPEN_GAMES), (joiners.pop().unwrap(), 1)] {
+    for i in 0..=limit {
+      let result = session.create(&state, cross_config(16), None, Player::Red, None).await;
+      assert_eq!(result.is_ok(), i < limit);
+    }
+    assert_eq!(state.open_games_of(session.player_id.unwrap()).len(), limit);
+  }
+}
+
 #[tokio::test]
 async fn invalid_custom_positions_are_rejected() {
   use Player::{Black, Red};

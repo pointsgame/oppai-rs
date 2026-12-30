@@ -3,12 +3,14 @@
 mod ai;
 mod config;
 mod message;
+mod offer;
 mod position;
 
 use crate::{
   ai::{AiHandle, Command},
   config::{Config, cli_parse},
-  message::{Coordinate, Game, OpenGame, PlayerInfo, Request, Response, TimeControl},
+  message::{Coordinate, Game, Request, Response, TimeControl},
+  offer::match_games,
 };
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
@@ -50,17 +52,6 @@ impl fmt::Display for Fatal {
 
 impl std::error::Error for Fatal {}
 
-/// What the bot knows about its game. Survives reconnections.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Phase {
-  /// No game yet.
-  Idle,
-  /// The game is in the lobby waiting for an opponent.
-  Open(Uuid),
-  /// The game has started.
-  Playing(Uuid),
-}
-
 /// State of the game being played. Lives within a single connection and is
 /// rebuilt from `GameInit` after reconnecting.
 struct Play {
@@ -100,10 +91,14 @@ struct Thinking {
 struct Bot {
   config: Config,
   ai: AiHandle,
-  phase: Phase,
-  /// Whether the game left from the previous run was already looked for. An
-  /// open one is replaced only then: otherwise two bots started with the same
-  /// token would keep closing each other's games.
+  /// The game being played. Survives reconnections.
+  playing: Option<Uuid>,
+  /// Games in the lobby waiting for an opponent, with indices of the offers
+  /// they were created for. Survives reconnections.
+  open: HashMap<Uuid, usize>,
+  /// Whether the games left from the previous run were already looked for. Open
+  /// ones that aren't offered anymore are closed only then: otherwise two bots
+  /// started with the same token would keep closing each other's games.
   started: bool,
   /// Becomes true on Ctrl-C.
   stop: watch::Receiver<bool>,
@@ -160,49 +155,56 @@ impl Bot {
     }
   }
 
-  fn create_request(&self) -> Request {
-    Request::Create {
-      config: self.config.game.clone(),
-      opponent: self.config.opponent.clone(),
-      color: self.config.color,
-      position: self.config.position.clone(),
+  /// Creates games for the offers that don't have an open one yet. Until the
+  /// server confirms that they are in `pending`, in the order of requests.
+  async fn create_missing(&self, sink: &mut WsSink, pending: &mut Vec<usize>) -> Result<()> {
+    for (i, offer) in self.config.offers.iter().enumerate() {
+      if pending.contains(&i) || self.open.values().any(|&open| open == i) {
+        continue;
+      }
+      let request = Request::Create {
+        config: offer.config.clone(),
+        opponent: offer.opponent.clone(),
+        color: offer.color,
+        position: offer.position.clone(),
+      };
+      send(sink, &request).await?;
+      pending.push(i);
     }
+    Ok(())
   }
 
-  /// Whether the open game is the one the bot would create itself. An offline
-  /// opponent can't be told from a different one, and neither can a custom
-  /// position, then the game is considered different: replacing it is harmless.
-  fn is_wanted(&self, open_game: &OpenGame, players: &HashMap<Uuid, PlayerInfo>) -> bool {
-    let same_opponent = match (open_game.opponent_id, self.config.opponent.as_ref()) {
-      (None, None) => true,
-      (Some(id), Some(nickname)) => players.get(&id).is_some_and(|player| player.nickname == *nickname),
-      _ => false,
-    };
-    same_opponent
-      && self.config.position.is_none()
-      && open_game.config == self.config.game
-      && open_game.color == self.config.color
+  async fn close_open(&self, sink: &mut WsSink) -> Result<()> {
+    for &game_id in self.open.keys() {
+      log::info!("Closing game {}", game_id);
+      send(sink, &Request::Close { game_id }).await?;
+    }
+    Ok(())
   }
 
   /// A started game can't be changed, so only tells that it's not the one that
   /// was asked for.
   fn warn_if_differs(&self, game: &Game, color: Player) {
-    if game.config != self.config.game || color != self.config.color {
+    if !self
+      .config
+      .offers
+      .iter()
+      .any(|offer| offer.is_similar(&game.config, color))
+    {
       log::warn!(
-        "The game was created with other settings: playing {:?} with {:?} instead of {:?} with {:?}",
+        "The game was created with other settings: playing {:?} with {:?}",
         color,
-        game.config,
-        self.config.color,
-        self.config.game
+        game.config
       );
     }
   }
 
   /// Serves a single connection until the bot is stopped or, unless it plays
   /// continuously, the game ends (`Ok`), or the connection breaks (`Err`). On
-  /// Ctrl-C an open game is closed first, while a started one is left to be
-  /// resumed by the next run. `progressed` is set once the server accepts the
-  /// game, so that only failures in a row count against the reconnect attempts.
+  /// Ctrl-C open games are closed first, while a started one is left to be
+  /// resumed by the next run. `progressed` is set once the server accepts all
+  /// the games, so that only failures in a row count against the reconnect
+  /// attempts.
   async fn session(&mut self, progressed: &mut bool) -> Result<ExitCode> {
     let mut request = self
       .config
@@ -227,16 +229,18 @@ impl Bot {
     // the time for it runs out earlier.
     let mut pondering: Option<StopOnDrop> = None;
     let mut ping = tokio::time::interval(PING_INTERVAL);
-    // The server answers invalid requests by closing the connection.
-    let mut creating = false;
-    // Ctrl-C was pressed, only the open game has to be closed before exiting.
+    // Offers which games are being created.
+    let mut pending: Vec<usize> = Vec::new();
+    // Ctrl-C was pressed, only open games have to be closed before exiting.
     let mut stopping = false;
-    let lost = |creating: bool, error: anyhow::Error| {
-      if creating {
-        error.context("the server rejected the game, check the --opponent nickname")
-      } else {
-        error
-      }
+    // The server answers invalid requests by closing the connection.
+    let offers = self.config.offers.clone();
+    let lost = |pending: &[usize], error: anyhow::Error| match pending.first() {
+      Some(&offer) => error.context(format!(
+        "the server rejected the game ({}), check the opponent's nickname",
+        offers[offer]
+      )),
+      None => error,
     };
 
     loop {
@@ -253,20 +257,15 @@ impl Bot {
         }
         _ = stop_requested(&mut self.stop), if !stopping => {
           stopping = true;
-          match self.phase {
-            // `Init` will tell if there is an open game.
-            _ if player_id.is_none() => {}
-            // The game is being created, it's closed once the server confirms it.
-            Phase::Idle => {}
-            Phase::Open(game_id) => {
-              log::info!("Closing game {}", game_id);
-              send(&mut sink, &Request::Close { game_id }).await?;
-            }
-            Phase::Playing(game_id) => {
-              log::info!("Leaving game {} unfinished", game_id);
-              let _ = sink.close().await;
-              return Ok(stopped());
-            }
+          if let Some(game_id) = self.playing {
+            log::info!("Leaving game {} unfinished", game_id);
+            let _ = sink.close().await;
+            return Ok(stopped());
+          }
+          // `Init` will tell which games are open. The ones being created are
+          // closed once the server confirms them.
+          if player_id.is_some() {
+            self.close_open(&mut sink).await?;
           }
           continue;
         }
@@ -290,11 +289,11 @@ impl Bot {
         message = stream.next() => match message {
           Some(Ok(Message::Text(text))) => serde_json::from_str::<Response>(text.as_str())?,
           Some(Ok(Message::Close(frame))) => {
-            return Err(lost(creating, anyhow::anyhow!("closed by the server: {:?}", frame)));
+            return Err(lost(&pending, anyhow::anyhow!("closed by the server: {:?}", frame)));
           }
           Some(Ok(_)) => continue,
-          Some(Err(error)) => return Err(lost(creating, error.into())),
-          None => return Err(lost(creating, anyhow::anyhow!("closed by the server"))),
+          Some(Err(error)) => return Err(lost(&pending, error.into())),
+          None => return Err(lost(&pending, anyhow::anyhow!("closed by the server"))),
         },
       };
 
@@ -311,67 +310,79 @@ impl Bot {
           };
           player_id = Some(id);
           let first = !std::mem::replace(&mut self.started, true);
-          // After a restart resume the game left from the previous run.
-          if self.phase == Phase::Idle {
-            if let Some((&game_id, game)) = games
-              .iter()
-              .find(|(_, game)| game.red_player_id == id || game.black_player_id == id)
-            {
-              log::info!("Resuming game {}", game_id);
-              self.warn_if_differs(game, color(game, player_id)?);
-              self.phase = Phase::Playing(game_id);
-            } else if let Some((&game_id, _)) = open_games.iter().find(|(_, open_game)| open_game.player_id == id) {
-              log::info!("Resuming waiting for an opponent in game {}", game_id);
-              self.phase = Phase::Open(game_id);
+          // The opponent might have joined while the bot was away, also since
+          // the previous run.
+          if self.playing.is_none()
+            && let Some((&game_id, game)) = games.iter().find(|(_, game)| color(game, id).is_some())
+          {
+            log::info!("Resuming game {}", game_id);
+            self.warn_if_differs(game, own_color(game, player_id)?);
+            self.playing = Some(game_id);
+          }
+          if let Some(game_id) = self.playing {
+            // The server closes them when the game starts.
+            self.open.clear();
+            if stopping {
+              log::info!("Leaving game {} unfinished", game_id);
+              let _ = sink.close().await;
+              return Ok(stopped());
+            }
+            // Works for finished games too: the result comes with the moves.
+            send(&mut sink, &Request::Subscribe { game_id }).await?;
+            continue;
+          }
+
+          let own_games = open_games
+            .iter()
+            .filter(|(_, open_game)| open_game.player_id == id)
+            .map(|(&game_id, open_game)| (game_id, open_game))
+            .collect();
+          let (open, rest) = match_games(&self.config.offers, &self.open, &own_games, &players, first);
+          self.open = open;
+          if first {
+            // If somebody joins before that, the game is played as it is.
+            for game_id in rest {
+              log::info!("Closing game {} since it has other settings", game_id);
+              send(&mut sink, &Request::Close { game_id }).await?;
             }
           }
           if stopping {
-            if let Phase::Open(game_id) = self.phase
-              && open_games.contains_key(&game_id)
-            {
-              log::info!("Closing game {}", game_id);
-              send(&mut sink, &Request::Close { game_id }).await?;
-              continue;
+            if self.open.is_empty() {
+              let _ = sink.close().await;
+              return Ok(stopped());
             }
-            let _ = sink.close().await;
-            return Ok(stopped());
+            self.close_open(&mut sink).await?;
+            continue;
           }
-          match self.phase {
-            Phase::Idle => {
-              send(&mut sink, &self.create_request()).await?;
-              creating = true;
-            }
-            Phase::Open(game_id) if games.contains_key(&game_id) => {
-              self.phase = Phase::Playing(game_id);
-              send(&mut sink, &Request::Subscribe { game_id }).await?;
-            }
-            Phase::Open(game_id) if let Some(open_game) = open_games.get(&game_id) => {
-              if first && !self.is_wanted(open_game, &players) {
-                // A new game is created once the server confirms closing. If
-                // somebody joins before that, the game is played as it is.
-                log::info!("Closing game {} since it has other settings", game_id);
-                send(&mut sink, &Request::Close { game_id }).await?;
-              } else {
-                log::info!("Still waiting for an opponent in game {}", game_id);
-                *progressed = true;
-              }
-            }
-            Phase::Open(game_id) => {
-              log::info!("Game {} was closed while disconnected, creating a new one", game_id);
-              self.phase = Phase::Idle;
-              send(&mut sink, &self.create_request()).await?;
-              creating = true;
-            }
-            // Works for finished games too: the result comes with the moves.
-            Phase::Playing(game_id) => send(&mut sink, &Request::Subscribe { game_id }).await?,
+          for (game_id, &offer) in &self.open {
+            log::info!(
+              "Still waiting for an opponent in game {} ({})",
+              game_id,
+              self.config.offers[offer]
+            );
+          }
+          self.create_missing(&mut sink, &mut pending).await?;
+          if pending.is_empty() {
+            *progressed = true;
           }
         }
         Response::Create { game_id, open_game } => {
-          if self.phase == Phase::Idle && Some(open_game.player_id) == player_id {
-            log::info!("Created game {}, waiting for an opponent", game_id);
-            creating = false;
-            *progressed = true;
-            self.phase = Phase::Open(game_id);
+          if self.playing.is_none()
+            && Some(open_game.player_id) == player_id
+            && let Some(i) = pending
+              .iter()
+              .position(|&offer| self.config.offers[offer].is_similar(&open_game.config, open_game.color))
+          {
+            let offer = pending.remove(i);
+            log::info!(
+              "Created game {} ({}), waiting for an opponent",
+              game_id,
+              self.config.offers[offer]
+            );
+            self.open.insert(game_id, offer);
+            if pending.is_empty() {
+              *progressed = true;
+            }
             if stopping {
               log::info!("Closing game {}", game_id);
               send(&mut sink, &Request::Close { game_id }).await?;
@@ -379,28 +390,32 @@ impl Bot {
           }
         }
         Response::Close { game_id } => {
-          if self.phase == Phase::Open(game_id) {
-            if stopping {
-              log::info!("Game {} was closed", game_id);
+          if self.open.remove(&game_id).is_some() {
+            log::info!("Game {} was closed", game_id);
+            if !stopping {
+              self.create_missing(&mut sink, &mut pending).await?;
+            } else if self.open.is_empty() && pending.is_empty() {
               let _ = sink.close().await;
               return Ok(stopped());
             }
-            log::info!("Game {} was closed, creating a new one", game_id);
-            self.phase = Phase::Idle;
-            send(&mut sink, &self.create_request()).await?;
-            creating = true;
           }
         }
         Response::Start { game_id, game } => {
-          if self.phase == Phase::Open(game_id) {
+          if self.playing.is_none()
+            && let Some(color) = player_id.and_then(|id| color(&game, id))
+          {
             log::info!(
               "Game {} started: {} (red) vs {} (black)",
               game_id,
               game.red_player.nickname,
               game.black_player.nickname
             );
-            self.phase = Phase::Playing(game_id);
-            self.warn_if_differs(&game, color(&game, player_id)?);
+            self.warn_if_differs(&game, color);
+            self.playing = Some(game_id);
+            // The server closes the other games and ignores requests to create
+            // more.
+            self.open.clear();
+            pending.clear();
             // The opponent joined before the server got the request to close.
             if stopping {
               log::info!("Leaving game {} unfinished", game_id);
@@ -417,14 +432,14 @@ impl Bot {
           time_left,
           result,
         } => {
-          if self.phase != Phase::Playing(game_id) {
+          if self.playing != Some(game_id) {
             continue;
           }
           *progressed = true;
           if let Some(result) = result {
             finished = Some((game_id, result));
           } else {
-            let color = color(&game, player_id)?;
+            let color = own_color(&game, player_id)?;
             let next = moves.last().map_or(Player::Red, |m| m.player.next());
             self.ai.send(Command::Reset {
               width: game.config.size.width,
@@ -476,7 +491,7 @@ impl Bot {
           play.time_received = Instant::now();
         }
         Response::GameResult { game_id, result } => {
-          if self.phase == Phase::Playing(game_id) {
+          if self.playing == Some(game_id) {
             finished = Some((game_id, result));
           }
         }
@@ -493,12 +508,11 @@ impl Bot {
         thinking = None;
         pondering = None;
         self.ai.send(Command::Clear)?;
-        self.phase = Phase::Idle;
+        self.playing = None;
         // The server limits the number of subscriptions of a connection and
         // keeps the ones for finished games.
         send(&mut sink, &Request::Unsubscribe { game_id }).await?;
-        send(&mut sink, &self.create_request()).await?;
-        creating = true;
+        self.create_missing(&mut sink, &mut pending).await?;
         continue;
       }
 
@@ -554,14 +568,21 @@ impl Bot {
   }
 }
 
-fn color(game: &Game, player_id: Option<Uuid>) -> Result<Player> {
-  if Some(game.red_player_id) == player_id {
-    Ok(Player::Red)
-  } else if Some(game.black_player_id) == player_id {
-    Ok(Player::Black)
+/// The color of the player, if it's their game.
+fn color(game: &Game, player_id: Uuid) -> Option<Player> {
+  if game.red_player_id == player_id {
+    Some(Player::Red)
+  } else if game.black_player_id == player_id {
+    Some(Player::Black)
   } else {
-    Err(Fatal("the bot doesn't play in its game".to_string()).into())
+    None
   }
+}
+
+fn own_color(game: &Game, player_id: Option<Uuid>) -> Result<Player> {
+  player_id
+    .and_then(|player_id| color(game, player_id))
+    .ok_or_else(|| Fatal("the bot doesn't play in its game".to_string()).into())
 }
 
 fn load_patterns(config: &Config) -> Result<Patterns> {
@@ -611,7 +632,8 @@ async fn main() -> Result<ExitCode> {
   Bot {
     config,
     ai,
-    phase: Phase::Idle,
+    playing: None,
+    open: HashMap::new(),
     started: false,
     stop,
   }

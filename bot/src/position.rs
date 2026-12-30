@@ -10,7 +10,7 @@ use std::{fs, path::Path};
 use crate::message::{Coordinate, FieldSize, Move};
 
 /// The field sides the server allows.
-const SIDES: std::ops::RangeInclusive<u32> = 10..=50;
+pub const SIDES: std::ops::RangeInclusive<u32> = 10..=50;
 
 /// Reads the last position of the main variation of an SGF file as the moves
 /// leading to it. Fails if the server wouldn't start a game from it.
