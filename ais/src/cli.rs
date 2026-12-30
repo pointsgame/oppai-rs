@@ -1,8 +1,25 @@
 use crate::oppai::{Config, Solver};
-use clap::{Arg, ArgAction, ArgGroup, ArgMatches, value_parser};
+use clap::{
+  Arg, ArgAction, ArgGroup, ArgMatches,
+  builder::{PossibleValuesParser, TypedValueParser},
+  value_parser,
+};
 use oppai_minimax::minimax::{MinimaxConfig, MinimaxType};
 use oppai_uct::uct::{UcbType, UctConfig, UctKomiType};
 use oppai_wide_minimax::wide_minimax::WideMinimaxConfig;
+use std::str::FromStr;
+use strum::{ParseError, VariantNames};
+
+/// Parser for enum arguments that lists the variants in the help and errors.
+///
+/// With `Arg::ignore_case` the value reaches `FromStr` as it was typed, so the
+/// enum has to be parsed case-insensitively as well.
+pub fn enum_parser<T>() -> impl TypedValueParser<Value = T>
+where
+  T: FromStr<Err = ParseError> + VariantNames + Clone + Send + Sync + 'static,
+{
+  PossibleValuesParser::new(T::VARIANTS).try_map(|value| value.parse())
+}
 
 pub fn groups() -> [ArgGroup; 3] {
   [
@@ -37,7 +54,7 @@ pub fn args() -> [Arg; 19] {
       .long("solver")
       .help("Engine type for position estimation and the best move choosing")
       .num_args(1)
-      .value_parser(value_parser!(Solver))
+      .value_parser(enum_parser::<Solver>())
       .ignore_case(true)
       .default_value("Uct"),
     Arg::new("threads-count")
@@ -60,7 +77,7 @@ pub fn args() -> [Arg; 19] {
       .long("minimax-type")
       .help("Minimax type")
       .num_args(1)
-      .value_parser(value_parser!(MinimaxType))
+      .value_parser(enum_parser::<MinimaxType>())
       .ignore_case(true)
       .default_value("NegaScout"),
     Arg::new("rebuild-trajectories")
@@ -103,7 +120,7 @@ pub fn args() -> [Arg; 19] {
       .long("ucb-type")
       .help("Formula of the UCT value")
       .num_args(1)
-      .value_parser(value_parser!(UcbType))
+      .value_parser(enum_parser::<UcbType>())
       .ignore_case(true)
       .default_value("Ucb1Tuned"),
     Arg::new("uctk")
@@ -147,7 +164,7 @@ pub fn args() -> [Arg; 19] {
       .long("komi-type")
       .help("Type of komi evaluation for UTC during the game")
       .num_args(1)
-      .value_parser(value_parser!(UctKomiType))
+      .value_parser(enum_parser::<UctKomiType>())
       .ignore_case(true)
       .default_value("Dynamic"),
     Arg::new("komi-min-iterations")

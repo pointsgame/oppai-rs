@@ -1,4 +1,6 @@
 pub mod cli;
+#[cfg(test)]
+pub mod cli_test;
 pub mod heuristic;
 pub mod initial;
 pub mod minimax;

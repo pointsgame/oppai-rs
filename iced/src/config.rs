@@ -159,7 +159,7 @@ pub fn cli_parse() -> Config {
         .long("initial-position")
         .help("Initial position on the field")
         .num_args(1)
-        .value_parser(value_parser!(InitialPosition))
+        .value_parser(enum_parser::<InitialPosition>())
         .ignore_case(true)
         .default_value("Cross"),
     )

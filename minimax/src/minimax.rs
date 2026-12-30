@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use strum::{EnumString, VariantNames};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumString, VariantNames)]
+#[strum(ascii_case_insensitive)]
 pub enum MinimaxType {
   NegaScout,
   Mtdf,

@@ -24,6 +24,7 @@ const VISITS_LIMIT: u32 = u32::MAX - 64;
 const BATCH_SIZE: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumString, VariantNames)]
+#[strum(ascii_case_insensitive)]
 pub enum UcbType {
   Winrate,
   Ucb1,
@@ -31,6 +32,7 @@ pub enum UcbType {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumString, VariantNames)]
+#[strum(ascii_case_insensitive)]
 pub enum UctKomiType {
   None,
   Static,

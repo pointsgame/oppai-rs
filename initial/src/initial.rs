@@ -5,6 +5,7 @@ use rand::Rng;
 use strum::{EnumString, VariantNames};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumString, VariantNames)]
+#[strum(ascii_case_insensitive)]
 pub enum InitialPosition {
   Empty,
   TwoDots,
