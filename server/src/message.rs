@@ -183,6 +183,18 @@ pub enum GameResult {
   Draw { reason: DrawReason },
 }
 
+/// A finished game.
+#[serde_as]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayedGame {
+  pub game_id: GameId,
+  pub game: Game,
+  #[serde_as(as = "DurationMilliSeconds")]
+  pub start_time: Duration,
+  pub result: GameResult,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "command")]
 #[serde(rename_all_fields = "camelCase")]
@@ -256,6 +268,13 @@ pub enum Request {
   /// Check if a nickname is available.
   CheckNickname {
     nickname: String,
+  },
+  /// Get a player with a page of their finished games.
+  GetProfile {
+    player_id: PlayerId,
+    /// Starts from 0, which has the latest games.
+    #[serde(default)]
+    page: u32,
   },
 }
 
@@ -362,5 +381,17 @@ pub enum Response {
     red_player: Player,
     black_player_id: PlayerId,
     black_player: Player,
+  },
+  /// Response to `Request::GetProfile`.
+  Profile {
+    player_id: PlayerId,
+    page: u32,
+    /// `None` if there is no such player.
+    player: Option<Player>,
+    /// How many finished games the player has on all pages.
+    games_count: u32,
+    pages_count: u32,
+    /// Starting with the latest one. Empty if there is no such page.
+    games: Vec<PlayedGame>,
   },
 }

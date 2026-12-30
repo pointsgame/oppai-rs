@@ -43,7 +43,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::Request;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use uuid::Builder;
+use uuid::{Builder, Uuid};
 
 mod config;
 mod db;
@@ -188,6 +188,19 @@ impl From<message::GameTime> for GameTime {
   }
 }
 
+impl From<&db::Game> for message::GameConfig {
+  fn from(game: &db::Game) -> Self {
+    message::GameConfig {
+      size: message::FieldSize {
+        width: game.width as u32,
+        height: game.height as u32,
+      },
+      time: GameTime::from(game).into(),
+      opening: game.opening.into(),
+    }
+  }
+}
+
 /// Replays the clocks from the move timestamps. Returns the clocks as of the
 /// last move and the time of that move.
 fn replay_clocks(game: &db::Game, moves: &[db::Move]) -> (Duration, Duration, PrimitiveDateTime) {
@@ -262,6 +275,9 @@ const PROVIDER_METADATA_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// How long a new player may choose a nickname before having to sign in again.
 const REGISTRATION_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// How many games there are on a page of a profile.
+const PROFILE_PAGE_SIZE: u32 = 20;
 
 /// Generates a random bot token. Only its hash is stored, so it's shown once.
 fn generate_bot_token<R: Rng>(rng: &mut R) -> String {
@@ -1394,14 +1410,7 @@ impl<R: Rng> Session<R> {
           black_player_id,
           red_player: red_player.into(),
           black_player: black_player.into(),
-          config: message::GameConfig {
-            size: message::FieldSize {
-              width: game_with_moves.game.width as u32,
-              height: game_with_moves.game.height as u32,
-            },
-            time: time.into(),
-            opening: game_with_moves.game.opening.into(),
-          },
+          config: (&game_with_moves.game).into(),
         },
         moves,
         init_time: now_epoch,
@@ -1809,6 +1818,64 @@ impl<R: Rng> Session<R> {
     self.send_nickname_available(state, nickname, available).await
   }
 
+  async fn get_profile(&self, state: &State, player_id: PlayerId, page: u32) -> Result<()> {
+    let offset = u64::from(page) * u64::from(PROFILE_PAGE_SIZE);
+    let db::PlayerGames { games, total } = self
+      .shared
+      .db
+      .get_player_games(player_id.0, offset, PROFILE_PAGE_SIZE)
+      .await?;
+
+    let player_ids = games
+      .iter()
+      .flat_map(|game| [game.red_player_id, game.black_player_id])
+      .chain([player_id.0])
+      .unique()
+      .collect::<Vec<_>>();
+    let players = self
+      .shared
+      .db
+      .get_players(&player_ids)
+      .await?
+      .into_iter()
+      .map(|player| (player.id, player.into()))
+      .collect::<HashMap<Uuid, message::Player>>();
+
+    let games = games
+      .iter()
+      .filter_map(|game| {
+        Some(message::PlayedGame {
+          game_id: GameId(game.id),
+          game: message::Game {
+            red_player_id: PlayerId(game.red_player_id),
+            black_player_id: PlayerId(game.black_player_id),
+            red_player: players.get(&game.red_player_id)?.clone(),
+            black_player: players.get(&game.black_player_id)?.clone(),
+            config: game.into(),
+          },
+          start_time: SystemTime::from(game.start_time.assume_utc())
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default(),
+          result: game.result?.into(),
+        })
+      })
+      .collect();
+
+    state
+      .send_to_connection(
+        self.connection_id,
+        message::Response::Profile {
+          player_id,
+          page,
+          player: players.get(&player_id.0).cloned(),
+          games_count: total,
+          pages_count: total.div_ceil(PROFILE_PAGE_SIZE),
+          games,
+        },
+      )
+      .await
+  }
+
   async fn accept_connection(mut self, state: Arc<State>, stream: TcpStream) -> Result<()> {
     let shutdown = self.shared.shutdown.clone();
     let mut bot_token = None;
@@ -1935,6 +2002,7 @@ impl<R: Rng> Session<R> {
             self.choose_nickname(state, nickname, registration).await?
           }
           message::Request::CheckNickname { nickname } => self.check_nickname(state, nickname).await?,
+          message::Request::GetProfile { player_id, page } => self.get_profile(state, player_id, page).await?,
         }
       }
     }

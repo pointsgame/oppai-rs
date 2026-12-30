@@ -3,7 +3,6 @@ use crate::db::Db;
 use oppai_initial::initial::InitialPosition;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use uuid::Uuid;
 
 fn shared() -> Arc<SessionShared> {
   shared_with_issuer("https://example.invalid".to_string())
@@ -1067,4 +1066,83 @@ async fn generated_nickname_is_replaced_once() {
     .unwrap();
   assert!(rx.next().now_or_never().is_none());
   assert_eq!(shared.db.get_player(player.id).await.unwrap().nickname, "chosen");
+}
+
+async fn profile(
+  shared: &Arc<SessionShared>,
+  player_id: Uuid,
+  page: u32,
+) -> (Option<message::Player>, u32, u32, Vec<message::PlayedGame>) {
+  let state = State::default();
+  let (session, mut rx) = connected_session(shared, &state);
+  session.get_profile(&state, PlayerId(player_id), page).await.unwrap();
+  let message::Response::Profile {
+    player_id: sent_id,
+    page: sent_page,
+    player,
+    games_count,
+    pages_count,
+    games,
+  } = next(&mut rx)
+  else {
+    panic!("the profile must be sent");
+  };
+  assert_eq!((sent_id, sent_page), (PlayerId(player_id), page));
+  (player, games_count, pages_count, games)
+}
+
+#[tokio::test]
+async fn profile_has_pages_of_finished_games() {
+  let shared = shared();
+  let alice = shared.db.create_bot("alice".to_string(), vec![1]).await.unwrap().id;
+  let bob = shared.db.create_bot("bob".to_string(), vec![2]).await.unwrap().id;
+  let carol = shared.db.create_bot("carol".to_string(), vec![3]).await.unwrap().id;
+  let minute = Duration::from_secs(60);
+
+  // From the latest one, with alternating colors.
+  let mut expected = Vec::new();
+  for i in 0..PROFILE_PAGE_SIZE + 1 {
+    let (red, black) = if i % 2 == 0 { (alice, bob) } else { (bob, alice) };
+    let id = GameId(save_game(&shared, red, black, minute * (i + 1), minute, &[]).await);
+    shared
+      .save_result(id, SystemTime::now(), &RED_WINS, None)
+      .await
+      .unwrap();
+    expected.push(id);
+  }
+  // Neither ongoing games nor games of others are there.
+  save_game(&shared, alice, bob, Duration::ZERO, minute, &[]).await;
+  let other = GameId(save_game(&shared, bob, carol, Duration::ZERO, minute, &[]).await);
+  shared
+    .save_result(other, SystemTime::now(), &RED_WINS, None)
+    .await
+    .unwrap();
+
+  let mut sent = Vec::new();
+  for page in 0..2 {
+    let (player, games_count, pages_count, games) = profile(&shared, alice, page).await;
+    assert_eq!(player, Some(shared.db.get_player(alice).await.unwrap().into()));
+    assert_eq!((games_count, pages_count), (PROFILE_PAGE_SIZE + 1, 2));
+    sent.extend(games);
+  }
+  assert_eq!(sent.iter().map(|game| game.game_id).collect::<Vec<_>>(), expected);
+  assert_eq!(sent[0].result, RED_WINS);
+  assert_eq!(sent[0].game.red_player.nickname, "alice");
+  assert_eq!(sent[1].game.red_player.nickname, "bob");
+  let age = SystemTime::now()
+    .duration_since(SystemTime::UNIX_EPOCH + sent[1].start_time)
+    .unwrap();
+  assert_eq!(age.as_secs() / 60, 2);
+
+  // Pages after the last one are empty.
+  for page in [2, u32::MAX] {
+    let (player, games_count, _, games) = profile(&shared, alice, page).await;
+    assert!(player.is_some());
+    assert_eq!((games_count, games.len()), (PROFILE_PAGE_SIZE + 1, 0));
+  }
+}
+
+#[tokio::test]
+async fn unknown_player_has_no_profile() {
+  assert_eq!(profile(&shared(), Uuid::new_v4(), 0).await, (None, 0, 0, Vec::new()));
 }

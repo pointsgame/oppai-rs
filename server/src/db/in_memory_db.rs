@@ -1,6 +1,7 @@
 use super::*;
 
 use anyhow::{Result, anyhow};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 use time::PrimitiveDateTime;
@@ -281,6 +282,25 @@ impl Db for InMemoryDb {
         })
         .collect(),
     )
+  }
+
+  async fn get_player_games(&self, player_id: Uuid, offset: u64, limit: u32) -> Result<PlayerGames> {
+    let state = self.state.read().await;
+    let mut games = state
+      .games
+      .values()
+      .filter(|game| game.result.is_some() && [game.red_player_id, game.black_player_id].contains(&player_id))
+      .collect::<Vec<_>>();
+    games.sort_by_key(|game| (Reverse(game.start_time), game.id));
+    Ok(PlayerGames {
+      total: games.len() as u32,
+      games: games
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .cloned()
+        .collect(),
+    })
   }
 
   async fn finish_game<F>(

@@ -214,6 +214,14 @@ pub struct UnfinishedGame {
   pub draw_offer: Option<Color>,
 }
 
+/// A part of the finished games of a player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerGames {
+  pub games: Vec<Game>,
+  /// How many finished games the player has at all.
+  pub total: u32,
+}
+
 pub trait Db {
   /// Finds the player an OIDC identity belongs to and saves its new claims. An
   /// unknown identity is linked to the player with the same verified email.
@@ -242,6 +250,8 @@ pub trait Db {
   async fn get_player_by_nickname(&self, nickname: &str) -> Result<Option<Player>>;
   async fn get_game(&self, game_id: Uuid) -> Result<GameWithMoves>;
   async fn get_unfinished_games(&self) -> Result<Vec<UnfinishedGame>>;
+  /// Finished games of a player, starting with the latest one.
+  async fn get_player_games(&self, player_id: Uuid, offset: u64, limit: u32) -> Result<PlayerGames>;
   /// Ends a game atomically: saves its last move if there is one, sets the
   /// result and updates the ratings. `update` gets the current state of the
   /// red and black players and returns their new ratings. Returns the updated

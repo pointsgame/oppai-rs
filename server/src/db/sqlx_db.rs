@@ -406,6 +406,36 @@ WHERE nickname = $1
     Ok(unfinished)
   }
 
+  async fn get_player_games(&self, player_id: Uuid, offset: u64, limit: u32) -> Result<PlayerGames> {
+    let total: i64 = sqlx::query_scalar(
+      "SELECT count(*) FROM games WHERE (red_player_id = $1 OR black_player_id = $1) AND result IS NOT NULL",
+    )
+    .bind(player_id)
+    .fetch_one(&self.pool)
+    .await?;
+
+    // The id makes the order the same for all pages.
+    let games = sqlx::query_as::<_, Game>(
+      "
+SELECT id, red_player_id, black_player_id, start_time, width, height, total_time_ms, increment_ms, time_control, opening, opening_moves_count, result, finish_time
+FROM games
+WHERE (red_player_id = $1 OR black_player_id = $1) AND result IS NOT NULL
+ORDER BY start_time DESC, id
+OFFSET $2 LIMIT $3
+",
+    )
+    .bind(player_id)
+    .bind(offset as i64)
+    .bind(limit as i64)
+    .fetch_all(&self.pool)
+    .await?;
+
+    Ok(PlayerGames {
+      games,
+      total: total as u32,
+    })
+  }
+
   async fn finish_game<F>(
     &self,
     game_id: Uuid,
