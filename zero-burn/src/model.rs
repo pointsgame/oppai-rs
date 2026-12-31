@@ -12,7 +12,7 @@ use burn::{
     DType, DataError, Device, ExecutionError, FloatDType, Int, Tensor, TensorData, Transaction,
     activation::{log_softmax, mish, sigmoid, softmax, softplus, tanh},
     module::{conv2d, linear},
-    ops::ConvOptions,
+    ops::{ConvOptions, PadMode},
     s,
   },
 };
@@ -158,6 +158,44 @@ fn init_conv(conv: &mut Conv2d, scale: f64, gain: f64, device: &Device) {
   conv.weight = init_weight([out_c, in_c, kh, kw], in_c * kh * kw, scale, gain, device);
 }
 
+/// Whether to compute the convolutions with [`conv2d_gathered`]. The shaders of
+/// a browser cannot use the matrix units of the GPU, which leaves burn with
+/// nothing but a slow direct kernel for them, while its matrix product is fast
+/// there as well.
+#[cfg(all(target_family = "wasm", feature = "webgpu"))]
+fn gathers(device: &Device) -> bool {
+  // The CPU, which is the fallback without WebGPU, reports no identity.
+  device.identity().is_some()
+}
+
+#[cfg(not(all(target_family = "wasm", feature = "webgpu")))]
+fn gathers(_device: &Device) -> bool {
+  false
+}
+
+/// The convolution of [`conv2d_same`] as a matrix product: the cells under the
+/// kernel are gathered into one row for every cell of the board.
+fn conv2d_gathered(inputs: Tensor<4>, weight: Tensor<4>) -> Tensor<4> {
+  let [batch, in_channels, height, width] = inputs.dims();
+  let [out_channels, _, kernel_height, kernel_width] = weight.dims();
+  let (pad_y, pad_x) = (kernel_height / 2, kernel_width / 2);
+  let row = kernel_height * kernel_width * in_channels;
+  // Overlapping views, so the data is copied only once, by the reshape.
+  let windows: Tensor<5> = inputs
+    .pad((pad_x, pad_x, pad_y, pad_y), PadMode::Constant(0.0))
+    .permute([0, 2, 3, 1])
+    .unfold(1, kernel_height, 1);
+  let windows: Tensor<6> = windows.unfold(2, kernel_width, 1);
+  let rows = windows
+    .permute([0, 1, 2, 4, 5, 3])
+    .reshape([batch * height * width, row]);
+  let weight = weight.permute([2, 3, 1, 0]).reshape([row, out_channels]);
+  rows
+    .matmul(weight)
+    .reshape([batch, height, width, out_channels])
+    .permute([0, 3, 1, 2])
+}
+
 /// A stride 1 convolution padded to keep the spatial size, which is every
 /// convolution of the network. It computes in the float type of its weight and
 /// returns the float type of its input: a model normally has both in one type,
@@ -166,7 +204,11 @@ pub(crate) fn conv2d_same(inputs: Tensor<4>, weight: Tensor<4>) -> Tensor<4> {
   let [_, _, kernel_height, kernel_width] = weight.dims();
   let options = ConvOptions::new([1, 1], [kernel_height / 2, kernel_width / 2], [1, 1], 1);
   let dtype = inputs.dtype();
-  conv2d(inputs.cast(weight.dtype()), weight, None, options).cast(dtype)
+  let inputs = inputs.cast(weight.dtype());
+  if gathers(&inputs.device()) {
+    return conv2d_gathered(inputs, weight).cast(dtype);
+  }
+  conv2d(inputs, weight, None, options).cast(dtype)
 }
 
 /// Casts the weights of the [`Conv2d`] modules it maps - the ones nearly all
@@ -2041,8 +2083,8 @@ mod tests {
   #[cfg(feature = "flex")]
   use super::{
     ConvOrGpool, GLOBAL_FEATURES, OPTIMISTIC_POLICY, POLICY_OUTPUTS, SCORE_VARIANCE_FLOOR, TD_SCORE_SCALE,
-    VALUE_VARIANCE_FLOOR, gradient_norm, interpolate_policy, scale_gradients, score_bins, score_mean_and_variance,
-    squared_softplus_with_gradient_floor, stdevs_excess_weight,
+    VALUE_VARIANCE_FLOOR, conv2d_gathered, conv2d_same, gradient_norm, interpolate_policy, scale_gradients, score_bins,
+    score_mean_and_variance, squared_softplus_with_gradient_floor, stdevs_excess_weight,
   };
   #[cfg(feature = "flex")]
   use crate::optimizer::{OptimizerConfig, OptimizerKind};
@@ -2051,7 +2093,7 @@ mod tests {
   #[cfg(feature = "flex")]
   use burn::{
     optim::GradientsParams,
-    tensor::{Tensor, TensorData, activation::softmax, s},
+    tensor::{Distribution, Tensor, TensorData, activation::softmax, s},
   };
   use burn::{optim::SgdConfig, tensor::Device};
   use ndarray::{Array2, Array3, Array4, Axis, array};
@@ -2067,6 +2109,24 @@ mod tests {
   fn default_config_file_matches_default() {
     let config = ModelConfig::from_file(concat!(env!("CARGO_MANIFEST_DIR"), "/configs/b5c192nbt.json")).unwrap();
     assert_eq!(config, ModelConfig::default());
+  }
+
+  /// Gathering the cells under the kernel for a matrix product is just another
+  /// way to compute a convolution.
+  #[cfg(feature = "flex")]
+  #[test]
+  fn gathered_convolution_is_the_convolution() {
+    let device = Device::flex();
+    let normal = Distribution::Normal(0.0, 1.0);
+    for kernel in [1, 3, 5] {
+      let inputs = Tensor::<4>::random([2, 4, 6, 7], normal, &device);
+      let weight = Tensor::<4>::random([5, 4, kernel, kernel], normal, &device);
+      let expected = conv2d_same(inputs.clone(), weight.clone());
+      let gathered = conv2d_gathered(inputs, weight);
+      assert_eq!(gathered.dims(), expected.dims());
+      let difference: f32 = (gathered - expected).abs().max().into_scalar();
+      assert!(difference < 1e-4, "kernel {kernel}: {difference}");
+    }
   }
 
   /// Every config file reads, and a config reads back as what was written.

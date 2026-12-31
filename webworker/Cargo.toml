@@ -11,7 +11,11 @@ futures.workspace = true
 rand.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
-burn = { workspace = true, features = [ "webgpu", "flex", "autotune", "fusion", "persistence" ] }
+# No autotune: in a browser it can pick a kernel that failed to compile, as the
+# error comes too late for it to notice, and the network returns garbage. See
+# https://github.com/tracel-ai/cubecl/issues/1868 and
+# https://github.com/tracel-ai/cubecl/issues/1641
+burn = { workspace = true, features = [ "webgpu", "flex", "fusion", "persistence" ] }
 log.workspace = true
 web-sys = { version = "0.3", features = [
   "Gpu",

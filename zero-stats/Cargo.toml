@@ -9,7 +9,7 @@ edition = "2024"
 [dependencies]
 ndarray.workspace = true
 futures.workspace = true
-burn = { workspace = true, features = ["fusion"] }
+burn = { workspace = true, features = ["autotune", "fusion"] }
 burn-pack.workspace = true
 rand.workspace = true
 log.workspace = true
