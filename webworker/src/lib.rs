@@ -14,7 +14,7 @@ use oppai_ais::{
   oppai::{Config as AIConfig, InConfidence, Oppai, Solver},
   time_limited_ai::TimeLimitedAI,
 };
-use oppai_field::field::Field;
+use oppai_field::{field::Field, player::Player};
 use oppai_patterns::patterns::Patterns;
 use oppai_protocol::{Constraint, Coords, Move, Request, Response};
 use oppai_zero_burn::model::{Model as BurnModel, ModelConfig, Predictor};
@@ -29,10 +29,28 @@ fn load_predictor(device: Device, config: &ModelConfig, model_bytes: &[u8]) -> R
   Ok(Predictor { model, device })
 }
 
+/// Komi multiplied by 2 that the AI gets on top of the requested one, whichever
+/// side it plays. Half a point against it makes a draw a loss for it, so it
+/// plays for a win.
+const AI_KOMI_X_2: i32 = -1;
+
 struct State {
   field: Field,
   rng: SmallRng,
   oppai: Oppai<f32, Predictor>,
+  /// The requested komi multiplied by 2 from Red's perspective.
+  komi_x_2: i32,
+}
+
+impl State {
+  /// Applies [`AI_KOMI_X_2`] to `player`, the side the AI is to move for.
+  fn set_ai_player(&mut self, player: Player) {
+    let ai_komi_x_2 = match player {
+      Player::Red => AI_KOMI_X_2,
+      Player::Black => -AI_KOMI_X_2,
+    };
+    self.oppai.set_komi_x_2(self.komi_x_2 + ai_komi_x_2);
+  }
 }
 
 async fn download_bytes(url: &str) -> Result<Vec<u8>> {
@@ -61,14 +79,14 @@ async fn handle(
       let predictor = load_predictor(device.clone(), config, model_bytes)?;
       let mut rng = make_rng::<SmallRng>();
       let config = AIConfig {
-        solver: Solver::Zero,
-        komi_x_2,
+        solver: Solver::ZeroPolicy,
         ..AIConfig::default()
       };
       *state_option = Some(State {
         field: Field::new_from_rng(width, height, &mut rng),
         rng,
         oppai: Oppai::new(width, height, config, patterns.clone(), predictor),
+        komi_x_2,
       });
       Response::Init
     }
@@ -91,6 +109,7 @@ async fn handle(
       constraint: Constraint::Time(time),
     } => {
       let state = state_option.as_mut().ok_or(anyhow!("Not initialized"))?;
+      state.set_ai_player(player);
       let mut oppai = TimeLimitedAI(time, &mut state.oppai);
       let analysis = oppai
         .analyze(&mut state.rng, &mut state.field, player, None, &|| false)
@@ -113,6 +132,7 @@ async fn handle(
       constraint: Constraint::Complexity(complexity),
     } => {
       let state = state_option.as_mut().ok_or(anyhow!("Not initialized"))?;
+      state.set_ai_player(player);
       let confidence = InConfidence {
         minimax_depth: (8.0 * complexity).round() as u32,
         wide_minimax_depth: (4.0 * complexity).round() as u32,

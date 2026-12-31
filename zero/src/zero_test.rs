@@ -50,3 +50,30 @@ fn best_moves_reuses_pondering() {
   assert_eq!(zero.search.params.draw_contempt, 0.1);
   assert_eq!(zero.search.params.opponent_draw_contempt, 0.0);
 }
+
+/// Changing the komi drops the graph, and setting the same one keeps it.
+#[test]
+fn set_komi_drops_graph_on_change() {
+  let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
+  let field = construct_field(
+    &mut rng,
+    "
+    ......
+    ..aA..
+    ..Aa..
+    ......
+    ",
+  );
+  let model = RandomModel::new(Xoshiro256PlusPlus::seed_from_u64(SEED));
+  let mut zero = Zero::<f64, _>::new(model, -1, 0.0);
+
+  futures::executor::block_on(zero.best_moves(&field, Player::Red, &mut rng, &|| false, 50)).unwrap();
+  let visits = zero.search.root_visits();
+  assert!(visits > 1);
+
+  zero.set_komi_x_2(-1);
+  assert_eq!(zero.search.root_visits(), visits);
+
+  zero.set_komi_x_2(1);
+  assert_eq!(zero.search.root_visits(), 0);
+}

@@ -269,6 +269,16 @@ impl<N: Float + Sum + Display + Debug + 'static, M: Model<N> + 'static> Oppai<N,
     }
   }
 
+  /// Changes the komi, multiplied by 2 from Red's perspective. Only the zero
+  /// solvers use it.
+  pub fn set_komi_x_2(&mut self, komi_x_2: i32) {
+    match &mut self.ai {
+      Either::Right(Either::Right(Either::Left(zero))) => zero.0.set_komi_x_2(komi_x_2),
+      Either::Right(Either::Right(Either::Right(zero_policy))) => zero_policy.komi_x_2 = komi_x_2,
+      Either::Left(_) | Either::Right(Either::Left(_)) => {}
+    }
+  }
+
   pub fn new(width: u32, height: u32, config: Config, patterns: Arc<InnerPatterns>, model: M) -> Self {
     let ai = match config.solver {
       Solver::Heuristic => Either::Left(Either::Left(Heuristic)),

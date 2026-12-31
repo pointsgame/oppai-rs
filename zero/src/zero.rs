@@ -77,6 +77,15 @@ where
     self.hash = 0;
   }
 
+  /// Changes the komi, multiplied by 2 from Red's perspective. The values the
+  /// graph holds depend on it, so the graph is dropped unless it's the same.
+  pub fn set_komi_x_2(&mut self, komi_x_2: i32) {
+    if self.komi_x_2 != komi_x_2 {
+      self.komi_x_2 = komi_x_2;
+      self.clear();
+    }
+  }
+
   fn init(&mut self, field: &Field, player: Player) {
     self.search = Search::new(self.search.params);
     self.player = player;
