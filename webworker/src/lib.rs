@@ -168,8 +168,20 @@ async fn process(
   }
 }
 
+unsafe extern "C" {
+  /// Runs the static constructors of the module, synthesized by the linker.
+  fn __wasm_call_ctors();
+}
+
 #[wasm_bindgen(start)]
 pub fn run() {
+  // The GPU backend registers its operations in static constructors. Unless
+  // something calls them explicitly, the linker makes every exported function
+  // run all of them first - including the ones wasm-bindgen calls for every JS
+  // object it passes, which takes far longer than evaluating the network.
+  // SAFETY: this is the first thing the module runs, and it runs once.
+  unsafe { __wasm_call_ctors() };
+
   console_error_panic_hook::set_once();
   wasm_logger::init(wasm_logger::Config::default());
 
