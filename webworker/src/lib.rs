@@ -24,7 +24,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
 
 fn load_predictor(device: Device, config: &ModelConfig, model_bytes: &[u8]) -> Result<Predictor> {
-  let record = ModuleRecord::from_bytes(Bytes::from_bytes_vec(model_bytes.to_vec()))?;
+  let record = ModuleRecord::from_bytes(Bytes::from_bytes_vec(model_bytes.to_vec()))?.cast_to_module_dtype();
   let model = BurnModel::new(&device, config).try_load_record(record)?;
   Ok(Predictor { model, device })
 }
